@@ -89,16 +89,6 @@ fn rejects_shape_dtype_byte_length_mismatch() {
     assert!(Checkpoint::open_file(&path).is_err());
     let _ = std::fs::remove_file(&path);
 
-    // Unsupported dtypes (Other) still open without failing unrelated tensors.
-    let bytes = build_shard(
-        r#"{"x":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}}"#,
-        &[0u8; 8],
-    );
-    let path = temp_file("other-dtype", &bytes);
-    let ckpt = Checkpoint::open_file(&path).unwrap();
-    assert!(ckpt.read("x").is_err());
-    let _ = std::fs::remove_file(&path);
-
     // 0-D scalar (shape: []) and zero-element (shape: [0]) tensors are valid.
     let scalar_payload = 42.0f32.to_le_bytes();
     let bytes = build_shard(
@@ -121,5 +111,21 @@ fn drop_cached_handles_zero_and_nonzero_ranges() {
     drop_cached(&file, 0, payload.len());
     // File contents remain completely readable after DONTNEED advice.
     assert_eq!(std::fs::read(&path).expect("re-read"), payload);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn reads_i64_metadata_alongside_an_unsupported_dtype() {
+    // oMLX PLE metadata uses I64. An unknown sibling must stay unreadable
+    // without preventing the loader from reading supported tensors.
+    let value = (-42i64).to_le_bytes();
+    let bytes = build_shard(
+        r#"{"x":{"dtype":"I64","shape":[1],"data_offsets":[0,8]},"y":{"dtype":"U16","shape":[1],"data_offsets":[8,10]}}"#,
+        &[value.as_slice(), &[0, 0]].concat(),
+    );
+    let path = temp_file("other-dtype", &bytes);
+    let ckpt = Checkpoint::open_file(&path).unwrap();
+    assert_eq!(ckpt.read("x").unwrap(), value);
+    assert!(ckpt.read("y").is_err());
     let _ = std::fs::remove_file(&path);
 }
