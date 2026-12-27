@@ -56,7 +56,7 @@ use super::session::{CachedImage, Lineage};
 pub const PREFIX_BLOCK_TOKENS: usize = 64;
 
 /// Free space to leave on the volume after a write.
-const FREE_SPACE_MARGIN: u64 = 8 << 30;
+pub(crate) const FREE_SPACE_MARGIN: u64 = 8 << 30;
 const META: &str = "meta.json";
 const PREFIX: &str = "prefix.bin";
 /// Most durable prefix entries kept at a time; the least recently used goes
@@ -537,6 +537,16 @@ impl DiskStore {
         self
     }
 
+    /// Replaces the volume free-space probe; tests only.
+    #[cfg(test)]
+    pub(crate) fn with_available(
+        mut self,
+        available: fn(&Path) -> Option<u64>,
+    ) -> Self {
+        self.available = available;
+        self
+    }
+
     /// Whether an expiry pass would run now (see [`ExpiryGate`]); tests only.
     #[cfg(test)]
     pub fn expiring(&self) -> bool {
@@ -691,7 +701,29 @@ impl DiskStore {
         new: &NewEntry<'_>,
         bytes: u64,
     ) -> Result<Option<String>> {
-        match self.index_entry(&reserved, new, bytes) {
+        self.commit_with(reserved, new, bytes, true)
+    }
+
+    /// Like [`Self::commit`], for a speculative write ahead: when the volume
+    /// is short of [`FREE_SPACE_MARGIN`], refuses the entry (`None`, files
+    /// deleted) without evicting existing entries or flushing btrfs.
+    pub fn commit_if_space(
+        &mut self,
+        reserved: Reserved,
+        new: &NewEntry<'_>,
+        bytes: u64,
+    ) -> Result<Option<String>> {
+        self.commit_with(reserved, new, bytes, false)
+    }
+
+    fn commit_with(
+        &mut self,
+        reserved: Reserved,
+        new: &NewEntry<'_>,
+        bytes: u64,
+        evict_for_space: bool,
+    ) -> Result<Option<String>> {
+        match self.index_entry(&reserved, new, bytes, evict_for_space) {
             Ok(Some(entry)) => {
                 self.entries.push(entry);
                 // The cap first, so the new entry (the most recent) is what
@@ -718,6 +750,7 @@ impl DiskStore {
         reserved: &Reserved,
         new: &NewEntry<'_>,
         bytes: u64,
+        evict_for_space: bool,
     ) -> Result<Option<DiskEntry>> {
         new.check()?;
         let NewEntry { tokens, images, cache_key, checkpoints, durable, lineage } =
@@ -726,7 +759,7 @@ impl DiskStore {
             return Ok(None);
         }
         // In the budget and on the volume.
-        if !self.make_room(bytes) {
+        if !self.make_room(bytes, evict_for_space) {
             return Ok(None);
         }
         let mut positions: Vec<usize> = checkpoints.to_vec();
@@ -840,10 +873,13 @@ impl DiskStore {
     }
 
     /// Deletes least-recently-used entries until `extra` more bytes fit the
-    /// budget and the volume has [`FREE_SPACE_MARGIN`] free. False when the
-    /// volume stays short: the whole tier holds less than is missing (nothing
-    /// is deleted then), or what was deleted did not free enough.
-    fn make_room(&mut self, extra: u64) -> bool {
+    /// budget and the volume has [`FREE_SPACE_MARGIN`] free. When
+    /// `evict_for_space` is false (a speculative write ahead), a short volume
+    /// refuses the entry without deleting existing copies or flushing btrfs.
+    /// Otherwise false when the volume stays short: the whole tier holds less
+    /// than is missing (nothing is deleted then), or what was deleted did not
+    /// free enough.
+    fn make_room(&mut self, extra: u64, evict_for_space: bool) -> bool {
         let missing = self.missing_space();
         if missing == 0 {
             self.deletes_in_vain = false;
@@ -851,7 +887,7 @@ impl DiskStore {
             return true;
         }
         let used = self.used_bytes();
-        if missing <= used && !self.deletes_in_vain {
+        if evict_for_space && missing <= used && !self.deletes_in_vain {
             let target = self.budget.saturating_sub(extra).min(used - missing);
             self.evict_to(target, "to leave free space on the volume");
             sync_btrfs(&self.dir);
@@ -862,7 +898,8 @@ impl DiskStore {
             self.deletes_in_vain = left > missing / 2;
         }
         eprintln!(
-            "session cache: the volume is short of free space, not keeping the evicted session"
+            "session cache: the volume is short of free space, not keeping the {}",
+            if evict_for_space { "evicted session" } else { "write ahead" }
         );
         false
     }

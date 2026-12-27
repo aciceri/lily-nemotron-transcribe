@@ -630,8 +630,13 @@ enum DiskCopy {
     /// Written ahead as this disk entry, which the tier may have deleted
     /// since (budget, age): checked before it is relied on.
     Written(String),
-    /// The tier refused it (too big for the budget, the volume short of
-    /// space): evicting it drops it rather than writing it again.
+    /// A speculative write ahead found the volume short of space and left
+    /// older disk entries alone: do not write it ahead again while idle, but
+    /// still spill it if it is evicted for real.
+    Deferred,
+    /// The tier refused it (too big for the budget, write failed, or a real
+    /// spill could not fit the volume): evicting it drops it rather than
+    /// writing it again.
     Refused,
 }
 
@@ -1719,6 +1724,10 @@ impl<M: LanguageModel> SessionStore<M> {
     /// included (the eviction then waits for its write). Returns whether
     /// there was one.
     fn evict_lru(&mut self, ctx: &MetalContext) -> bool {
+        self.evict_lru_when(ctx.fault().is_none())
+    }
+
+    fn evict_lru_when(&mut self, healthy: bool) -> bool {
         let lru = self.lru_index();
         let parked_first = match (self.parked(), lru) {
             (Some(parked), Some(i)) => parked.last_used < self.entries[i].last_used,
@@ -1729,7 +1738,7 @@ impl<M: LanguageModel> SessionStore<M> {
             // A write that already finished costs only its commit.
             let running = self.writing.as_ref().is_some_and(|w| !w.finished());
             let started = Instant::now();
-            let Some(session) = self.finish_write(false) else { return false };
+            let Some(session) = self.finish_write(false, true) else { return false };
             if running {
                 let waited = started.elapsed().as_secs_f64();
                 self.evictions.waited_secs += waited;
@@ -1745,14 +1754,14 @@ impl<M: LanguageModel> SessionStore<M> {
                 None => return false,
             }
         };
-        self.evict(ctx, session);
+        self.evict_when(healthy, session);
         true
     }
 
     /// Takes `session` out of GPU memory: a drop when its copy is on disk
     /// already (the entry is marked used, as a spill would have stamped it),
     /// else a synchronous spill. Returns whether the session is on disk.
-    fn evict(&mut self, ctx: &MetalContext, session: Session<M>) -> bool {
+    fn evict_when(&mut self, healthy: bool, session: Session<M>) -> bool {
         self.evictions.evicted += 1;
         match (&session.disk, self.disk.as_mut()) {
             (DiskCopy::Written(id), Some(disk)) if disk.contains(id) => {
@@ -1767,8 +1776,8 @@ impl<M: LanguageModel> SessionStore<M> {
             (DiskCopy::Refused, _) => false,
             _ => {
                 let started = Instant::now();
-                let attempted = self.spillable(ctx, &session);
-                let on_disk = self.spill(ctx, session);
+                let attempted = self.spillable_when(healthy, &session);
+                let on_disk = self.spill_when(healthy, session);
                 if attempted {
                     self.evictions.spilled += 1;
                     self.evictions.spill_secs += started.elapsed().as_secs_f64();
@@ -1791,13 +1800,17 @@ impl<M: LanguageModel> SessionStore<M> {
     /// is allocated for the write, so the resident bytes do not change.
     /// Returns whether a write is in flight.
     pub fn write_ahead(&mut self, ctx: &MetalContext) -> bool {
+        self.write_ahead_when(ctx.fault().is_none())
+    }
+
+    fn write_ahead_when(&mut self, healthy: bool) -> bool {
         self.collect_finished();
         if self.writing.is_some() {
             return true;
         }
         let Some(floor) = self.write_ahead_floor else { return false };
         let Some(disk) = self.disk.as_ref() else { return false };
-        if ctx.fault().is_some() {
+        if !healthy {
             return false;
         }
         // Copies the tier has deleted since (budget, age) no longer count.
@@ -1833,7 +1846,7 @@ impl<M: LanguageModel> SessionStore<M> {
         recent.max(floor).min(self.budget_bytes)
     }
 
-    /// Whether evicting `session` would write it.
+    /// Whether an idle write ahead should write `session`.
     fn needs_write(session: &Session<M>) -> bool {
         session.disk == DiskCopy::None
             && session.tokens.len() >= MIN_DISK_TOKENS
@@ -1901,8 +1914,16 @@ impl<M: LanguageModel> SessionStore<M> {
 
     /// Joins the write ahead, cancelling it first when `cancel`, indexes
     /// what it wrote (or deletes it) and returns the session with its copy
-    /// recorded. `None` when nothing was being written.
-    fn finish_write(&mut self, cancel: bool) -> Option<Session<M>> {
+    /// recorded. When `evict_for_space` is true (the session is being evicted
+    /// or unloaded now), the disk tier may evict older entries to keep the
+    /// volume margin; otherwise (a speculative write ahead) it refuses on a
+    /// short volume without displacing existing copies. `None` when nothing
+    /// was being written.
+    fn finish_write(
+        &mut self,
+        cancel: bool,
+        evict_for_space: bool,
+    ) -> Option<Session<M>> {
         let mut writing = self.writing.take()?;
         if cancel {
             writing.cancel.store(true, Ordering::Relaxed);
@@ -1934,7 +1955,12 @@ impl<M: LanguageModel> SessionStore<M> {
                     durable: false,
                     lineage: Some(session.lineage),
                 };
-                match disk.commit(reserved, &new, bytes) {
+                let committed = if evict_for_space {
+                    disk.commit(reserved, &new, bytes)
+                } else {
+                    disk.commit_if_space(reserved, &new, bytes)
+                };
+                match committed {
                     Ok(Some(id)) => {
                         eprintln!(
                             "session cache: wrote {n} tokens ahead to disk as {id} in {secs:.2}s ({} entries, {:.1}/{:.1} GB on disk)",
@@ -1943,6 +1969,9 @@ impl<M: LanguageModel> SessionStore<M> {
                             disk.budget_bytes() as f64 / 1e9
                         );
                         DiskCopy::Written(id)
+                    }
+                    Ok(None) if !evict_for_space && bytes <= disk.budget_bytes() => {
+                        DiskCopy::Deferred
                     }
                     Ok(None) => DiskCopy::Refused,
                     Err(error) => {
@@ -1963,8 +1992,17 @@ impl<M: LanguageModel> SessionStore<M> {
     /// Returns a finished write ahead's session to the resident set.
     fn collect_finished(&mut self) {
         if self.writing.as_ref().is_some_and(Writing::finished)
-            && let Some(session) = self.finish_write(false)
+            && let Some(session) = self.finish_write(false, false)
         {
+            self.entries.push(session);
+        }
+    }
+
+    /// Joins an in-flight write ahead and returns its session to the resident
+    /// set (deterministic tests without sleeping on the writer thread).
+    #[cfg(test)]
+    fn join_write_ahead(&mut self) {
+        if let Some(session) = self.finish_write(false, false) {
             self.entries.push(session);
         }
     }
@@ -1987,7 +2025,7 @@ impl<M: LanguageModel> SessionStore<M> {
         if resident.into_iter().chain(on_disk).any(|p| p > pos) {
             return;
         }
-        if let Some(session) = self.finish_write(true) {
+        if let Some(session) = self.finish_write(true, false) {
             self.entries.push(session);
         }
     }
@@ -1997,8 +2035,12 @@ impl<M: LanguageModel> SessionStore<M> {
     /// not take (too short, or no tier at all) are lost. Returns how many
     /// are on disk and how many were dropped.
     pub fn spill_all(&mut self, ctx: &MetalContext) -> (usize, usize) {
+        self.spill_all_when(ctx.fault().is_none())
+    }
+
+    fn spill_all_when(&mut self, healthy: bool) -> (usize, usize) {
         let (mut spilled, mut dropped) = (0, 0);
-        if let Some(session) = self.finish_write(false) {
+        if let Some(session) = self.finish_write(false, true) {
             self.entries.push(session);
         }
         let entries = std::mem::take(&mut self.entries);
@@ -2009,7 +2051,7 @@ impl<M: LanguageModel> SessionStore<M> {
             );
         }
         for session in entries {
-            if self.evict(ctx, session) {
+            if self.evict_when(healthy, session) {
                 spilled += 1;
             } else {
                 dropped += 1;
@@ -2030,22 +2072,22 @@ impl<M: LanguageModel> SessionStore<M> {
         dropped
     }
 
-    /// Whether [`Self::spill`] would write `session`.
-    fn spillable(&self, ctx: &MetalContext, session: &Session<M>) -> bool {
+    /// Whether [`Self::spill_when`] would write `session`.
+    fn spillable_when(&self, healthy: bool, session: &Session<M>) -> bool {
         self.disk.is_some()
             && session.tokens.len() >= MIN_DISK_TOKENS
             && session.state.pos() == session.tokens.len()
-            && ctx.fault().is_none()
+            && healthy
     }
 
     /// Writes an evicted session to the disk tier (when there is one and the
     /// session is long enough to be worth it). Failures only cost the copy.
     /// Returns whether the session is now on disk.
-    fn spill(&mut self, ctx: &MetalContext, session: Session<M>) -> bool {
+    fn spill_when(&mut self, healthy: bool, session: Session<M>) -> bool {
         // A faulted context's caches are not trustworthy; the engine is about
         // to drop every session and reports that once, so do not log a
         // failure per session here.
-        if !self.spillable(ctx, &session) {
+        if !self.spillable_when(healthy, &session) {
             return false;
         }
         let Some(disk) = self.disk.as_mut() else { return false };

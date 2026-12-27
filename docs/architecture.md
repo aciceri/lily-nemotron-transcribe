@@ -429,7 +429,9 @@ recurrent-state checkpoints:
   `$XDG_CACHE_HOME/lily/sessions`, `0700` dirs / `0600` files), bounded by
   `--disk-cache-bytes` (default `100G`) and `--disk-cache-ttl` (default `3d`).
   Below 8 GB of free space on the volume the least recently used entries make
-  room for a new session; it is refused only when that gives too little back.
+  room for a real spill or durable prefix entry, which is refused only when
+  that gives too little back; speculative write-ahead refuses without deleting
+  existing copies, and the session still spills when actually evicted.
   All 8 generation backends support disk restore for base text checkpoints.
 
 ### Durable prefix entries

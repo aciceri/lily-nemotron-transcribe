@@ -332,6 +332,47 @@ fn a_volume_short_of_space_loses_the_oldest_entry_and_not_the_new_one() {
 }
 
 #[test]
+fn commit_if_space_refuses_without_evicting_when_the_volume_is_short() {
+    let root = temp_root("short-volume-speculative");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
+    store.available = small_volume;
+    let a = store_fake(&mut store, &[1], 300, None).expect("a");
+    let b = store_fake(&mut store, &[2], 300, None).expect("b");
+    store.entries[0].last_used -= 60;
+
+    let reserved = store.reserve();
+    let abandoned_path = reserved.path().to_path_buf();
+    let bytes = write_files(
+        reserved.path(),
+        &[1],
+        &mut |w| Ok(w.write_all(&vec![7u8; 300])?),
+        &mut |pos, w| Ok(w.write_all(&(pos as u64).to_le_bytes())?),
+    )
+    .expect("write");
+    let new = NewEntry {
+        tokens: &[3],
+        images: &[],
+        cache_key: None,
+        checkpoints: &[1],
+        durable: false,
+        lineage: None,
+    };
+    assert_eq!(
+        store.commit_if_space(reserved, &new, bytes).expect("commit_if_space"),
+        None
+    );
+    assert!(!abandoned_path.exists());
+    assert_eq!(ids(&store), vec![a.clone(), b.clone()]);
+    assert!(!store.deletes_in_vain);
+
+    // A real spill still replaces the oldest entry.
+    let c = store_fake(&mut store, &[3], 300, None).expect("real spill kept");
+    assert_eq!(ids(&store), vec![b, c]);
+    assert!(!root.join("fmt").join(&a).exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_volume_that_others_filled_costs_no_entry() {
     let root = temp_root("full-volume");
     let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");

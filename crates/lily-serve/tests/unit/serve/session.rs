@@ -1033,6 +1033,211 @@ mod store {
         assert_eq!(out, prompt(1, 300).iter().map(|&t| t as u8).collect::<Vec<_>>());
     }
 
+    /// Volume free-space probe leaving room for one 316-byte copy (a 300-token
+    /// session's prefix plus its 16-byte live checkpoint) above the 8 GiB
+    /// margin. Counts every non-meta file inside entry subdirectories of `dir`,
+    /// including files written to a reserved directory before commit.
+    fn room_for_one_copy(dir: &Path) -> Option<u64> {
+        let mut held = 0u64;
+        for entry in std::fs::read_dir(dir).ok()? {
+            let path = entry.ok()?.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(&path).ok()? {
+                let file = file.ok()?.path();
+                if file.is_file()
+                    && file.file_name().is_some_and(|name| name != "meta.json")
+                {
+                    held += std::fs::metadata(&file).ok()?.len();
+                }
+            }
+        }
+        Some((crate::disk::FREE_SPACE_MARGIN + 316).saturating_sub(held))
+    }
+
+    fn resident_session(
+        tokens: Vec<u32>,
+        lineage: u64,
+        last_used: u64,
+    ) -> super::super::Session<Model> {
+        let mut state = State { data: Vec::new(), recurrent: 0, capacity: 0 };
+        state.feed(&tokens);
+        let mut session =
+            super::super::Session::new(state, Lineage { id: lineage, created_ms: 0 });
+        session.tokens = tokens;
+        session.last_used = last_used;
+        session.born = false;
+        session
+    }
+
+    /// An idle server whose write-ahead headroom target needs two copies, on a
+    /// volume with room for only one copy above the margin, must settle rather
+    /// than alternating writes between the two sessions; real spills still
+    /// replace the oldest disk entry by LRU.
+    #[test]
+    fn write_ahead_settles_on_a_short_volume_with_room_for_one_copy() {
+        let root = std::env::temp_dir()
+            .join(format!("lily-session-test-short-vol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let disk = DiskStore::open(&root, "fake", 1 << 30, 0)
+            .expect("disk")
+            .with_available(room_for_one_copy);
+        let mut store = SessionStore::<Model>::new(1_000_000, 16, 3)
+            .with_disk(disk)
+            .with_write_ahead(600_000);
+        let a = prompt(1, 300);
+        let b = prompt(2, 300);
+        let c = prompt(3, 300);
+        store.entries.push(resident_session(a.clone(), 1, 1));
+        store.entries.push(resident_session(b.clone(), 2, 2));
+        store.entries.push(resident_session(c, 3, 3));
+
+        let mut writes = 0usize;
+        let mut settled = false;
+        for _ in 0..10 {
+            if !store.write_ahead_when(true) {
+                settled = true;
+                break;
+            }
+            writes += 1;
+            store.join_write_ahead();
+        }
+        assert!(settled, "write-ahead did not settle after {writes} writes");
+        assert_eq!(writes, 2, "A fits, B is refused once, then write-ahead stops");
+        let disk = store.disk().expect("disk");
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk.entries()[0].tokens, a, "A's disk copy stays");
+        let copy_of_seed = |store: &SessionStore<Model>, seed: u32| {
+            store
+                .entries
+                .iter()
+                .find(|s| s.tokens.first() == Some(&(seed * 1000)))
+                .map(|s| s.disk.clone())
+        };
+        assert!(matches!(copy_of_seed(&store, 1), Some(DiskCopy::Written(_))));
+        assert_eq!(copy_of_seed(&store, 2), Some(DiskCopy::Deferred));
+        assert_eq!(copy_of_seed(&store, 3), Some(DiskCopy::None));
+
+        // Real evictions still work: A drops onto its existing copy, and B
+        // (deferred during write-ahead) spills for real and replaces A.
+        assert!(store.evict_lru_when(true));
+        assert_eq!((store.evictions.written_ahead, store.evictions.spilled), (1, 0));
+        assert_eq!(store.disk().expect("disk").entries()[0].tokens, a);
+
+        assert!(store.evict_lru_when(true));
+        assert_eq!((store.evictions.written_ahead, store.evictions.spilled), (1, 1));
+        let disk = store.disk().expect("disk");
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk.entries()[0].tokens, b, "real spill replaces A with B");
+
+        store.drop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A session evicted while its write-ahead is still parked commits as a
+    /// real spill, evicting older disk entries without rewriting the session.
+    #[test]
+    fn evicting_a_parked_write_ahead_on_a_short_volume_commits_as_a_real_spill() {
+        let root = std::env::temp_dir()
+            .join(format!("lily-session-test-parked-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut disk = DiskStore::open(&root, "fake", 1 << 30, 0)
+            .expect("disk")
+            .with_available(room_for_one_copy);
+        let old = prompt(9, 300);
+        disk.store(
+            &old,
+            &[],
+            None,
+            None,
+            &[300],
+            &mut |w| Ok(w.write_all(&vec![9u8; 300])?),
+            &mut |pos, w| Ok(w.write_all(&snap_bytes(pos, 0))?),
+        )
+        .expect("store old")
+        .expect("old fits");
+        assert_eq!(disk.len(), 1);
+
+        let mut store = SessionStore::<Model>::new(700_000, 16, 3)
+            .with_disk(disk)
+            .with_write_ahead(300_000);
+        let a = prompt(1, 300);
+        let b = prompt(2, 300);
+        store.entries.push(resident_session(a.clone(), 1, 1));
+        store.entries.push(resident_session(b, 2, 2));
+
+        assert!(store.write_ahead_when(true), "A is parked for write-ahead");
+        // Evicting A while parked commits its write as a real spill, replacing
+        // the older disk entry without writing A a second time.
+        assert!(store.evict_lru_when(true));
+        assert_eq!((store.evictions.written_ahead, store.evictions.spilled), (1, 0));
+        let disk = store.disk().expect("disk");
+        assert_eq!(disk.len(), 1);
+        assert_eq!(disk.entries()[0].tokens, a);
+
+        store.drop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Speculative write-ahead on a short volume does not displace an existing
+    /// durable prefix entry, while a real spill still follows LRU order.
+    #[test]
+    fn write_ahead_on_a_short_volume_keeps_durable_entries_until_a_real_spill() {
+        let root = std::env::temp_dir()
+            .join(format!("lily-session-test-short-durable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut disk = DiskStore::open(&root, "fake", 1 << 30, 0)
+            .expect("disk")
+            .with_available(room_for_one_copy);
+        let preamble = prompt(8, 300);
+        disk.store_durable(
+            &preamble,
+            &[],
+            None,
+            None,
+            &[300],
+            &mut |w| Ok(w.write_all(&vec![8u8; 300])?),
+            &mut |pos, w| Ok(w.write_all(&snap_bytes(pos, 0))?),
+        )
+        .expect("store durable")
+        .expect("durable fits");
+
+        let mut store = SessionStore::<Model>::new(700_000, 16, 3)
+            .with_disk(disk)
+            .with_write_ahead(300_000);
+        let a = prompt(1, 300);
+        let b = prompt(2, 300);
+        store.entries.push(resident_session(a.clone(), 1, 1));
+        store.entries.push(resident_session(b, 2, 2));
+
+        let mut writes = 0usize;
+        let mut settled = false;
+        for _ in 0..10 {
+            if !store.write_ahead_when(true) {
+                settled = true;
+                break;
+            }
+            writes += 1;
+            store.join_write_ahead();
+        }
+        assert!(settled, "write-ahead did not settle after {writes} writes");
+        assert_eq!(writes, 1);
+        let disk = store.disk().expect("disk");
+        assert_eq!((disk.len(), disk.durable_len()), (1, 1));
+        assert_eq!(disk.entries()[0].tokens, preamble);
+
+        // When A is actually evicted, the real spill replaces the older durable
+        // entry as on the byte-budget path.
+        assert!(store.evict_lru_when(true));
+        let disk = store.disk().expect("disk");
+        assert_eq!((disk.len(), disk.durable_len()), (1, 0));
+        assert_eq!(disk.entries()[0].tokens, a);
+
+        store.drop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// What the engine does with a request whose prefill a cancellation
     /// stopped at `at`: acquire, feed up to there, keep that prefix, release.
     fn serve_stopped(f: &mut Fixture, prompt: &[u32], at: usize) -> Acquired<Model> {
