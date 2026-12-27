@@ -104,6 +104,34 @@ levels rather than raw peak streaming bandwidth alone:
     overrides without rebuilding Rust (set `MESA_SHADER_CACHE_DISABLE=true` or
     a fresh `MESA_SHADER_CACHE_DIR` when iterating on shaders or drivers).
 
+## Q8 verification on Vulkan
+
+For single affine Q8 projections with 64 or 128 weights per group, eight Split-K
+partitions, up to eight rows and a multiple of 16 output columns, the
+cooperative-matrix kernels use a 4 KiB reduction buffer and one or two K64 chunks
+per group. Lanes 0–15 load even activation rows and lanes 16–31 load odd
+rows. The two halves exchange packed BF16 values and the completed activation
+sums. The full tile uses 8 KiB. Both use the same order of additions.
+Look for `_cmat_sk8_g64` or `_cmat_sk8_g128` in the verify profile for
+BF16, F32 and fused hyper-connection outputs. Wider batches and partial column tiles keep the
+general kernel. The `gemm_skinny_cmat_m_invariance_bits` test compares the
+same rows with a full 16-row dispatch.
+
+The register kernels distribute stores across lanes for two to four
+activation rows when a full subgroup works on each weight row. The result
+keeps the same subgroup sum. Look for `_lane_i8` in the verify profile.
+Fused hyper-connection injection needs four streams and two weight rows
+per lane. The fused MoE down projection also shares scale and bias loads
+for K = 512, groups of 64 weights, eight routed slots, four streams and
+full eight-column tiles with 32-bit weight offsets.
+
+For prefill, a chunk with at least 1024 rows on the fused grouped INT8
+path can use 64-row tiles in place of 32-row tiles when the gate, up and
+down projections are all affine Q8. The scan and both block maps use the
+same height as the GEMMs. A taller tile reuses expert weights across
+more rows. Smaller chunks stay on 32-row tiles to avoid idle lanes
+when each expert receives only a few rows.
+
 ## Against llama.cpp's Vulkan backend, per kernel
 
 Measured 2026-11-16 on a 16-inch M1 Max (16-core G13 GPU, Aurora Linux, Mesa
@@ -196,6 +224,18 @@ loading; unset both `LILY_GEMV_PROFILE` and `LILY_CALIBRATION_DIR` to revert
 to built-in defaults.
 
 ## Reproducing this
+
+### Measuring repeated edits
+
+For wide context copies, compare the default with
+`LILY_CONTEXT_COPY_SUBSTITUTE=0` on the same source and requested edits.
+After two matching replacements within 256 tokens, the drafter waits for
+at least four more matching tokens before proposing the replacement in
+later copies. The ordinary copy and verification limits still apply.
+Include a one-off correction and a fresh continuation as controls. Check
+the output against the requested edit as well as the baseline, and
+report greedy and sampled decode separately. A gain when rewriting
+existing text does not predict throughput when writing new text.
 
 ### One cell (`lily-bench`)
 

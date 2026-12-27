@@ -37,6 +37,14 @@ impl Drop for TempDir {
     }
 }
 
+#[expect(
+    clippy::arc_with_non_send_sync,
+    reason = "GraphRunner requires an Arc, but the context stays on the test thread."
+)]
+fn runner_context() -> std::sync::Arc<crate::metal::MetalContext> {
+    std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"))
+}
+
 struct TensorEntry {
     name: String,
     dtype: &'static str,
@@ -98,14 +106,13 @@ fn push_affine(
     entries: &mut Vec<TensorEntry>,
     rng: &mut StdRng,
     base: &str,
-    out_f: usize,
-    in_f: usize,
+    [out_f, in_f]: [usize; 2],
     bits: usize,
     group_size: usize,
     scale_mag: f32,
 ) -> Vec<f32> {
     assert!(matches!(bits, 4 | 8));
-    assert!(in_f % group_size == 0);
+    assert!(in_f.is_multiple_of(group_size));
     let per_word = 32 / bits;
     let words = in_f / per_word;
     let groups = in_f / group_size;
@@ -237,7 +244,8 @@ fn build_synthetic_llama_dir(
         (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8f32..1.2)).to_f32()).collect();
     push_bf16(&mut entries, "model.norm.weight", vec![h], &final_norm_raw);
 
-    let lm_head = push_affine(&mut entries, &mut rng, "lm_head", vocab, h, 8, gs, 0.02);
+    let lm_head =
+        push_affine(&mut entries, &mut rng, "lm_head", [vocab, h], 8, gs, 0.02);
 
     let mut layers = Vec::with_capacity(spec.dims.num_layers);
     for l in 0..spec.dims.num_layers {
@@ -254,8 +262,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.q_proj", l),
-            nq * hd,
-            h,
+            [nq * hd, h],
             q_bits,
             gs,
             0.03,
@@ -264,8 +271,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.k_proj", l),
-            nkv * hd,
-            h,
+            [nkv * hd, h],
             k_bits,
             gs,
             0.03,
@@ -274,8 +280,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.v_proj", l),
-            nkv * hd,
-            h,
+            [nkv * hd, h],
             v_bits,
             gs,
             0.03,
@@ -284,8 +289,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.o_proj", l),
-            h,
-            nq * hd,
+            [h, nq * hd],
             4,
             gs,
             0.03,
@@ -306,8 +310,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.mlp.gate_proj", l),
-            inter,
-            h,
+            [inter, h],
             gate_bits,
             gs,
             0.03,
@@ -316,8 +319,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.mlp.up_proj", l),
-            inter,
-            h,
+            [inter, h],
             up_bits,
             gs,
             0.03,
@@ -326,8 +328,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.mlp.down_proj", l),
-            h,
-            inter,
+            [h, inter],
             4,
             gs,
             0.03,
@@ -990,7 +991,7 @@ fn graph_runner_matches_cpu_reference() {
     assert_eq!(outcome.rounds_used, 1);
     assert_eq!(outcome.optimization.fused_groups, 2);
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load(ctx, dir.path(), &outcome.optimized_spec)
         .expect("load runner");
     let mut cpu = CpuRefModel::new(&spec, &weights);
@@ -1118,10 +1119,8 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
     );
 
     // 5. Embedding checkpoints keep their own model_type and never need --auto-wire.
-    for emb in [
-        crate::embeddinggemma2::config::ARCH,
-        crate::mistral_embed::MODEL_TYPE,
-    ] {
+    for emb in [crate::embeddinggemma2::config::ARCH, crate::mistral_embed::MODEL_TYPE]
+    {
         let dir = TempDir::new(&format!("detect-embed-{emb}"));
         fs::write(
             dir.path().join("config.json"),
@@ -1129,7 +1128,10 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
         )
         .expect("write config");
         assert!(!crate::registry::needs_auto_wire(dir.path()));
-        assert_eq!(crate::registry::checkpoint_model_type(dir.path()).expect("embed"), emb);
+        assert_eq!(
+            crate::registry::checkpoint_model_type(dir.path()).expect("embed"),
+            emb
+        );
     }
 
     // 6. Directory with lily-graph.json and no config.json -> graph_ir.
@@ -2408,7 +2410,7 @@ fn qkv_f16_bias_single_pass_decode_matches_multi_token_prefill() {
     });
     let opt = optimize_spec(&spec, &ckpt);
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load_from_checkpoint(ctx, ckpt, &opt, 64)
         .expect("load biased runner");
 
@@ -2763,7 +2765,7 @@ fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
         "SigmoidMul must survive optimization"
     );
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load(ctx, dir.path(), &opt).expect("load runner");
     let mut cpu = CpuRefModel::new(&spec, &weights);
 
@@ -3121,9 +3123,8 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
         cached_states: crate::kernels::state_codec::CachedStates::Exact,
         ..LoadOptions::default()
     };
-    let model =
-        GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
-            .expect("load GDN hybrid GraphModel");
+    let model = GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
+        .expect("load GDN hybrid GraphModel");
     assert!(!model.weight_buffers().is_empty());
     let fmt = model.persistence_format().expect("persistence_format");
     assert!(!fmt.is_empty());
@@ -3226,17 +3227,39 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
         assert_eq!(a.to_bits(), b.to_bits(), "GDN hybrid restored logit {i}");
     }
 
+    // The source advanced past the checkpoint. A fork needs the older KV
+    // prefix from that source and the GDN recurrence saved at the split.
+    let mut fork = model.new_state(&ctx, cap).expect("fork state");
+    assert!(state.pos() > prompt.len());
+    fork.copy_prefix_from(&ctx, &state, prompt.len()).expect("copy older prefix");
+    fork.restore(&ctx, &snap).expect("restore fork");
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut fork,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("fork decode")
+    .wait()
+    .expect("wait fork");
+    let fork_logits = scratch.logits().to_f32().expect("fork logits");
+    assert_eq!(orig_logits.len(), fork_logits.len());
+    for (i, (&a, &b)) in orig_logits.iter().zip(&fork_logits).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "GDN hybrid fork logit {i}");
+    }
+
     // Also exercise default CachedStates::Int8 persistence (snapshot/live_layout/read_snapshot/restore).
     let int8_model =
         GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
             .expect("load GDN hybrid GraphModel (int8)");
-    let gdn_snap_state_bytes =
-        crate::kernels::state_codec::state_codec_layer_bytes(
-            (vh * gd) as usize,
-            gd as usize,
-        ) as u64;
-    let gdn_snap_int8 =
-        gdn_snap_state_bytes + gdn_conv_f32_bytes + gdn_conv_bf16_bytes;
+    let gdn_snap_state_bytes = crate::kernels::state_codec::state_codec_layer_bytes(
+        (vh * gd) as usize,
+        gd as usize,
+    ) as u64;
+    let gdn_snap_int8 = gdn_snap_state_bytes + gdn_conv_f32_bytes + gdn_conv_bf16_bytes;
     assert_eq!(
         int8_model.session_bytes(cap, 1),
         Some(
@@ -3250,7 +3273,13 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
         int8_model.new_scratch_with_capacity(&ctx, cap).expect("int8 scratch");
     int8_sc.begin_request();
     int8_model
-        .prefill(&ctx, &mut int8_state, &mut int8_sc, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut int8_state,
+            &mut int8_sc,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("int8 prefill");
     let int8_snap = int8_state.snapshot(&ctx).expect("int8 snapshot");
     assert_eq!(int8_snap.bytes() as u64, gdn_snap_int8);
@@ -3781,7 +3810,7 @@ fn sliding_window_and_logit_softcap_runner_matches_cpu_reference() {
         .unwrap_or_else(|r| panic!("swa validation failed:\n{}", r.to_repair_prompt()));
     let opt = optimize_spec(&spec, &ckpt);
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load(ctx, dir.path(), &opt).expect("load runner");
 
     // 1. 2-token prefill (within window=3 and window=4), then 4 decode steps
@@ -4098,9 +4127,17 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
             cpu_matmul_nt(&normed, &lm_head, 1, vocab, h)
         };
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
+    #[cfg(target_os = "linux")]
+    let expected_dequant_bytes = if ctx.matrix_units() || ctx.matrix16_int8() {
+        qkv_dim * h * 2
+    } else {
+        2 // One BF16 placeholder.
+    };
     let mut runner =
         GraphRunner::load_gguf(ctx, &gguf, &spec, 64).expect("load tiled GDN runner");
+    #[cfg(target_os = "linux")]
+    assert_eq!(runner.dequant_scratch_bytes(), expected_dequant_bytes);
 
     // 1. 6-token prefill (m = 6 > 4, exercising `qwen36::gdn`) + 2 decode steps
     //    (m = 1 <= 4, exercising `qwen36::gdn_step` + `qwen36::gdn_conv_window`).
@@ -4110,6 +4147,8 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
     let gpu_prefill = runner.prefill(&seq[..6]).expect("gpu tiled gdn prefill 6");
     let cpu_prefill = cpu_forward(&seq[..6], &mut state_p, &mut conv_p);
     assert_logits_close("tiled_gdn_prefill6_vs_cpu", &gpu_prefill, &cpu_prefill);
+    // All four projections are GGUF. Only the BF16 placeholder is needed.
+    assert_eq!(runner.tiled_proj_scratch_elems(), Some(1));
 
     let mut gpu_prefill_decodes = Vec::with_capacity(2);
     for (step, &tok) in seq[6..].iter().enumerate() {
@@ -4621,9 +4660,8 @@ fn graph_model_continuous_batching_gdn_hybrid() {
         cached_states: crate::kernels::state_codec::CachedStates::Exact,
         ..LoadOptions::default()
     };
-    let model =
-        GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
-            .expect("load GDN hybrid GraphModel");
+    let model = GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
+        .expect("load GDN hybrid GraphModel");
     assert_eq!(model.max_batch_rows(), crate::graph_ir::runner::MAX_BATCH_ROWS);
     assert!(model.supports_rows_parking());
     assert!(!model.uses_adaptive_decode());
@@ -4650,7 +4688,36 @@ fn graph_model_kernel_context_and_served_id() {
     );
 
     let tmp = TempDir::new("served-id");
+    for (config, arch, id) in [
+        (
+            r#"{"model_type":"qwen4_exp","text_config":{"hidden_size":2560}}"#,
+            "qwen4_exp",
+            "Qwen3.8-Flash-Next",
+        ),
+        (
+            r#"{"text_config":{"model_type":"qwen4_exp","hidden_size":2048}}"#,
+            "qwen4_exp",
+            "qwen4-35b-a3b",
+        ),
+        (
+            r#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048}}"#,
+            "qwen4_moe",
+            "qwen4-35b-a3b",
+        ),
+    ] {
+        fs::write(tmp.path().join("config.json"), config).expect("write config");
+        assert_eq!(crate::registry::checkpoint_architecture(tmp.path()).unwrap(), arch);
+        assert_eq!(
+            crate::registry::checkpoint_model_type(tmp.path()).unwrap(),
+            "graph_ir"
+        );
+        assert_eq!(GraphModel::served_id(tmp.path()), id);
+    }
     fs::write(tmp.path().join("lily-graph.json"), b"{}").expect("write marker");
+    assert_eq!(
+        crate::registry::checkpoint_architecture(tmp.path()).unwrap(),
+        "graph_ir"
+    );
     assert_eq!(GraphModel::served_id(tmp.path()), "graph_ir");
     assert_eq!(
         GraphModel::served_id(&tmp.path().join("nonexistent-model.gguf")),
@@ -4744,10 +4811,7 @@ fn plan_draft_limits_and_mtp_pairs_edge_cases() {
     let huge_mem = 128u64 << 30;
     assert_eq!(plan_draft_limits(false, 4, None, huge_mem), (0, 0));
     assert_eq!(plan_draft_limits(true, 0, None, huge_mem), (0, 0));
-    assert_eq!(
-        plan_draft_limits(true, 4, None, huge_mem),
-        (4, WIDE_MAX_DRAFTS)
-    );
+    assert_eq!(plan_draft_limits(true, 4, None, huge_mem), (4, WIDE_MAX_DRAFTS));
     assert_eq!(
         plan_draft_limits(true, 16, None, huge_mem),
         (MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS)
@@ -4899,10 +4963,7 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
             SyntheticGgufMeta::U32(cfg.n_head_kv as u32),
         ),
         ("qwen35.attention.key_length", SyntheticGgufMeta::U32(cfg.head_dim as u32)),
-        (
-            "qwen35.attention.value_length",
-            SyntheticGgufMeta::U32(cfg.head_dim as u32),
-        ),
+        ("qwen35.attention.value_length", SyntheticGgufMeta::U32(cfg.head_dim as u32)),
         ("qwen35.rope.dimension_count", SyntheticGgufMeta::U32(cfg.rope_dim as u32)),
         ("qwen35.rope.freq_base", SyntheticGgufMeta::F32(cfg.rope_theta)),
         ("qwen35.feed_forward_length", SyntheticGgufMeta::U32(cfg.ff_dense as u32)),
@@ -5163,18 +5224,42 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     // Finding E: self_gating_drafts must be false when drafting with MTP.
     assert!(!model.self_gating_drafts(&state, 3));
 
+    // Prompt catch-up must still span more rows than a verification window.
+    {
+        let mut prompt_state = model.new_state(&ctx, 32).expect("prompt state");
+        let long = [1u32; crate::graph_ir::runner::MAX_BATCH_ROWS + 1];
+        model
+            .prefill(&ctx, &mut prompt_state, &mut scratch, &long, None)
+            .expect("MTP prompt catch-up");
+        assert_eq!(prompt_state.pos(), long.len());
+    }
+
+    // Early cancellation must not consume the first MTP chunk.
+    let fed = model
+        .prefill_until(&ctx, &mut state, &mut scratch, &[1, 2], None, &|| true)
+        .expect("cancel MTP prefill before submission");
+    assert_eq!(fed, 0);
+    assert_eq!(state.pos(), 0);
+
     // Blocker A regression: warm_up sequence (prefill -> plain decode -> draft_initial).
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut state, &mut scratch, &[1, 2], Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut state,
+            &mut scratch,
+            &[1, 2],
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("warm_up prefill");
-    let mut tok = scratch.next_token().view(0, &[1]).expect("tok").to_u32().expect("u32")[0];
+    let mut tok =
+        scratch.next_token().view(0, &[1]).expect("tok").to_u32().expect("u32")[0];
     for (step, slot) in [(1usize, 0usize), (2, 1)] {
         crate::engine::submit_decode(
             &model,
             &ctx,
             &mut state,
-            &mut scratch,
+            &scratch,
             slot,
             tok,
             Draw { params: &greedy, step },
@@ -5182,7 +5267,12 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
         .expect("plain decode")
         .wait()
         .expect("wait plain decode");
-        tok = scratch.next_token().view(1 - slot, &[1]).expect("tok").to_u32().expect("u32")[0];
+        tok = scratch
+            .next_token()
+            .view(1 - slot, &[1])
+            .expect("tok")
+            .to_u32()
+            .expect("u32")[0];
     }
     let warm_drafts = model
         .draft_initial(&ctx, &mut state, &mut scratch, tok, 3, &greedy, 3)
@@ -5194,10 +5284,17 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut base_state = model.new_state(&ctx, 32).expect("base_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut base_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut base_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("baseline prefill");
     let mut baseline = Vec::with_capacity(5);
-    let mut cur = scratch.next_token().view(0, &[1]).expect("b0").to_u32().expect("u32")[0];
+    let mut cur =
+        scratch.next_token().view(0, &[1]).expect("b0").to_u32().expect("u32")[0];
     baseline.push(cur);
     for step in 1..5 {
         let slot_in = (step - 1) & 1;
@@ -5205,7 +5302,7 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
             &model,
             &ctx,
             &mut base_state,
-            &mut scratch,
+            &scratch,
             slot_in,
             cur,
             Draw { params: &greedy, step },
@@ -5226,16 +5323,39 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut partial_state = model.new_state(&ctx, 32).expect("partial_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut partial_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("partial prefill");
     let snap_at_4 = partial_state.snapshot(&ctx).expect("snapshot at pos 4");
     let _ = model
-        .draft_initial(&ctx, &mut partial_state, &mut scratch, baseline[0], 3, &greedy, 1)
+        .draft_initial(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            baseline[0],
+            3,
+            &greedy,
+            1,
+        )
         .expect("partial draft_initial");
     let wrong0 = (baseline[1] + 1) % cfg.vocab as u32;
     let wrong1 = (baseline[2] + 1) % cfg.vocab as u32;
     let (draws, pending) = model
-        .verify(&ctx, &mut partial_state, &mut scratch, baseline[0], &[wrong0, wrong1], &greedy, 1, 3)
+        .verify(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            baseline[0],
+            &[wrong0, wrong1],
+            &greedy,
+            1,
+            3,
+        )
         .expect("partial verify");
     assert_eq!(draws[0], baseline[1]);
     let _ = model
@@ -5243,7 +5363,16 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
         .expect("partial finish_speculation");
     // Follow-up verify runs with folded MTP catch-up (ms.pos == state.pos() + 1).
     let (draws2, pending2) = model
-        .verify(&ctx, &mut partial_state, &mut scratch, baseline[1], &[baseline[2]], &greedy, 2, 3)
+        .verify(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            baseline[1],
+            &[baseline[2]],
+            &greedy,
+            2,
+            3,
+        )
         .expect("partial follow-up folded verify");
     assert_eq!(draws2[0], baseline[2]);
     assert_eq!(draws2[1], baseline[3]);
@@ -5255,13 +5384,28 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut full_state = model.new_state(&ctx, 32).expect("full_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut full_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut full_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("full prefill");
     let _ = model
         .draft_initial(&ctx, &mut full_state, &mut scratch, baseline[0], 3, &greedy, 1)
         .expect("full draft_initial");
     let (fdraws, fpending) = model
-        .verify(&ctx, &mut full_state, &mut scratch, baseline[0], &[baseline[1], baseline[2]], &greedy, 1, 3)
+        .verify(
+            &ctx,
+            &mut full_state,
+            &mut scratch,
+            baseline[0],
+            &[baseline[1], baseline[2]],
+            &greedy,
+            1,
+            3,
+        )
         .expect("full verify");
     assert_eq!(fdraws[0], baseline[1]);
     assert_eq!(fdraws[1], baseline[2]);
@@ -5293,34 +5437,62 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut whole_state = model.new_state(&ctx, 32).expect("whole_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut whole_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut whole_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("whole prefill");
     let whole_pending = whole_state.snapshot(&ctx).expect("whole snapshot");
     let whole_layout = whole_pending.layout().expect("whole layout");
     let whole_h: Vec<f32> = match whole_layout.last().expect("whole pending_h") {
         crate::engine::Segment::Bytes(b) => bytemuck::cast_slice::<u8, f32>(b).to_vec(),
-        crate::engine::Segment::Host(_) => panic!("expected Bytes segment for pending_h"),
+        crate::engine::Segment::Host(_) => {
+            panic!("expected Bytes segment for pending_h")
+        }
     };
 
     // Poison scratch with an unrelated prefill before the 1-token final step.
     let mut poison_state = model.new_state(&ctx, 32).expect("poison_state");
     model
-        .prefill(&ctx, &mut poison_state, &mut scratch, &[15, 14, 13, 12], Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut poison_state,
+            &mut scratch,
+            &[15, 14, 13, 12],
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("poison prefill");
 
     let mut split_state = model.new_state(&ctx, 32).expect("split_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut split_state, &mut scratch, &prompt[..prompt.len() - 1], None)
+        .prefill(
+            &ctx,
+            &mut split_state,
+            &mut scratch,
+            &prompt[..prompt.len() - 1],
+            None,
+        )
         .expect("split prefix prefill");
     model
-        .prefill(&ctx, &mut split_state, &mut scratch, &prompt[prompt.len() - 1..], Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut split_state,
+            &mut scratch,
+            &prompt[prompt.len() - 1..],
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("split 1-token final prefill");
     let split_pending = split_state.snapshot(&ctx).expect("split snapshot");
     let split_layout = split_pending.layout().expect("split layout");
     let split_h: Vec<f32> = match split_layout.last().expect("split pending_h") {
         crate::engine::Segment::Bytes(b) => bytemuck::cast_slice::<u8, f32>(b).to_vec(),
-        crate::engine::Segment::Host(_) => panic!("expected Bytes segment for pending_h"),
+        crate::engine::Segment::Host(_) => {
+            panic!("expected Bytes segment for pending_h")
+        }
     };
     assert_eq!(whole_h.len(), split_h.len());
     let max_diff = whole_h
@@ -5332,4 +5504,158 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
         max_diff <= 1e-2,
         "1-token final prefill left MTP pending_h stale (max_diff={max_diff})"
     );
+}
+
+#[test]
+fn graph_model_gguf_dispatch_validation_sidecar_and_mmproj_errors() {
+    use crate::engine::LoadOptions;
+
+    let h = 16usize;
+    let vocab = 16usize;
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+    let embed_bytes = vec![0u8; h * vocab * 2];
+    let norm_bytes = vec![0u8; h * 4];
+    let tensors = vec![
+        ("token_embd.weight", vec![h as u64, vocab as u64], bf16_id, embed_bytes),
+        ("output_norm.weight", vec![h as u64], f32_id, norm_bytes.clone()),
+        ("blk.0.attn_norm.weight", vec![h as u64], f32_id, norm_bytes),
+    ];
+
+    let valid_spec = ModelGraphSpec {
+        schema_version: crate::graph_ir::SCHEMA_VERSION,
+        name: "synthetic-generic".into(),
+        arch_family: "synthetic_generic".into(),
+        dims: ModelDims {
+            vocab_size: vocab,
+            hidden_size: h,
+            num_layers: 1,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            head_dim: h,
+            intermediate_size: h,
+            rms_norm_eps: 1e-5,
+            max_position_embeddings: 32,
+            eos_token_ids: vec![2],
+            tie_word_embeddings: true,
+        },
+        rope: crate::graph_ir::RopeSpec {
+            theta: 10_000.0,
+            partial_rotary_factor: 1.0,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd.weight".into(),
+            final_norm: "output_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: None,
+            logit_scale: None,
+            logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
+        },
+        stream_topology: crate::graph_ir::StreamTopology::SingleStream,
+        skip_prefixes: Vec::new(),
+        layer_templates: BTreeMap::from([(
+            "norm_only".into(),
+            vec![GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "x".into(),
+                weight: "blk.{layer}.attn_norm.weight".into(),
+                eps: 1e-5,
+                zero_centered: false,
+            }],
+        )]),
+        layer_schedule: vec!["norm_only".into()],
+    };
+
+    let tmp = TempDir::new("gguf-dispatch");
+    let gguf_path = write_synthetic_gguf_with_meta(
+        tmp.path(),
+        "model.gguf",
+        &[("general.architecture", SyntheticGgufMeta::Str("synthetic_generic"))],
+        &tensors,
+    );
+    let gguf = crate::gguf::Gguf::open(&gguf_path).expect("open gguf");
+    validate_spec_gguf(&valid_spec, &gguf).unwrap_or_else(|r| {
+        panic!("synthetic generic spec must validate:\n{}", r.to_repair_prompt())
+    });
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+
+    // 1. Direct bare GGUF with unsupported architecture fails with preset error.
+    let err =
+        match GraphModel::load_locked(&ctx, &gguf_path, &LoadOptions::default(), || {
+            Ok(())
+        }) {
+            Ok(_) => panic!("expected unsupported preset error"),
+            Err(err) => err,
+        };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no built-in graph_ir preset for GGUF"),
+        "unexpected unsupported-arch error: {msg}"
+    );
+
+    // 2. Explicit lily-graph.json validation runs BEFORE --loop-sidecar rejection.
+    let mut invalid_spec = valid_spec.clone();
+    invalid_spec.dims.num_layers = 2;
+    fs::write(
+        tmp.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&invalid_spec).expect("invalid spec json"),
+    )
+    .expect("write invalid lily-graph.json");
+    let sidecar_opts = LoadOptions {
+        loop_sidecar: Some(crate::engine::sidecar::LoopSidecarOptions {
+            path: tmp.path().join("unused.sidecar"),
+            num_passes: None,
+            adaptive: None,
+            tau_p1: None,
+            tau_p2: None,
+        }),
+        ..LoadOptions::default()
+    };
+    let err = match GraphModel::load_locked(&ctx, tmp.path(), &sidecar_opts, || Ok(()))
+    {
+        Ok(_) => panic!("expected explicit validation error before sidecar check"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("lily-graph.json") && !msg.contains("--loop-sidecar"),
+        "expected explicit validation error before sidecar check, got: {msg}"
+    );
+
+    // 3. Valid explicit non-Qwen4 lily-graph.json + GGUF rejects --loop-sidecar.
+    fs::write(
+        tmp.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&valid_spec).expect("valid spec json"),
+    )
+    .expect("write valid lily-graph.json");
+    let err = match GraphModel::load_locked(&ctx, tmp.path(), &sidecar_opts, || Ok(()))
+    {
+        Ok(_) => panic!("expected --loop-sidecar error"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("--loop-sidecar is only supported for Qwen4 checkpoints"),
+        "unexpected sidecar error: {err}"
+    );
+
+    // 4. Valid explicit generic lily-graph.json + GGUF rejects --mmproj with dir path.
+    let mmproj_opts = LoadOptions {
+        mmproj: Some(tmp.path().join("mmproj.gguf")),
+        ..LoadOptions::default()
+    };
+    let err = match GraphModel::load_locked(&ctx, tmp.path(), &mmproj_opts, || Ok(())) {
+        Ok(_) => panic!("expected --mmproj rejection"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    let expected = format!(
+        "--mmproj is not supported for lily-graph.json checkpoints ({})",
+        tmp.path().display()
+    );
+    assert!(msg.contains(&expected), "unexpected mmproj error: {msg}");
 }

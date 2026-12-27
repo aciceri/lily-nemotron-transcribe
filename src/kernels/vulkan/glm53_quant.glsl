@@ -12,14 +12,25 @@
 
 // A product pinned as written (`precise`), declared as `name`; see
 // common.glsl for the two forms.
-#ifdef LILY_PRECISE_LEGACY
-#define GLM53_PRECISE_MUL(name, a, b) precise float name = (a) * (b)
-#else
+#if defined(GLM53_EXACT_GEMV_WEIGHTS) || !defined(LILY_PRECISE_LEGACY)
 float glm53_precise_mul(float a, float b) {
     precise float r = a * b;
     return r;
 }
+#endif
+#ifdef LILY_PRECISE_LEGACY
+#define GLM53_PRECISE_MUL(name, a, b) precise float name = (a) * (b)
+#else
 #define GLM53_PRECISE_MUL(name, a, b) const float name = glm53_precise_mul(a, b)
+#endif
+
+// Even an exact weight can be reassociated with the activation multiply
+// on Borealis. Pin the GEMV product through parameters, so glslang leaves
+// the dot's FMAs alone (see common.glsl). Keep other schedules unchanged.
+#ifdef GLM53_EXACT_GEMV_WEIGHTS
+#define GLM53_WEIGHT(scale, value) glm53_precise_mul(scale, value)
+#else
+#define GLM53_WEIGHT(scale, value) ((scale) * (value))
 #endif
 
 // Type ids (GGUF): the kernels take the type as a compile-time constant.
@@ -164,6 +175,28 @@ void glm53_decode_iq2_xxs(uint64_t row, uint t, out float w[32]) {
     const uint ib = t & 7u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const uint64_t q = b + 2u + 8u * ib;
+#ifdef GLM53_EXACT_GEMV_WEIGHTS
+    // Reuse the dot kernel's packed grid. A word holds values k and k+4.
+    const u16vec4 packed = GlmU16x4(q).v[0];
+    const uint indices = pack32(packed.xy), aux = pack32(packed.zw);
+    const float scale = 0.125 * d * float(2u * (aux >> 28u) + 1u);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint g = (indices >> (8u * l)) & 0xffu;
+        const uint s7 = (aux >> (7u * l)) & 127u;
+        // A second sign lookup cost 13% on the M1 Air (2026-12-27) at
+        // one row (2048 x 2304). Put signs 0..3 in bits 12..15 and 4..6
+        // in 28..30, then supply sign 7 from parity. Shift each pair into
+        // the two vacant sign bits of the positive half magnitudes.
+        const uint signs = bitfieldInsert(s7 * 0x01001000u, uint(bitCount(s7)), 31, 1);
+        const uvec4 mask = uvec4(0x10001000u, 0x20002000u, 0x40004000u, 0x80008000u);
+        const uvec4 code = glm53_iq2xxs_grid_h[g] + ((uvec4(signs) & mask) << uvec4(3u, 2u, 1u, 0u));
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            const vec2 pair = unpackHalf2x16(code[k]);
+            w[8u * l + k] = GLM53_WEIGHT(scale, pair.x);
+            w[8u * l + k + 4u] = GLM53_WEIGHT(scale, pair.y);
+        }
+    }
+#else
     const uint aux0 = uint(U16(q).v[0]) | (uint(U16(q).v[1]) << 16u);
     const uint aux1 = uint(U16(q).v[2]) | (uint(U16(q).v[3]) << 16u);
     const float scale = 0.125 * d * float(2u * (aux1 >> 28u) + 1u);
@@ -178,6 +211,7 @@ void glm53_decode_iq2_xxs(uint64_t row, uint t, out float w[32]) {
             w[8u * l + k] = scale * ((signs >> k & 1u) != 0u ? -v : v);
         }
     }
+#endif
 }
 
 // Gemma 4's types, compiled only into the kernels that take them (a file
@@ -193,8 +227,14 @@ void glm53_decode_q4_0(uint64_t row, uint t, out float w[32]) {
         const uint pair = uint(U16(b + 2u).v[i]);
         [[unroll]] for (uint k = 0u; k < 2u; k++) {
             const uint byte = (pair >> (8u * k)) & 0xffu;
+#ifdef GLM53_EXACT_GEMV_WEIGHTS
+            // Subtract the bias in F32. Both nibbles convert exactly.
+            w[2u * i + k] = GLM53_WEIGHT(d, float(byte & 0xfu) - 8.0);
+            w[2u * i + k + 16u] = GLM53_WEIGHT(d, float(byte >> 4u) - 8.0);
+#else
             w[2u * i + k] = float(int(byte & 0xfu) - 8) * d;
             w[2u * i + k + 16u] = float(int(byte >> 4u) - 8) * d;
+#endif
         }
     }
 }
@@ -226,8 +266,8 @@ void glm53_decode_iq4_nl(uint64_t row, uint t, out float w[32]) {
         const uint pair = uint(U16(b + 2u).v[i]);
         [[unroll]] for (uint k = 0u; k < 2u; k++) {
             const uint byte = (pair >> (8u * k)) & 0xffu;
-            w[2u * i + k] = d * glm53_iq4nl_value(byte & 0xfu);
-            w[2u * i + k + 16u] = d * glm53_iq4nl_value(byte >> 4u);
+            w[2u * i + k] = GLM53_WEIGHT(d, glm53_iq4nl_value(byte & 0xfu));
+            w[2u * i + k + 16u] = GLM53_WEIGHT(d, glm53_iq4nl_value(byte >> 4u));
         }
     }
 }
@@ -415,8 +455,8 @@ void glm53_decode_iq4_xs(uint64_t row, uint t, out float w[32]) {
         const uint pair = uint(U16(qs).v[i]);
         [[unroll]] for (uint k = 0u; k < 2u; k++) {
             const uint byte = (pair >> (8u * k)) & 0xffu;
-            w[2u * i + k] = dl * glm53_iq4xs_value(byte & 0xfu);
-            w[2u * i + k + 16u] = dl * glm53_iq4xs_value(byte >> 4u);
+            w[2u * i + k] = GLM53_WEIGHT(dl, glm53_iq4xs_value(byte & 0xfu));
+            w[2u * i + k + 16u] = GLM53_WEIGHT(dl, glm53_iq4xs_value(byte >> 4u));
         }
     }
 }

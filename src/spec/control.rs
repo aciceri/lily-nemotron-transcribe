@@ -14,8 +14,8 @@
 //! - [`HybridDrafter`] performs reactive switching between sliding-window
 //!   DFlash2 and full-context MTP with hysteresis cooldown.
 //! - [`ContextCopy`] maintains a compact two-way rolling 3-gram/4-gram suffix
-//!   table over the prompt and generated tokens, proposing verbatim
-//!   continuations at zero GPU draft cost.
+//!   table over the prompt and generated tokens. It proposes copies and
+//!   repeated one-token edits at zero GPU draft cost.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -1012,9 +1012,16 @@ impl AdaptiveDepth {
     /// Resets adaptive depth, latency, and acceptance EWMAs to a clean baseline
     /// when a hybrid session hands off from DFlash2 to MTP.
     pub fn reset_for_drafter_switch(&mut self) {
+        self.reset_for_drafter_switch_with_ramp(self.serial_ramp);
+    }
+
+    /// Like [`Self::reset_for_drafter_switch`], also configuring `serial_ramp`
+    /// for the newly active drafter (for example when switching from
+    /// self-gating DFlash2 to serial-ramped native MTP).
+    pub fn reset_for_drafter_switch_with_ramp(&mut self, serial_ramp: bool) {
         *self = Self::new(self.max_drafts, self.enabled)
             .with_plain_steps(self.plain)
-            .with_serial_ramp(self.serial_ramp);
+            .with_serial_ramp(serial_ramp);
     }
 
     /// Updates only the acceptance estimates for [`ContextCopy`] without
@@ -1233,6 +1240,9 @@ pub struct ContextCopy {
     buckets3: HashMap<u64, Vec<u32>>,
     /// Active continuation cursor (0-based end index of the matched occurrence).
     cursor_end: Option<usize>,
+    substitute: bool,
+    /// Source and output positions of the latest repeated substitution.
+    edit: Option<(usize, usize)>,
     /// End index from the most recent `propose_suffix` call.
     last_proposed_end: Cell<Option<usize>>,
     /// Consecutive full-copy acceptances driving the escalating wide ladder.
@@ -1274,6 +1284,9 @@ pub const MAX_COPY: usize = 15;
 /// Ceiling for escalating wide verbatim bursts when the verifier supports them.
 pub const CONTEXT_COPY_WIDE_MAX: usize = 511;
 const MIN_COPY: usize = 2;
+/// Check nearby alignments before inferring a single-token substitution.
+const ALIGNMENT_SEARCH: usize = 4;
+const REJOIN_MATCH: usize = 4;
 /// `(minimum_match_len, burst_width)` ladder indexed by `whole_copies`.
 const WIDE_LADDER: [(usize, usize); 4] =
     [(MAX_COPY, MAX_COPY), (30, 63), (64, 255), (64, CONTEXT_COPY_WIDE_MAX)];
@@ -1320,6 +1333,8 @@ impl ContextCopy {
                 table3: Vec::new(),
                 buckets3: HashMap::new(),
                 cursor_end: None,
+                substitute: false,
+                edit: None,
                 last_proposed_end: Cell::new(None),
                 whole_copies: 0,
                 prev_full_copy: false,
@@ -1334,6 +1349,8 @@ impl ContextCopy {
         }
         Self {
             wide_window,
+            substitute: wide_window
+                && parse_env_bool_default_on("LILY_CONTEXT_COPY_SUBSTITUTE"),
             table4: vec![[0, 0]; TABLE_SIZE],
             table3: vec![[0, 0]; TABLE_SIZE],
             ..Self::suffix_only()
@@ -1352,6 +1369,8 @@ impl ContextCopy {
             table3: Vec::new(),
             buckets3: HashMap::with_capacity(4096),
             cursor_end: None,
+            substitute: false,
+            edit: None,
             last_proposed_end: Cell::new(None),
             whole_copies: 0,
             prev_full_copy: false,
@@ -1405,6 +1424,7 @@ impl ContextCopy {
             self.table4.fill([0, 0]);
             self.buckets3.clear();
             self.cursor_end = None;
+            self.edit = None;
             self.last_proposed_end.set(None);
             start = 0;
         }
@@ -1471,6 +1491,19 @@ impl ContextCopy {
     /// copies) and breaking ties among repeated blocks up to
     /// [`SUFFIX_DEEP_MATCH`].
     pub fn propose_suffix(&self, wide_limit: usize) -> Option<(Vec<u32>, usize)> {
+        let mut out = Vec::new();
+        let best_len = self.propose_suffix_into(wide_limit, &mut out)?;
+        Some((out, best_len))
+    }
+
+    /// Zero-allocation variant of [`Self::propose_suffix`] that writes the
+    /// proposed continuation into `out` (reusing its capacity) and returns the
+    /// backward suffix match length.
+    pub fn propose_suffix_into(
+        &self,
+        wide_limit: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
         self.last_proposed_end.set(None);
         if !self.enabled || self.cooldown > 0 || wide_limit < MIN_COPY {
             return None;
@@ -1586,7 +1619,9 @@ impl ContextCopy {
             return None;
         }
         self.last_proposed_end.set(Some(end));
-        Some((self.history[end + 1..end + 1 + len].to_vec(), best_len))
+        out.clear();
+        out.extend_from_slice(&self.history[end + 1..end + 1 + len]);
+        Some(best_len)
     }
 
     /// Looks up the most recent earlier match of the current trailing 4-gram
@@ -1596,6 +1631,20 @@ impl ContextCopy {
         max_len: usize,
         allow_trigram: bool,
     ) -> Option<(Vec<u32>, usize)> {
+        let mut out = Vec::new();
+        let order = self.propose_into(max_len, allow_trigram, &mut out)?;
+        Some((out, order))
+    }
+
+    /// Zero-allocation variant of [`Self::propose`] that writes the matched
+    /// span into `out` (reusing its capacity) and returns the matched n-gram
+    /// order (`4` or `3`).
+    pub fn propose_into(
+        &self,
+        max_len: usize,
+        allow_trigram: bool,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
         if self.table3.is_empty() || self.cooldown > 0 || max_len == 0 {
             return None;
         }
@@ -1614,7 +1663,8 @@ impl ContextCopy {
                 }
                 let end = m - 1;
                 if self.history[end - 3..=end] == self.history[n - 4..n] {
-                    return Some((self.copy_span(end + 1, n, max_len), 4));
+                    self.copy_span_into(end + 1, n, max_len, out);
+                    return Some(4);
                 }
             }
         }
@@ -1628,21 +1678,90 @@ impl ContextCopy {
                 }
                 let end = m - 1;
                 if self.history[end - 2..=end] == self.history[n - 3..n] {
-                    return Some((self.copy_span(end + 1, n, max_len), 3));
+                    self.copy_span_into(end + 1, n, max_len, out);
+                    return Some(3);
                 }
             }
         }
         None
     }
 
-    fn copy_span(&self, start: usize, n: usize, max_len: usize) -> Vec<u32> {
+    fn copy_span_into(
+        &self,
+        start: usize,
+        n: usize,
+        max_len: usize,
+        out: &mut Vec<u32>,
+    ) {
         let period = n - start;
-        let mut out = Vec::with_capacity(max_len);
+        out.clear();
+        out.reserve(max_len);
         for i in 0..max_len {
             let idx = start + (i % period);
             out.push(self.history[idx]);
         }
-        out
+    }
+
+    /// A single correction often applies only once. Require the previous
+    /// mismatch on the same alignment to be the very same replacement.
+    fn repeated_edit(&self, source: usize, tail: usize) -> bool {
+        self.history[..source]
+            .iter()
+            .rev()
+            .zip(self.history[..tail].iter().rev())
+            .take(256)
+            .find(|(a, b)| a != b)
+            == Some((&self.history[source], &self.history[tail]))
+    }
+
+    /// A copied span interrupted by a one-token substitution may repeat
+    /// that edit. Confirm the alignment from committed text on both sides,
+    /// then propose the same substitution while the original span lasts.
+    /// Every proposed token still goes through the target verifier.
+    fn substitute_into(&self, wide_limit: usize, out: &mut Vec<u32>) -> bool {
+        let Some((source, committed)) = self.edit else { return false };
+        let recent = &self.history[committed..];
+        let old = &self.history[source..committed];
+        let offset = recent.len();
+        if !self.proven_wide
+            || offset <= REJOIN_MATCH
+            || old.len() < offset + MIN_COPY
+            || old[1..=REJOIN_MATCH] != recent[1..=REJOIN_MATCH]
+        {
+            return false;
+        }
+        // The first matching continuation establishes the mapping. After
+        // that, only extend the same source cursor on fully accepted bursts.
+        let continuing =
+            self.prev_full_copy && self.cursor_end == Some(source + offset - 1);
+        let width = if continuing {
+            let steps = self.whole_copies.clamp(1, WIDE_LADDER.len());
+            WIDE_LADDER[steps - 1].1
+        } else {
+            if offset > MAX_COPY
+                || old[1..offset] != recent[1..]
+                || (0..=ALIGNMENT_SEARCH)
+                    .any(|i| i != 1 && old.get(i..i + offset - 1) == Some(&recent[1..]))
+            {
+                return false;
+            }
+            MAX_COPY
+        };
+        let take = width.min(wide_limit).min(self.max_copy_cap).min(old.len() - offset);
+        if take < MIN_COPY {
+            return false;
+        }
+        self.last_proposed_end.set(Some(source + offset - 1));
+        out.clear();
+        out.extend(
+            old[offset..offset + take]
+                .iter()
+                .map(|&token| if token == old[0] { recent[0] } else { token }),
+        );
+        if trace_spec_env() {
+            eprintln!("trace context_copy substitution drafts={take}");
+        }
+        true
     }
 
     /// Combines MTP head proposals with a context-copy match (greedy mode).
@@ -1671,12 +1790,40 @@ impl ContextCopy {
         mtp_alpha: f64,
         allow_short_greedy: bool,
     ) -> (Vec<u32>, bool) {
+        let mut out = Vec::new();
+        let used_copy = self.merge_with_alpha_into(
+            mtp,
+            mtp_limit,
+            wide_limit,
+            mtp_alpha,
+            allow_short_greedy,
+            &mut out,
+        );
+        (out, used_copy)
+    }
+
+    /// Zero-allocation variant of [`Self::merge_with_alpha`] writing the
+    /// selected proposals into `out` in place and returning whether they came
+    /// from `ContextCopy`.
+    pub fn merge_with_alpha_into(
+        &self,
+        mtp: &[u32],
+        mtp_limit: usize,
+        wide_limit: usize,
+        mtp_alpha: f64,
+        allow_short_greedy: bool,
+        out: &mut Vec<u32>,
+    ) -> bool {
         let mtp_capped = &mtp[..mtp.len().min(mtp_limit)];
         if !self.enabled || self.cooldown > 0 || (mtp_limit == 0 && wide_limit == 0) {
-            return (mtp_capped.to_vec(), false);
+            out.clear();
+            out.extend_from_slice(mtp_capped);
+            return false;
         }
-        if let Some((suffix_copy, _match_len)) = self.propose_suffix(wide_limit) {
-            return (suffix_copy, true);
+        if self.substitute_into(wide_limit, out)
+            || self.propose_suffix_into(wide_limit, out).is_some()
+        {
+            return true;
         }
         // Seamless ContextCopy -> DFlash2/MTP handoff (oMLX #6876): when a
         // wide verbatim copy streak just exited while neural drafting was
@@ -1684,35 +1831,43 @@ impl ContextCopy {
         // of hijacking with a low-confidence 4-gram fallback so the caller
         // immediately runs a fresh DFlash2/MTP draft with zero wasted verify step.
         if self.exited_verbatim_streak && mtp_capped.is_empty() {
-            return (Vec::new(), false);
+            out.clear();
+            return false;
         }
         if !allow_short_greedy || mtp_limit == 0 {
-            return (mtp_capped.to_vec(), false);
+            out.clear();
+            out.extend_from_slice(mtp_capped);
+            return false;
         }
-        let Some((copy, order)) = self.propose(mtp_limit, true) else {
-            return (mtp_capped.to_vec(), false);
+        let Some(order) = self.propose_into(mtp_limit, true, out) else {
+            out.clear();
+            out.extend_from_slice(mtp_capped);
+            return false;
         };
-        if copy.is_empty() {
-            return (mtp_capped.to_vec(), false);
+        if out.is_empty() {
+            out.extend_from_slice(mtp_capped);
+            return false;
         }
         let full_prefix_agrees = !mtp_capped.is_empty()
-            && copy.len() > mtp_capped.len()
-            && copy.starts_with(mtp_capped);
+            && out.len() > mtp_capped.len()
+            && out.starts_with(mtp_capped);
         if full_prefix_agrees {
-            return (copy, true);
+            return true;
         }
         if mtp_capped.is_empty() && order == 4 {
-            return (copy, true);
+            return true;
         }
         let weak_mtp = mtp_alpha < 0.65
             || (self.copy_steps >= 2 && self.copy_alpha > mtp_alpha + 0.05);
         if weak_mtp && order == 4 {
-            let agrees0 = mtp_capped.first().is_some_and(|&t| t == copy[0]);
-            if agrees0 || (copy.len() >= 2 && copy.len() > mtp_capped.len()) {
-                return (copy, true);
+            let agrees0 = mtp_capped.first().is_some_and(|&t| t == out[0]);
+            if agrees0 || (out.len() >= 2 && out.len() > mtp_capped.len()) {
+                return true;
             }
         }
-        (mtp_capped.to_vec(), false)
+        out.clear();
+        out.extend_from_slice(mtp_capped);
+        false
     }
 
     /// Records the verify outcome so spurious matches cool down cleanly.
@@ -1750,12 +1905,25 @@ impl ContextCopy {
         let was_verbatim_streak = self.in_verbatim_streak();
         self.exited_verbatim_streak = false;
         if used_copy {
+            if accepted < drafted || last_end.is_none() {
+                self.edit = None;
+            }
             if let Some(end) = last_end {
                 let next_end = end.saturating_add(accepted).saturating_add(1);
-                if (accepted > 0 || clamped)
-                    && next_end < self.history.len()
-                    && self.history.last() == Some(&self.history[next_end])
-                {
+                let aligned = next_end < self.history.len()
+                    && self.history.last() == Some(&self.history[next_end]);
+                // A correction or a bonus can be the first changed token. Never
+                // carry the previous mapping across a second disagreement.
+                if self.substitute && !aligned {
+                    let tail = self.history.len().saturating_sub(1);
+                    self.edit = (was_verbatim_streak
+                        && !clamped
+                        && drafted > 0
+                        && next_end < tail
+                        && self.repeated_edit(next_end, tail))
+                    .then_some((next_end, tail));
+                }
+                if (accepted > 0 || clamped) && aligned {
                     self.cursor_end = Some(next_end);
                 } else if accepted < drafted {
                     self.cursor_end = None;
@@ -1844,6 +2012,22 @@ pub enum HandoffAction {
     /// before the next verify pass so zero verify steps are wasted.
     DraftFresh { drafter: DrafterKind, budget: usize },
     /// No speculative proposals should be verified on the next step.
+    PlainStep,
+}
+
+/// Zero-allocation result of [`SpecController::plan_next_proposals_into`].
+/// When [`Self::UseProposals`] is returned, the caller's `out` buffer holds the
+/// selected proposals in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedProposals {
+    /// Proposals were written in place into the caller's buffer.
+    UseProposals(ProposalSource),
+    /// A verbatim `ContextCopy` streak exited while neural drafting was
+    /// suppressed: run a fresh neural draft immediately before the next verify
+    /// pass so zero verify steps are wasted.
+    DraftFresh { drafter: DrafterKind, budget: usize },
+    /// No speculative proposals should be verified on the next step (`out` is
+    /// empty).
     PlainStep,
 }
 
@@ -1973,6 +2157,22 @@ impl SpecController {
         remaining_budget: usize,
         used_copy: bool,
     ) -> usize {
+        self.next_verify_draft_budget_with_gating(
+            remaining_budget,
+            used_copy,
+            self.is_self_gating(),
+        )
+    }
+
+    /// Like [`Self::next_verify_draft_budget`], using an explicit `self_gating`
+    /// flag when the model owns the live hybrid drafter state (for example
+    /// `generate::speculate_checkpointed`).
+    pub fn next_verify_draft_budget_with_gating(
+        &self,
+        remaining_budget: usize,
+        used_copy: bool,
+        self_gating: bool,
+    ) -> usize {
         if remaining_budget == 0 {
             return 0;
         }
@@ -1983,9 +2183,33 @@ impl SpecController {
             return 0;
         }
         let cap = self.policy.effective_draft_cap(drafter);
-        let want =
-            if self.is_self_gating() { cap } else { self.adaptive.depth().min(cap) };
+        let want = if self_gating { cap } else { self.adaptive.depth().min(cap) };
         want.min(remaining_budget)
+    }
+
+    /// Synchronizes policy and adaptive depth when a model-owned hybrid drafter
+    /// transitions between a self-gating drafter (DFlash2) and an adaptive-depth
+    /// drafter (MTP).
+    pub fn sync_self_gating(
+        &mut self,
+        was_self_gated: bool,
+        now_self_gated: bool,
+        max_drafts: usize,
+        serial_ramp: bool,
+    ) {
+        if was_self_gated && !now_self_gated {
+            self.adaptive.reset_for_drafter_switch_with_ramp(serial_ramp);
+        }
+        self.policy = if now_self_gated {
+            DraftPolicy::DFlash2 { max_drafts, gated: true, tree_enabled: false }
+        } else {
+            DraftPolicy::Mtp {
+                max_drafts,
+                gated: false,
+                narrow_head: false,
+                serial_ramp,
+            }
+        };
     }
 
     /// Observes a completed verify step, updating `ContextCopy`,
@@ -2001,6 +2225,31 @@ impl SpecController {
         step_ms: f64,
         clamped: bool,
     ) -> HandoffTransition {
+        let self_gating = self.is_self_gating();
+        self.observe_verify_with_gating(
+            pos,
+            source,
+            proposed,
+            accepted,
+            step_ms,
+            clamped,
+            self_gating,
+        )
+    }
+
+    /// Like [`Self::observe_verify`], taking an explicit `self_gating` flag
+    /// describing the drafter that produced the just-verified proposals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_verify_with_gating(
+        &mut self,
+        pos: usize,
+        source: ProposalSource,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        clamped: bool,
+        self_gating: bool,
+    ) -> HandoffTransition {
         let used_copy = source == ProposalSource::ContextCopy;
         let was_copy = self.last_verified_source == ProposalSource::ContextCopy;
         self.last_verified_source = source;
@@ -2011,8 +2260,8 @@ impl SpecController {
             self.adaptive.alpha(),
             clamped,
         );
-        if !used_copy && proposed > 0 {
-            if self.is_self_gating() {
+        if !used_copy {
+            if self_gating {
                 self.adaptive.observe_alpha_only(proposed, accepted, false);
             } else {
                 self.adaptive.observe(proposed, accepted, step_ms);
@@ -2074,57 +2323,91 @@ impl SpecController {
         copy_limit: usize,
         greedy: bool,
     ) -> HandoffAction {
+        let mut proposals = Vec::new();
+        let self_gating = self.is_self_gating();
+        match self.plan_next_proposals_into(
+            neural_proposals,
+            neural_was_skipped,
+            remaining_budget,
+            copy_limit,
+            greedy,
+            self_gating,
+            &mut proposals,
+        ) {
+            PlannedProposals::UseProposals(source) => {
+                HandoffAction::UseProposals { proposals, source }
+            }
+            PlannedProposals::DraftFresh { drafter, budget } => {
+                HandoffAction::DraftFresh { drafter, budget }
+            }
+            PlannedProposals::PlainStep => HandoffAction::PlainStep,
+        }
+    }
+
+    /// Zero-allocation variant of [`Self::plan_next_proposals`] that writes
+    /// selected proposals in place into `out` (reusing its capacity across
+    /// decode steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_next_proposals_into(
+        &mut self,
+        neural_proposals: &[u32],
+        neural_was_skipped: bool,
+        remaining_budget: usize,
+        copy_limit: usize,
+        greedy: bool,
+        self_gating: bool,
+        out: &mut Vec<u32>,
+    ) -> PlannedProposals {
         if remaining_budget == 0 || matches!(self.policy, DraftPolicy::None) {
+            out.clear();
             self.active_source = ProposalSource::None;
-            return HandoffAction::PlainStep;
+            return PlannedProposals::PlainStep;
         }
         let neural_drafter = self.active_neural_drafter();
         let target_k = match neural_drafter {
             Some(d) => {
                 let cap = self.policy.effective_draft_cap(d);
-                let want = if self.is_self_gating() {
-                    cap
-                } else {
-                    self.adaptive.depth().min(cap)
-                };
+                let want =
+                    if self_gating { cap } else { self.adaptive.depth().min(cap) };
                 want.min(remaining_budget)
             }
             None => 0,
         };
-        let (proposals, used_copy) = self.copy.merge_with_alpha(
+        let used_copy = self.copy.merge_with_alpha_into(
             neural_proposals,
             target_k,
             copy_limit.min(remaining_budget),
             self.adaptive.alpha(),
             greedy,
+            out,
         );
-        if used_copy && !proposals.is_empty() {
+        if used_copy && !out.is_empty() {
             self.active_source = ProposalSource::ContextCopy;
-            return HandoffAction::UseProposals {
-                proposals,
-                source: ProposalSource::ContextCopy,
-            };
+            return PlannedProposals::UseProposals(ProposalSource::ContextCopy);
         }
-        if !proposals.is_empty()
+        if !out.is_empty()
             && let Some(d) = neural_drafter
         {
             self.active_source = ProposalSource::Neural(d);
-            return HandoffAction::UseProposals {
-                proposals,
-                source: ProposalSource::Neural(d),
-            };
+            return PlannedProposals::UseProposals(ProposalSource::Neural(d));
         }
         if neural_was_skipped
             && target_k > 0
             && let Some(d) = neural_drafter
         {
+            out.clear();
             self.active_source = ProposalSource::Neural(d);
-            return HandoffAction::DraftFresh { drafter: d, budget: target_k };
+            return PlannedProposals::DraftFresh { drafter: d, budget: target_k };
         }
+        out.clear();
         self.active_source = ProposalSource::None;
-        HandoffAction::PlainStep
+        PlannedProposals::PlainStep
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/context_copy_substitute.rs"]
+mod context_copy_substitute;
 
 #[cfg(test)]
 #[path = "../../tests/unit/spec_control.rs"]

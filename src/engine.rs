@@ -11,7 +11,7 @@ pub(crate) mod draft_vocab;
 pub mod media;
 pub mod memory;
 pub mod ngram;
-pub(crate) mod prefill;
+pub mod prefill;
 pub(crate) mod proposals;
 pub(crate) mod rows;
 pub mod scheduling;
@@ -547,10 +547,10 @@ pub struct LoadOptions {
     /// ranking); `None` persists nothing. `LILY_EXPERT_USAGE_OUT` overrides
     /// it.
     pub expert_usage_out: Option<std::path::PathBuf>,
-    /// The session the server keeps room for when the expert cache engages
-    /// (its `--max-seq` and checkpoints per session): the plan reserves one
-    /// full session and the server budgets exactly that. `None` (the bench,
-    /// the probes) reserves nothing.
+    /// The server's requested session for expert planning. The automatic
+    /// native plan reserves it in full. GGUF sizes the expert slab using
+    /// this context and the configured snapshot count, then fits the final
+    /// context. Benchmarks and probes leave this unset.
     pub session_context: Option<memory::SessionContext>,
     /// The attention K/V caches' element format (`--kv-cache`).
     pub kv_format: crate::kernels::attention::KvFormat,
@@ -573,9 +573,10 @@ pub struct LoadOptions {
     /// `LILY_LOOP_SIDECAR` when `None`).
     pub loop_sidecar: Option<crate::engine::sidecar::LoopSidecarOptions>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
-    /// its decode checkpoints when those are on. Gemma 4 fits the context
-    /// of `memory_limit` around them; `None` (the bench, the tools) means
-    /// the server's defaults.
+    /// its decode checkpoints when those are on. Qwen4 GGUF and Gemma 4
+    /// fit the context around them. When omitted, the final GGUF context
+    /// fit uses the server defaults. A supplied session reservation still
+    /// sets the snapshot count for the preliminary GGUF expert estimate.
     pub session_checkpoints: Option<usize>,
     /// Repack `Q8_0` projection weights into 16x32 NAX tile layout at load
     /// time (`--repack-q8`; `LILY_REPACK_Q8=1`). Adds ~1-2s to load time for
@@ -1170,6 +1171,59 @@ pub trait Prefill: ModelState {
     ) -> Result<Vec<(media::MediaSpan, Vec<f32>)>> {
         let _ = (ctx, scratch, media, reused);
         anyhow::bail!("this model has no multimodal towers loaded")
+    }
+
+    /// Safe sub-chunk slicing bounds for decode-contended prefill scheduling.
+    ///
+    /// Returns `None` for backends that do not opt into bounded prefill
+    /// slicing; callers then fall back to full [`Self::prefill_until`] chunks.
+    fn prefill_chunk_constraints(&self) -> Option<prefill::PrefillChunkConstraints> {
+        None
+    }
+
+    /// Runs a single bounded prefill slice of at most `max_tokens` from
+    /// `tokens` without a draw, stopping before executing if `stop()` returns
+    /// true. The state is left at a valid resumable boundary with all
+    /// assistant/speculative context updated for the fed slice.
+    ///
+    /// The default implementation ignores `max_tokens` and runs one full chunk
+    /// via [`Self::prefill_until`].
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_step_bounded(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+        tokens: &[u32],
+        vision: Option<&media::VisionInput<'_>>,
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let _ = max_tokens;
+        let first = std::cell::Cell::new(true);
+        let one_chunk = || stop() || !first.replace(false);
+        self.prefill_until(ctx, state, scratch, tokens, vision, &one_chunk)
+    }
+
+    /// Bounded single-slice counterpart of [`Self::prefill_until_media`] for
+    /// multimodal prompts carrying soft-token embedding spans. Backends with
+    /// indivisible non-causal media spans keep each such span intact rather
+    /// than splitting across it.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_step_media_bounded(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+        tokens: &[u32],
+        media: &[(media::MediaSpan, &[f32])],
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let _ = max_tokens;
+        let first = std::cell::Cell::new(true);
+        let one_chunk = || stop() || !first.replace(false);
+        self.prefill_until_media(ctx, state, scratch, tokens, media, &one_chunk)
     }
 
     /// [`Self::prefill_until`] for a multimodal prompt carrying

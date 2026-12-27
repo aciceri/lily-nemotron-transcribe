@@ -826,7 +826,7 @@ struct Dev {
     /// Whether the GPU is an Apple G13 (M1): its smaller register file prefers
     /// `sgemm_*_m8_small` (32x64, 128 threads, 8 MatC8 accumulators/subgroup)
     /// over the 64x128 16-accumulator tile (+33% prefill on M1 Air, 2026-12-06).
-    prefer_small_m8: bool,
+    g13: bool,
     /// Whether the GPU is an Apple M5 Ultra (G17D dual-die, 80 cores): selects
     /// wider workgroup packing where it boosts M5 Ultra DRAM bandwidth without
     /// regressing 40-core M5 Max.
@@ -1057,11 +1057,13 @@ impl Dev {
             }
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             // Keep v13 -> v12 -> v11 at the head of the p_next chain and attach
             // all optional feature structs after v11 so pruning any optional
             // struct never drops v13/v12/v11.
-            v11.p_next = tail;
+            let mut v11 = vk::PhysicalDeviceVulkan11Features {
+                p_next: tail,
+                ..Default::default()
+            };
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut v11)
                 .push_next(&mut v12)
@@ -1350,7 +1352,7 @@ impl Dev {
                 .windows(4)
                 .any(|w| matches!(w, b"(G13" | b"(G14" | b"(G15" | b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
-            let prefer_small_m8 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
+            let g13 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
             let is_m5_ultra = dev_name_bytes.windows(5).any(|w| w == b"(G17D")
                 || dev_name_bytes.windows(8).any(|w| w == b"M5 Ultra");
             let calibrated = calibrate.then(|| {
@@ -1468,7 +1470,7 @@ impl Dev {
                 shader_integer_dot_product,
                 cooperative_matrix_register_ops,
                 g16,
-                prefer_small_m8,
+                g13,
                 is_m5_ultra,
                 subgroup32,
                 calibrated,
@@ -1731,7 +1733,7 @@ impl Dev {
             .ok_or_else(|| anyhow!("the Vulkan device cannot import host memory"))?;
         ensure!(len > 0, "a buffer over zero bytes of host memory");
         ensure!(
-            ptr.as_ptr() as usize % host.alignment == 0,
+            (ptr.as_ptr() as usize).is_multiple_of(host.alignment),
             "host memory at {:p} is not aligned to {} bytes",
             ptr.as_ptr(),
             host.alignment
@@ -3985,7 +3987,12 @@ impl MetalContext {
     /// Whether the GPU prefers the smaller 32x64 cooperative-matrix prefill tile
     /// (`sgemm_*_m8_small`, 128 threads): true on Apple G13 (M1).
     pub fn prefer_small_m8(&self) -> bool {
-        self.dev.prefer_small_m8
+        self.g13()
+    }
+
+    /// G13 detection is independent of the G16 kernel override.
+    pub(crate) fn g13(&self) -> bool {
+        self.dev.g13
     }
 
     /// Whether the GPU is an Apple M5 Ultra (dual-die G17D).

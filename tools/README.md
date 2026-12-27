@@ -70,9 +70,13 @@ Unit tests (no checkpoint or `llama.cpp` needed):
 - `lily-probe`: records greedy or `--follow` teacher-forced top logits per
   step for comparison with `tools/reference/compare.py`.
 - `lily-bench`: in-process production benchmark (greedy by default;
-  `--sample --seed N`, `--drafts N`, `--dflash2 DIR`, `--batch-rows N`,
-  `--no-park`, `--tail-len N`, `--gpu-timing`, `--kernel-profile`,
-  `--memory-limit-gb G`, `--lora DIR`, `--auto-wire URL`).
+  `--prompt-text FILE`, `--warmup-text FILE`, `--sample --seed N`,
+  `--drafts N`, `--dflash2 DIR`, `--batch-rows N`, `--no-park`,
+  `--tail-len N`, `--gpu-timing`, `--kernel-profile`, `--memory-limit-gb G`,
+  `--lora DIR`, `--auto-wire URL`). All JSON report modes (`--json-out`)
+  record `meta.source_id` (from build-time `LILY_BENCH_SOURCE_ID`, or
+  `"unknown"`) and `workload.prompt_kind` (`"u32_golden_ratio_hash_mod_vocab"`
+  or `"text_file"`).
 - `lily-qwen38`: teacher-forced NLL, greedy continuation, and ds4 quality
   fixture scoring for Qwen3.8-Flash-Next checkpoints.
 - `lily-inkling2`: Inkling 2 Mini bring-up, fit, and benchmark CLI.
@@ -222,13 +226,26 @@ each backend's [checkpoint variable](../CONTRIBUTING.md#engine-conformance):
 .venv/bin/python tools/bench/engine_matrix.py \
   --backend qwen36 --backend gemma4 --speculation \
   --conformance ./test_engine_conformance --bench ./lily-bench \
-  --baseline ./previous-lily-bench --repeats 4 --max-regression 5 \
-  --output matrix.json
+  --baseline ./previous-lily-bench --prompt-text prompt.txt \
+  --repeats 4 --max-regression 5 --output matrix.json
 ```
 
 `--before-run` accepts a local hook (for example, maxing fans on `ewb-m5`)
-before every test or benchmark. Baseline and candidate alternate order across
-an even repeat count. Host tests:
+before every test or benchmark. `--prompt-text` forwards a real text file to
+`lily-bench` instead of the synthetic sequence. Baseline and candidate
+alternate order across an even repeat count.
+
+Each run writes `--tokens-out` inside a temporary directory and checks exact
+`.u32` byte length (`(prompt_len + 1 + decode_steps) * 4`), trace metadata,
+`model_id`, `decode_mode`, `decode_steps`, `token_digest`, throughput, and
+(when speculating) `results.decode.tokens`, `drafted`, and `accepted`
+(`accepted <= drafted`), recomputing the decode digest from the trace and
+matching the plain run's required `first_token_id` against the prefill draw. Full `.u32` bytes (prompt, prefill draw, and decoded tokens),
+`token_digest`, `model_id`, `decode_mode`, and speculative counts must agree
+across repeats and binaries. Both binaries must support `--tokens-out`.
+Reports include aggregate `counts`, `range_tok_s`, `paired` wins/ties/losses
+and change ranges, and `prompt_kind`, while
+keeping token IDs, digests, traces, and prompt path/text private. Host tests:
 `.venv/bin/python tools/bench/test_engine_matrix.py`.
 
 ## bench/timeline.sh, bench/summarize.py, and bench/http_bench.py

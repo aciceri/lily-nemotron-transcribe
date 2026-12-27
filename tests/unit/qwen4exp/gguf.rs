@@ -797,8 +797,8 @@ fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
 /// `LILY_MEMORY_GB` simulations, and leaves 128 GB machines unconstrained.
 #[test]
 fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
-    use crate::engine::memory::parse_aurora_gpu_budget;
     use crate::engine::memory::auto_gguf_memory_limit;
+    use crate::engine::memory::parse_aurora_gpu_budget;
 
     const GB: u64 = 1_000_000_000;
     const GIB: u64 = 1 << 30;
@@ -884,7 +884,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
         auto_gguf_memory_limit(
             10_810_000_000,
             Some(16 * GIB),
-            Some(1 * GB),
+            Some(GB),
             12 * GB,
             None,
             false,
@@ -946,8 +946,8 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
 /// limits remain.
 #[test]
 fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
-    use crate::engine::memory::parse_aurora_gpu_budget;
     use crate::engine::memory::auto_gguf_memory_limit;
+    use crate::engine::memory::parse_aurora_gpu_budget;
 
     const MIB: u64 = 1 << 20;
     // `gpu_memory` of a 32 GB M5 MacBook Air on 7.3.0 (2026-12-13).
@@ -1193,7 +1193,9 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
 
     let mut cache = ExpertCache::new_gguf(&ctx, &store, &bucket_slots).unwrap();
     let ranking = UsageRanking::uniform(layers, experts);
-    cache.fill_and_serve_gguf(store, &ranking, used, Some(0.1), 500, true, None).unwrap();
+    cache
+        .fill_and_serve_gguf(store, &ranking, used, Some(0.1), 500, true, None)
+        .unwrap();
     let link = cache.link();
 
     let mut rand_f32 = |n: usize| -> Vec<f32> {
@@ -1218,7 +1220,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
         let act_cch = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
         let slots_buf = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
 
-        for layer in 0..layers {
+        for (layer, (rg, ru, rd)) in resident.iter().enumerate() {
             // Route every expert on m=8 (full prefill sweep), subsets on m=1,3.
             let sel: Vec<u32> =
                 (0..pairs).map(|i| ((layer * 3 + i) % experts) as u32).collect();
@@ -1230,7 +1232,6 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
             )
             .unwrap();
             let (cg, cu, cd, table) = cache.gguf_layer_weights(layer).unwrap();
-            let (rg, ru, rd) = &resident[layer];
             let out_res = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
             let out_cch = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
 

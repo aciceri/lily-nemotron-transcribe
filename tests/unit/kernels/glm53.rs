@@ -328,6 +328,34 @@ fn gemv_matches_cpu_for_every_type_and_row_count() {
     }
 }
 
+/// Read each signed magnitude in isolation so cancellation cannot hide a
+/// swapped half or an incorrect parity bit in the IQ2_XXS sign expansion.
+#[test]
+fn gemv_iq2_xxs_all_sign_codes_match_cpu() {
+    let ctx = ctx();
+    let ty = GgmlType::Iq2Xxs;
+    let (rows, cols) = (128, ty.block_values());
+    let mut raw = vec![0u8; rows * ty.block_bytes()];
+    for (signs, block) in raw.chunks_exact_mut(ty.block_bytes()).enumerate() {
+        block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+        // The first group has four grid indices followed by four seven-bit
+        // sign codes and a four-bit scale. Probe the first index and code.
+        block[2] = (2 * signs + 1) as u8;
+        block[6] = signs as u8;
+    }
+    let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+    let cpu = mat(ty, &raw, rows, cols);
+    let mut x = vec![0.0; 8 * cols];
+    for i in 0..8 {
+        x[i * cols + i] = 1.0;
+    }
+    let tx = tensor(&ctx, &x);
+    let y = zeros(&ctx, 8 * rows);
+    run(&ctx, |p| gemv(&ctx, p, &w, &tx, &y, 8).unwrap());
+    let expected: Vec<_> = x.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+    assert_eq!(y.to_f32().unwrap(), expected);
+}
+
 #[test]
 fn gemv_bf16_r2_and_q4_0_r4_match_cpu() {
     let ctx = ctx();
@@ -4245,6 +4273,10 @@ fn gemv_rows_timing() {
         ("f_b Q8_0 8192x128", GgmlType::Q8_0, 128, 8192),
         ("kda_q Q4_K 8192x4096", GgmlType::Q4K, 4096, 8192),
         ("router F32 288x4096", GgmlType::F32, 4096, 288),
+        ("attention Q4_0 2048x2304", GgmlType::Q4_0, 2304, 2048),
+        ("attention IQ4_XS 2048x2304", GgmlType::Iq4Xs, 2304, 2048),
+        ("attention IQ4_NL 2048x2304", GgmlType::Iq4Nl, 2304, 2048),
+        ("attention IQ2_XXS 2048x2304", GgmlType::Iq2Xxs, 2304, 2048),
     ];
     for (label, ty, cols, rows) in shapes {
         let ws: Vec<QWeight> = (0..4)
@@ -5157,7 +5189,7 @@ fn sgemm_m8_preserves_fp16_precision_and_recovers_fp32_overflow() {
         let mut x_vals = vec![0.0f32; m * k];
         for r in 0..m {
             x_vals[r * k] = 1.0;
-            x_vals[r * k + 1] = -1.001953125;
+            x_vals[r * k + 1] = -1.001_953_1;
         }
         let x = tensor(&ctx, &x_vals);
         let y = zeros(&ctx, m * n);
@@ -5424,12 +5456,10 @@ fn wide_gemv_quantized_rows_match_one_row() {
             run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ym, m).unwrap());
             let got = ym.to_f32().unwrap();
             for i in 0..m {
-                assert!(
-                    got[i * rows..(i + 1) * rows]
-                        .iter()
-                        .zip(&single[i])
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "{ty:?} m={m} row={i}"
+                crate::cpu_ref::assert_same_bits::<4>(
+                    bytemuck::cast_slice(&got[i * rows..(i + 1) * rows]),
+                    bytemuck::cast_slice(&single[i]),
+                    format_args!("{ty:?} m={m} row={i}"),
                 );
             }
         }
@@ -5757,6 +5787,326 @@ fn check_cmat_quant_gemv(ty: GgmlType, min_rows: usize, seed: u64) {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
+    use crate::kernels::projection::ProjectionRows;
+    use crate::lora::{LoraAttachment, LoraPair, LoraScratch, apply_lora_qweight_sets};
+
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+        || !cmat_q4_k_dispatch_enabled()
+        || !g16_wide_enabled()
+    {
+        return;
+    }
+    // Real Glimmer geometry, including all 26 superblocks per dot. Keep
+    // the four random matrices distinct to detect swapped bindings.
+    let cols = crate::glimmer::H;
+    let m = 16;
+    let mut rng = StdRng::seed_from_u64(2026122701);
+    let mut weight = |ty: GgmlType, rows: usize| {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+    };
+    let q = weight(GgmlType::Q4K, 4096);
+    let k = weight(GgmlType::Q4K, 256);
+    let v = weight(GgmlType::Q4K, 256);
+    let gate = weight(GgmlType::Q4K, 4096);
+    let narrow = weight(GgmlType::Q4K, 255);
+    let wide = weight(GgmlType::Q4K, 257);
+    let mixed = weight(GgmlType::Q6K, 256);
+    let input = f32s(&mut rng, m * cols, -0.125, 0.125);
+    let x = tensor(&ctx, &input);
+    let weights = [&q, &k, &v, &gate];
+    const TAIL: f32 = 1234.5;
+    let out = || weights.map(|w| tensor(&ctx, &vec![TAIL; m * w.rows + 16]));
+    let a = out();
+    let b = out();
+    let baseline = std::array::from_fn::<_, 4, _>(|i| (weights[i], &a[i]));
+    let tiled = std::array::from_fn::<_, 4, _>(|i| (weights[i], &b[i]));
+    let xb = Tensor::zeros(&ctx, &[16 * cols], DType::BF16).unwrap();
+    run(&ctx, |p| {
+        let declines = |sets: &[(&QWeight, &Tensor)], rows| {
+            assert!(!try_tiled_q4_k_kv(&ctx, p, sets, &x, rows, Some(&xb)).unwrap());
+        };
+        for rows in [8, 10, 12, 14, 15, 17] {
+            declines(&tiled, rows);
+        }
+        declines(&tiled[..3], m);
+        let mut no_gate = tiled;
+        no_gate[3].0 = &k;
+        declines(&no_gate, m);
+        for i in [1, 2] {
+            for w in [&narrow, &wide, &mixed] {
+                let mut wrong = tiled;
+                wrong[i].0 = w;
+                declines(&wrong, m);
+            }
+        }
+        // Validate the entire group before recording even the wide dispatch.
+        let short = b[2].view(0, &[m * v.rows - 1]).unwrap();
+        let mut truncated = tiled;
+        truncated[2].1 = &short;
+        assert!(try_tiled_q4_k_kv(&ctx, p, &truncated, &x, m, Some(&xb)).is_err());
+    });
+    assert!(b.iter().all(|y| y.to_f32().unwrap().iter().all(|&v| v == TAIL)));
+    let policy = ProjectionRows { len: m, gemv_limit: m };
+    let p = ctx.begin_concurrent().unwrap();
+    policy.project(&ctx, &p, &baseline, &x, None, GemvMode::WideVerify).unwrap();
+    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m, None).unwrap());
+    p.commit_wait().unwrap();
+    let check_bits = || {
+        for (i, (before, after)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(
+                before
+                    .raw_bytes()
+                    .iter()
+                    .zip(after.raw_bytes())
+                    .position(|(x, y)| x != y),
+                None,
+                "first differing byte in projection {i}"
+            );
+        }
+    };
+    check_bits();
+    for (w, y) in [tiled[1], tiled[2]] {
+        let cpu = mat(w.ty, w.t.raw_bytes(), w.rows, cols);
+        let mut want: Vec<_> =
+            input.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+        want.resize(m * w.rows + 16, TAIL);
+        assert_close(&y.to_f32().unwrap(), &want, 2e-4, 5e-5);
+    }
+
+    // A short pack buffer must leave the two direct loads intact. Reuse
+    // the same outputs with fresh sentinels so a skipped write cannot pass.
+    let short = xb.view(0, &[16 * cols - 1]).unwrap();
+    for pack in [&short, &xb] {
+        for y in &b {
+            y.write_bytes(bytemuck::cast_slice(&vec![TAIL; y.numel()])).unwrap();
+        }
+        let p = ctx.begin_concurrent().unwrap();
+        assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m, Some(pack)).unwrap());
+        p.commit_wait().unwrap();
+        check_bits();
+        assert_eq!(xb.raw_bytes().iter().any(|&v| v != 0), pack.numel() == 16 * cols);
+    }
+
+    // Add the first F32 input column once on both sides of the split.
+    // The adapter uses the same shared scratch pool as a loaded model.
+    let scratch = LoraScratch::new(&ctx, 1).unwrap();
+    let mut first = vec![0.0; cols];
+    first[0] = 1.0;
+    let adapter = |w: &QWeight| {
+        let a = Tensor::from_f32_as_bf16(&ctx, &first, &[1, cols]).unwrap();
+        let b =
+            Tensor::from_f32_as_bf16(&ctx, &vec![1.0; w.rows], &[w.rows, 1]).unwrap();
+        let pair = LoraPair::new(a, b, 1.0, scratch.clone()).unwrap();
+        let mut adapted = w.clone();
+        adapted.lora = Some(LoraAttachment::single(pair));
+        adapted
+    };
+    let qa = adapter(&q);
+    let ka = adapter(&k);
+    let expected = [b[0].to_f32().unwrap(), b[1].to_f32().unwrap()];
+    let weights = [&qa, &ka, &v, &gate];
+    let baseline = std::array::from_fn::<_, 4, _>(|i| (weights[i], &a[i]));
+    let tiled = std::array::from_fn::<_, 4, _>(|i| (weights[i], &b[i]));
+    let p = ctx.begin_concurrent().unwrap();
+    policy.project(&ctx, &p, &baseline, &x, None, GemvMode::WideVerify).unwrap();
+    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m, Some(&xb)).unwrap());
+    apply_lora_qweight_sets(&ctx, &p, &tiled, &x, m).unwrap();
+    p.commit_wait().unwrap();
+    check_bits();
+    for ((w, y), base) in tiled[..2].iter().zip(expected) {
+        for (idx, &actual) in y.to_f32().unwrap()[..m * w.rows].iter().enumerate() {
+            let want = base[idx] + input[idx / w.rows * cols];
+            assert_eq!(actual.to_bits(), want.to_bits());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_linear_verify_matches_cpu_and_direct_bits() {
+    use crate::kernels::projection::ProjectionRows;
+
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !cmat_q4_k_dispatch_enabled()
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(2026122703);
+    let ty = GgmlType::Q4K;
+    let cols = 512;
+    let n = 512;
+    let raw = random_blocks(&mut rng, ty, n * cols);
+    let w = QWeight::from_bytes(&ctx, &raw, ty, cols, n).unwrap();
+    let cpu = bf16_mat(ty, &raw, n, cols);
+    let input = f32s(&mut rng, 17 * cols, -0.125, 0.125);
+    let x = tensor(&ctx, &input);
+    let xb = Tensor::zeros(&ctx, &[16 * cols], DType::BF16).unwrap();
+    let sentinel = vec![1234.5; 17 * n];
+    let y = tensor(&ctx, &sentinel);
+    let sets = [(&w, &y)];
+    let mode = GemvMode::WideVerify;
+    run(&ctx, |p| {
+        for (m, mode) in [(8, mode), (17, mode), (16, GemvMode::Standard)] {
+            assert!(!try_glimmer_verify(&ctx, p, &sets, &x, &xb, m, mode).unwrap());
+        }
+    });
+    assert_eq!(y.to_f32().unwrap(), sentinel);
+    assert!(xb.raw_bytes().iter().all(|&b| b == 0));
+
+    for m in [9, 15, 16] {
+        let direct = tensor(&ctx, &sentinel);
+        y.write_bytes(bytemuck::cast_slice(&sentinel)).unwrap();
+        let policy = ProjectionRows { len: m, gemv_limit: 16 };
+        let p = ctx.begin_concurrent().unwrap();
+        policy.project(&ctx, &p, &[(&w, &direct)], &x, None, mode).unwrap();
+        let packed = try_glimmer_verify(&ctx, &p, &sets, &x, &xb, m, mode).unwrap();
+        assert_eq!(packed, crate::env_tuning::knobs().glimmer_pack_verify);
+        if !packed {
+            policy.project(&ctx, &p, &sets, &x, None, mode).unwrap();
+        }
+        p.commit_wait().unwrap();
+        assert!(direct.raw_bytes() == y.raw_bytes(), "linear verify at m={m}");
+        let mut want: Vec<_> = input[..m * cols]
+            .chunks_exact(cols)
+            .flat_map(|row| {
+                let rounded: Vec<_> =
+                    row.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+                cpu.mv(&rounded)
+            })
+            .collect();
+        want.resize(sentinel.len(), 1234.5);
+        assert_close(&y.to_f32().unwrap(), &want, 1e-3, 1e-3);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_tree_head_matches_wide_verify_bits() {
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !cmat_q4_k_dispatch_enabled()
+    {
+        return;
+    }
+    // Use the real vocabulary and a single superblock per logit. The
+    // grouped projection test covers all 26 superblocks of the full width.
+    let rows = crate::glimmer::VOCAB;
+    let cols = 256;
+    let ty = GgmlType::Q4K;
+    let mut rng = StdRng::seed_from_u64(2026122702);
+    let raw = random_blocks(&mut rng, ty, rows * cols);
+    let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+    let cpu = bf16_mat(ty, &raw[..16 * w.row_bytes], 16, cols);
+    let input = f32s(&mut rng, 16 * cols, -0.125, 0.125);
+    let x = tensor(&ctx, &input);
+    for m in [8, 9, 12, 16] {
+        let xb = Tensor::zeros(&ctx, &[16 * cols], DType::BF16).unwrap();
+        let direct = zeros(&ctx, m * rows);
+        let packed = tensor(&ctx, &vec![1234.5; m * rows]);
+        let p = ctx.begin_concurrent().unwrap();
+        GemvMode::WideVerify.sets_chunked(&ctx, &p, &[(&w, &direct)], &x, m).unwrap();
+        glimmer_head(&ctx, &p, (&w, &packed), &x, &xb, m, GemvMode::WideVerify)
+            .unwrap();
+        p.commit_wait().unwrap();
+        assert_eq!(
+            xb.raw_bytes().iter().any(|&v| v != 0),
+            m > 8 && crate::env_tuning::knobs().glimmer_pack_verify
+        );
+        assert!(direct.raw_bytes() == packed.raw_bytes(), "head logits at m={m}");
+        if m > 8 {
+            for (row, logits) in input
+                .chunks_exact(cols)
+                .zip(packed.to_f32().unwrap().chunks_exact(rows))
+            {
+                let rounded: Vec<_> =
+                    row.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+                assert_close(&logits[..16], &cpu.mv(&rounded), 1e-3, 1e-3);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn packed_q4_k_verify_matches_cpu_and_direct_load_bits() {
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !cmat_q4_k_dispatch_enabled()
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261227);
+    let k = 1024;
+    let n = 1037;
+    let raw = random_blocks(&mut rng, GgmlType::Q4K, n * k);
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n).unwrap();
+    let cpu = bf16_mat(GgmlType::Q4K, &raw, n, k);
+    let input = f32s(&mut rng, 16 * k, -1.0, 1.0);
+    let x = tensor(&ctx, &input);
+    let xb = Tensor::zeros(&ctx, &[16 * k], DType::BF16).unwrap();
+    let short = xb.view(0, &[16 * k - 1]).unwrap();
+    let y = zeros(&ctx, 16 * n);
+    let y2 = zeros(&ctx, 16 * n);
+    let direct = zeros(&ctx, 16 * n);
+    let y3 = zeros(&ctx, 16 * n);
+    let y4 = zeros(&ctx, 16 * n);
+    let sets = [(&w, &y), (&w, &y2), (&w, &y3), (&w, &y4)];
+    // Glimmer's 256-row K and V projections do not use the same kernel as
+    // Q and the gate. Decline the whole group before recording any writes.
+    let kv_raw = random_blocks(&mut rng, GgmlType::Q4K, 256 * k);
+    let kv = QWeight::from_bytes(&ctx, &kv_raw, GgmlType::Q4K, k, 256).unwrap();
+    let qkv = [(&w, &y), (&kv, &y2), (&kv, &y3), (&w, &y4)];
+    run(&ctx, |p| {
+        for m in [8, 17] {
+            assert!(!try_packed_q4_k_verify(&ctx, p, &sets, &x, &xb, m).unwrap());
+        }
+        assert!(!try_packed_q4_k_verify(&ctx, p, &sets, &x, &short, 9).unwrap());
+        assert!(!try_packed_q4_k_verify(&ctx, p, &qkv, &x, &xb, 16).unwrap());
+    });
+    for (m, count) in [(9, 1), (12, 2), (16, 4)] {
+        let sets = &sets[..count];
+        run(&ctx, |p| {
+            gemv_cmat_q4_k_sets(&ctx, p, &[(&w, &direct)], &x, m).unwrap();
+            assert!(try_packed_q4_k_verify(&ctx, p, sets, &x, &xb, m).unwrap());
+        });
+        // The pack kernel clamps the final pair of rows to the last live row.
+        for (i, bytes) in xb.raw_bytes().chunks_exact(2).enumerate() {
+            let lane = i / 8 % 32;
+            let row = (lane & 6) | ((lane >> 1) & 8) | ((i >> 2) & 1);
+            let col =
+                16 * (i / 256) + ((lane & 1) << 3) + ((lane >> 3) & 1) + 2 * (i & 3);
+            let v = input[row.min(m - 1) * k + col];
+            assert_eq!(
+                u16::from_le_bytes([bytes[0], bytes[1]]),
+                half::bf16::from_f32(v).to_bits()
+            );
+        }
+        let bits = |t: &Tensor| t.raw_bytes()[..4 * m * n].to_vec();
+        for (_, output) in sets {
+            assert_eq!(bits(output), bits(&direct));
+        }
+        let want: Vec<f32> = input[..m * k]
+            .chunks_exact(k)
+            .flat_map(|row| {
+                let rounded: Vec<_> =
+                    row.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+                cpu.mv(&rounded)
+            })
+            .collect();
+        assert_close(&y.to_f32().unwrap()[..m * n], &want, 1e-3, 1e-3);
     }
 }
 
@@ -6654,11 +7004,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                     gemv_cmat_q8_0_f32_sets(&ctx, p, &[(w, &y)], &tx, m).unwrap()
                 });
                 let raw = y.raw_bytes();
-                for r in 0..m {
+                for (r, expected) in ref_bytes[s][..m].iter().enumerate() {
                     let off = r * w.rows * 4;
                     assert_eq!(
                         &raw[off..off + w.rows * 4],
-                        ref_bytes[s][r].as_slice(),
+                        expected.as_slice(),
                         "K={cols} N={} m={m} r={r} raw_bytes != m=1",
                         w.rows
                     );
@@ -6683,11 +7033,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
             let gb = yg.raw_bytes();
             let sb = ys.raw_bytes();
             assert_eq!(gb, sb, "K={cols} mixed 4-set {s} grouped != standalone");
-            for r in 0..m {
+            for (r, expected) in ref_bytes[s][..m].iter().enumerate() {
                 let off = r * w.rows * 4;
                 assert_eq!(
                     &gb[off..off + w.rows * 4],
-                    ref_bytes[s][r].as_slice(),
+                    expected.as_slice(),
                     "K={cols} mixed 4-set {s} r={r} != m=1"
                 );
             }
@@ -6731,11 +7081,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                         .unwrap()
                 });
                 let raw = y.raw_bytes();
-                for r in 0..m {
+                for (r, expected) in m1_str[..m].iter().enumerate() {
                     let off = r * y_stride * 4;
                     assert_eq!(
                         &raw[off..off + w.rows * 4],
-                        m1_str[r].as_slice(),
+                        expected.as_slice(),
                         "strided K={cols} N={} pad={pad} m={m} r={r} != m=1",
                         w.rows
                     );
@@ -6785,11 +7135,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                             .unwrap()
                     });
                     let raw = y.raw_bytes();
-                    for r in 0..m {
+                    for (r, expected) in ref_bytes[2][..m].iter().enumerate() {
                         let off = r * w_wide.rows * 4;
                         assert_eq!(
                             &raw[off..off + w_wide.rows * 4],
-                            ref_bytes[2][r].as_slice(),
+                            expected.as_slice(),
                             "mode={mode_name} m={m} r={r} != cmat_q8_0_f32"
                         );
                     }
@@ -6905,7 +7255,7 @@ fn gemv_cmat_q8_0_f32_timing() {
         for &m in &ms {
             let mut best = [f64::MAX; 5]; // [replaced_scalar, bf16_sk4, oz_sk8, f32_sk4, f32_sk8]
             for _round in 0..4 {
-                for mode_idx in 0..5 {
+                for (mode_idx, best_time) in best.iter_mut().enumerate() {
                     let pass = ctx.begin().unwrap();
                     for _ in 0..repeat {
                         match mode_idx {
@@ -7011,7 +7361,7 @@ fn gemv_cmat_q8_0_f32_timing() {
                     }
                     let t = std::time::Instant::now();
                     pass.commit_wait().unwrap();
-                    best[mode_idx] = best[mode_idx].min(t.elapsed().as_secs_f64());
+                    *best_time = best_time.min(t.elapsed().as_secs_f64());
                 }
             }
             let mode_us: [f64; 5] = std::array::from_fn(|i| {
@@ -8534,7 +8884,7 @@ fn gemv_q4_k_repacked_matches_cpu() {
                 w_rep = Some(repack_q4_k_nax_tile(&ctx, p, &w_raw).unwrap());
             });
             let w_rep = w_rep.unwrap();
-            rep_cpus.push(dequant_repacked_f16(&raw, &w_rep.t.raw_bytes(), rows, cols));
+            rep_cpus.push(dequant_repacked_f16(&raw, w_rep.t.raw_bytes(), rows, cols));
             rep_ws.push(w_rep);
         }
         for &m in &[1usize, 2, 6, 16] {
@@ -9301,21 +9651,69 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
             let tx = tensor(&ctx, &x);
             let want = dense_cpu(&wf, k, n, &x, GEMV_MAX_ROWS_WIDE, k);
             let tol = 2e-6 * (k as f32) * 8.0;
+            let layout = GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
+            // Keep the F32 baseline independent of the raw Q6_K threshold.
+            // The standard dispatch below can select BF16 even at m = 1.
+            let mode = if ty == GgmlType::Q6K {
+                GemvMode::WideVerify
+            } else {
+                GemvMode::Standard
+            };
             let mut one_row = Vec::with_capacity(GEMV_MAX_ROWS_WIDE * n);
             for i in 0..GEMV_MAX_ROWS_WIDE {
                 let xi = tx.view(i * k, &[k]).unwrap();
                 let yi = zeros(&ctx, n);
-                run(&ctx, |p| gemv(&ctx, p, &w, &xi, &yi, 1).unwrap());
+                run(&ctx, |p| {
+                    gemv_dispatch(&ctx, p, &[(&w, &yi)], &xi, 1, layout, mode).unwrap()
+                });
                 one_row.extend(yi.to_f32().unwrap());
             }
             assert_close(&one_row, &want, tol, 1e-4);
+            let mut bf16_want = None;
             for m in [1usize, 4, 5, 6, 7, 8] {
                 let y = zeros(&ctx, m * n);
                 run(&ctx, |p| gemv(&ctx, p, &w, &tx, &y, m).unwrap());
+                // Raw Q6_K uses exact integer weights and BF16 activations.
+                // Check that contract independently, then exercise the F32
+                // verification path on the very same inputs and tolerance.
+                if ty == GgmlType::Q6K
+                    && cmat_kquant_raw_partition(
+                        &ctx,
+                        &w,
+                        &[(&w, &y)],
+                        &tx,
+                        m,
+                        layout,
+                        n,
+                        GemvMode::Standard,
+                    )
+                    .is_some()
+                {
+                    let reference = bf16_want.get_or_insert_with(|| {
+                        let rounded: Vec<_> = x
+                            .iter()
+                            .map(|&v| half::bf16::from_f32(v).to_f32())
+                            .collect();
+                        dense_cpu(&wf, k, n, &rounded, GEMV_MAX_ROWS_WIDE, k)
+                    });
+                    assert_close(&y.to_f32().unwrap(), &reference[..m * n], tol, 1e-4);
+                    run(&ctx, |p| {
+                        gemv_dispatch(
+                            &ctx,
+                            p,
+                            &[(&w, &y)],
+                            &tx,
+                            m,
+                            layout,
+                            GemvMode::WideVerify,
+                        )
+                        .unwrap()
+                    });
+                }
                 let got = y.to_f32().unwrap();
                 assert_close(&got, &want[..m * n], tol, 1e-4);
                 // Matrix-unit GPUs take wide Q8_0 rows through `cmat`.
-                if ctx.matrix_units() {
+                if ctx.matrix_units() && ty == GgmlType::Q8_0 {
                     continue;
                 }
                 for (e, (a, b)) in got.iter().zip(&one_row).enumerate() {
@@ -9327,8 +9725,6 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
                         e % n
                     );
                 }
-                let layout =
-                    GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
                 let g16 = g16_gemv_name(&ctx, ty, k, m, n, layout, GemvMode::Standard);
                 if ctx.g16() {
                     // Q8_0 weights of 2048 rows take four rows a thread at m = 5..8.
@@ -9650,4 +10046,240 @@ fn glm53_kda_and_bx_ab_timing() {
             ms[0]
         );
     }
+}
+
+/// Regression for `ProjectionRows::project_large_with_scratch` with a mixed
+/// `[Q8_0, Q4_K, BF16]` batch sharing one scratch buffer across the `Q8_0`
+/// `m = 31` -> `32` boundary: asserts the exact fallback set and BF16 flag per
+/// host capability, bit-matches independent single-weight dispatches using
+/// separate scratch buffers, and checks exact-representable integer inputs
+/// against the CPU reference.
+#[test]
+fn projection_large_with_scratch_mixed_m31_m32() -> Result<()> {
+    use crate::kernels::projection::{
+        Bf16FallbackPolicy, ProjectionRows, projection_i8_available,
+    };
+    use GgmlType::{Bf16, Q4K, Q8_0};
+
+    let ctx = ctx();
+    let cols = 256usize;
+    let rows = 64usize;
+
+    // Exact small-integer Q8_0 blocks (d = 1.0, q in {-1, 0, 1}).
+    let mut raw_q8 = vec![0u8; rows * (cols / 32) * 34];
+    for r in 0..rows {
+        for b in 0..(cols / 32) {
+            let blk = &mut raw_q8[(r * (cols / 32) + b) * 34..][..34];
+            blk[..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            for j in 0..32 {
+                blk[2 + j] = (((r + b * 32 + j) % 3) as i8 - 1) as u8;
+            }
+        }
+    }
+    // Exact small-integer Q4_K block (d = 1.0, dmin = 0.0, scales = 1,
+    // mins = 0, nibbles in {0, 1, 2}).
+    let mut raw_q4k = vec![0u8; rows * (cols / 256) * 144];
+    for r in 0..rows {
+        let blk = &mut raw_q4k[r * 144..][..144];
+        blk[..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        blk[2..4].copy_from_slice(&half::f16::from_f32(0.0).to_le_bytes());
+        blk[4..8].copy_from_slice(&[1; 4]);
+        blk[8..12].copy_from_slice(&[0; 4]);
+        blk[12..16].copy_from_slice(&[1; 4]);
+        for j in 0..8 {
+            let off = 16 + (j >> 1) * 32;
+            let shift = (j & 1) * 4;
+            for l in 0..32 {
+                let q = ((r + j * 32 + l) % 3) as u8;
+                blk[off + l] |= q << shift;
+            }
+        }
+    }
+    // Exact small-integer BF16 matrix (values in {-1.0, 0.0, 1.0}).
+    let mut raw_bf16 = vec![0u8; rows * cols * 2];
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = (((r + c) % 3) as i32 - 1) as f32;
+            let at = (r * cols + c) * 2;
+            raw_bf16[at..at + 2]
+                .copy_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+        }
+    }
+
+    let w_q8 = QWeight::from_bytes(&ctx, &raw_q8, Q8_0, cols, rows)?;
+    let w_q4k = QWeight::from_bytes(&ctx, &raw_q4k, Q4K, cols, rows)?;
+    let w_bf16 = QWeight::from_bytes(&ctx, &raw_bf16, Bf16, cols, rows)?;
+    let weights = [&w_q8, &w_q4k, &w_bf16];
+    let cpus = [
+        mat(Q8_0, &raw_q8, rows, cols),
+        mat(Q4K, &raw_q4k, rows, cols),
+        mat(Bf16, &raw_bf16, rows, cols),
+    ];
+    let i8_ok = cfg!(target_os = "linux") && projection_i8_available(&ctx);
+
+    for m in [31usize, 32] {
+        // Every 32-element block has amax = 1.0 with values in {-1, 0, 1},
+        // exact in F32, BF16, and symmetric INT8 g32 quantization.
+        let x: Vec<f32> = (0..m * cols)
+            .map(|i| match ((i / cols) + (i % cols)) % 4 {
+                0 => 1.0,
+                2 => -1.0,
+                _ => 0.0,
+            })
+            .collect();
+        let tx = tensor(&ctx, &x);
+        #[cfg(target_os = "linux")]
+        let min_bytes = [
+            crate::kernels::embeddinggemma2::i8_scratch_bytes(m, cols, false)
+                .unwrap_or(0),
+            i8_kquant_scratch_bytes(m, cols).unwrap_or(0),
+            m * cols * 2,
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let min_bytes = m * cols * 2;
+        let scratch_elems = min_bytes.div_ceil(2);
+        let scratch = Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?;
+        let sc_single = [
+            Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?,
+            Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?,
+            Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?,
+        ];
+        let ys = [zeros(&ctx, m * rows), zeros(&ctx, m * rows), zeros(&ctx, m * rows)];
+        let refs =
+            [zeros(&ctx, m * rows), zeros(&ctx, m * rows), zeros(&ctx, m * rows)];
+        let sets: Vec<(&QWeight, &Tensor)> = weights.iter().copied().zip(&ys).collect();
+
+        let plan = ProjectionRows { len: m, gemv_limit: 8 };
+        let mut fallback_tys = Vec::new();
+        let mut fallback_xb = None;
+        let pass = ctx.begin_concurrent()?;
+        plan.project_large_with_scratch(
+            &ctx,
+            &pass,
+            &scratch,
+            &tx,
+            &sets,
+            Bf16FallbackPolicy::MatrixUnitsGemmBx,
+            |rest, xb| {
+                fallback_tys.extend(rest.iter().map(|(w, _)| w.ty));
+                fallback_xb = Some(xb.is_some());
+                plan.project(&ctx, &pass, rest, &tx, xb, GemvMode::Standard)
+            },
+        )?;
+        for ((&w, yr), sc) in weights.iter().zip(&refs).zip(&sc_single) {
+            plan.project_with_scratch(
+                &ctx,
+                &pass,
+                sc,
+                &tx,
+                &[(w, yr)],
+                GemvMode::Standard,
+            )?;
+        }
+        pass.commit_wait()?;
+
+        let expected_fallback = if !i8_ok {
+            vec![Q8_0, Q4K, Bf16]
+        } else if m == 31 {
+            vec![Bf16, Q8_0]
+        } else {
+            vec![Bf16]
+        };
+        assert_eq!(fallback_tys, expected_fallback, "m={m} i8_ok={i8_ok}");
+        assert_eq!(fallback_xb, Some(ctx.matrix_units()), "m={m}");
+
+        for (i, ((&w, cpu), (y, yr))) in
+            weights.iter().zip(&cpus).zip(ys.iter().zip(&refs)).enumerate()
+        {
+            assert_eq!(
+                y.raw_bytes(),
+                yr.raw_bytes(),
+                "shared vs single scratch mismatch {:?} m={m}",
+                w.ty
+            );
+            let want: Vec<f32> =
+                x.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+            let tol = if i == 2 { 1e-4 } else { 5e-3 };
+            assert_close(&y.to_f32()?, &want, tol, tol);
+        }
+    }
+    Ok(())
+}
+
+/// DeepSeek's F16 compressor can consume BF16 activations even though the
+/// narrower GLM fallback excludes F16. A Q8 sibling may reuse their scratch.
+#[test]
+fn projection_f16_fallback_after_q8() -> Result<()> {
+    use crate::kernels::projection::{
+        Bf16FallbackPolicy, ProjectionRows, projection_i8_available,
+    };
+
+    let ctx = ctx();
+    let (m, cols, rows) = (32, 256, 64);
+    let mut rng = StdRng::seed_from_u64(192);
+    let q8 = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+    let half = random_blocks(&mut rng, GgmlType::F16, rows * cols);
+    let wq = QWeight::from_bytes(&ctx, &q8, GgmlType::Q8_0, cols, rows)?;
+    let wh = QWeight::from_bytes(&ctx, &half, GgmlType::F16, cols, rows)?;
+    assert!(gemm_bx_with_takes(&wh) && !gemm_bx_takes(&wh));
+    let x = f32s(&mut rng, m * cols, -1.0, 1.0);
+    let tx = tensor(&ctx, &x);
+    let scratch = Tensor::zeros(&ctx, &[m * cols], DType::BF16)?;
+    let yq = zeros(&ctx, m * rows);
+    let yh = zeros(&ctx, m * rows);
+    let q8_ref = zeros(&ctx, m * rows);
+    let private = Tensor::zeros(&ctx, &[m * cols], DType::BF16)?;
+    let pass = ctx.begin_concurrent()?;
+    let plan = ProjectionRows { len: m, gemv_limit: 8 };
+    plan.project_large_with_scratch(
+        &ctx,
+        &pass,
+        &scratch,
+        &tx,
+        &[(&wq, &yq), (&wh, &yh)],
+        Bf16FallbackPolicy::AlwaysGemmBxWith,
+        |rest, xb| {
+            let xb = xb.expect("F16 must request the conversion");
+            assert_eq!(rest.len(), if projection_i8_available(&ctx) { 1 } else { 2 });
+            assert_eq!(rest.last().unwrap().0.ty, GgmlType::F16);
+            if ctx.matrix_units() {
+                for &(w, y) in rest {
+                    gemm_bx(&ctx, &pass, w, xb, y, m)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    // The earlier Q8 reads must finish before the BF16 conversion writes
+    // the shared buffer. A private conversion has no such dependency.
+    if ctx.matrix_units() {
+        plan.project_with_scratch(
+            &ctx,
+            &pass,
+            &private,
+            &tx,
+            &[(&wq, &q8_ref)],
+            GemvMode::R2,
+        )?;
+    }
+    pass.commit_wait()?;
+    let bf = |v| half::bf16::from_f32(v).to_f32();
+    let expected: Vec<_> = x.into_iter().map(bf).collect();
+    assert_eq!(scratch.to_f32()?, expected);
+    if ctx.matrix_units() {
+        crate::cpu_ref::assert_same_bits::<4>(
+            yq.raw_bytes(),
+            q8_ref.raw_bytes(),
+            format_args!("Q8 before F16 fallback"),
+        );
+        let mut cpu = mat(GgmlType::F16, &half, rows, cols);
+        cpu.w.iter_mut().for_each(|v| *v = bf(*v));
+        let want: Vec<_> =
+            expected.chunks_exact(cols).flat_map(|x| cpu.mv(x)).collect();
+        assert_close(&yh.to_f32()?, &want, 1e-3, 1e-3);
+    }
+    Ok(())
 }

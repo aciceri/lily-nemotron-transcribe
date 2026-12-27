@@ -44,6 +44,21 @@ macro_rules! cases {
             backend!($name, $model, $var, $disk);
         )*
 
+        // All built-in generation families share a GraphModel. Match the
+        // checkpoint itself, before that distinction is erased by dispatch.
+        fn check_family(var: &str, arch: &str) -> Result<()> {
+            match var {
+                $($(#[$attr])*
+                    $var => ensure!(
+                        matches!(arch, $pat),
+                        "{var} points to {arch}, expected {}",
+                        stringify!($name)
+                    ),)*
+                _ => anyhow::bail!("unknown checkpoint variable {var}"),
+            }
+            Ok(())
+        }
+
         // Let the matrix discover the exact set compiled into this binary,
         // including platform-specific backends, without a GPU or weights.
         #[test]
@@ -66,19 +81,39 @@ fn checkpoint<Expected: LanguageModel>(
 ) -> Result<()> {
     let path = std::env::var_os(var).with_context(|| format!("set {var}"))?;
     let path = Path::new(&path);
-    let arch = lily::registry::checkpoint_model_type(path)?;
-    lily::dispatch_generation_model!(
-        arch.as_str(),
-        |M| {
-            ensure!(
-                <M as LanguageModel>::MODEL_ID == Expected::MODEL_ID,
-                "{var} points to {arch}, expected {}",
-                Expected::MODEL_ID
-            );
-            run::<M>(path, speculative, disk)
-        },
-        |other| anyhow::bail!("unsupported generation checkpoint {other:?} in {var}")
-    )
+    let arch = lily::registry::checkpoint_architecture(path)?;
+    check_family(var, &arch)?;
+    run::<Expected>(path, speculative, disk)
+}
+
+#[test]
+fn conformance_distinguishes_families_using_the_same_engine() {
+    let families = [
+        ("LILY_MODEL_DIR_FLASH", &["qwen4_exp", "qwen4_moe"][..]),
+        (
+            "LILY_QWEN36_GGUF",
+            &["qwen35", "qwen35moe", "qwen3_5", "qwen3_5_text", "qwen3_5_moe"],
+        ),
+        ("LILY_GRAPH_IR_DIR", &["graph_ir"]),
+        ("LILY_GEMMA4_GGUF", &["gemma4", "gemma4_text"]),
+        ("LILY_GLM53_GGUF", &["glm5-next", "glm5_next"]),
+        ("LILY_DS4_GGUF", &["deepseek4", "deepseek_v4"]),
+        ("LILY_INKLING2_GGUF", &["inkling2", "inkling2_loop"]),
+        ("LILY_GLIMMER_GGUF", &["muse-glimmer"]),
+        #[cfg(target_os = "linux")]
+        ("LILY_MISTRAL5_DIR", &["mistral5_nano"]),
+    ];
+    for (expected, aliases) in families {
+        for alias in aliases {
+            for (var, _) in families {
+                assert_eq!(
+                    check_family(var, alias).is_ok(),
+                    var == expected,
+                    "{var} with {alias}"
+                );
+            }
+        }
+    }
 }
 
 // The machine-wide lock is per process. Also serialize test threads if a
@@ -99,6 +134,10 @@ fn run<M: LanguageModel>(path: &Path, speculative: bool, disk: bool) -> Result<(
     let ctx = MetalContext::new()?;
     let options = LoadOptions {
         mtp_drafts: if speculative { DRAFTS } else { 0 },
+        // Restore comparisons below require bitwise identical logits. The
+        // default INT8 snapshot intentionally rounds recurrent state. Leave
+        // LILY_CACHED_STATES unset or set it to exact for this suite.
+        cached_states: lily::kernels::state_codec::CachedStates::Exact,
         vision: VisionMode::Off,
         ..Default::default()
     };
@@ -372,6 +411,16 @@ impl<M: LanguageModel> Engine<'_, M> {
             for (written, bytes) in [(prefix.len(), &exact), (state.pos(), &longer)] {
                 let mut reader = bytes.as_slice();
                 let mut disk = model.new_state(ctx, 4)?;
+                if written > prefix.len() {
+                    // Even a discarded tail must be present in full. Reuse
+                    // the small destination for the subsequent valid read.
+                    let mut truncated = &bytes[..bytes.len() - 1];
+                    assert!(
+                        disk.read_prefix(ctx, written, prefix.len(), &mut truncated)
+                            .is_err(),
+                        "accepted truncated {written}-token layout"
+                    );
+                }
                 disk.read_prefix(ctx, written, prefix.len(), &mut reader)?;
                 assert!(reader.is_empty(), "unread tail of {written}-token layout");
                 disk.restore(ctx, &restored)?;
@@ -422,8 +471,9 @@ impl<M: LanguageModel> Engine<'_, M> {
         }
         if model.supports_sampled_copy() {
             // External proposals use point masses in place of neural draft
-            // distributions. Exercise the advertised width and replay the seed.
-            let copy = prompt(model.max_copy_drafts());
+            // distributions. Wide suffix bursts are greedy-only. Match the
+            // sampled limit used in generate::speculate_checkpointed.
+            let copy = prompt(model.max_copy_drafts().min(lily::spec::MAX_COPY));
             ensure!(!copy.is_empty(), "sampled copy advertised with no verify rows");
             let mut replay = || {
                 state.restore(ctx, &snap)?;
@@ -470,5 +520,142 @@ impl<M: LanguageModel> Engine<'_, M> {
         assert!(draws.iter().all(|&t| (t as usize) < self.model.vocab_size()));
         assert_eq!(&draws[..accepted], &drafts[..accepted]);
         Ok(draws)
+    }
+}
+
+/// Exercise the real target-owned draft buffers, including the metadata
+/// retained between verify and finish. Both scheduler entry points should
+/// give the same results when every row fits its budget.
+#[test]
+#[ignore = "requires LILY_MODEL_DIR_FLASH, LILY_DFLASH2 and batched DFlash2"]
+fn qwen4_packed_draft_replay() -> Result<()> {
+    let _guard = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    lily::instance::acquire()?;
+    let path =
+        std::env::var_os("LILY_MODEL_DIR_FLASH").context("set LILY_MODEL_DIR_FLASH")?;
+    let path = Path::new(&path);
+    check_family(
+        "LILY_MODEL_DIR_FLASH",
+        &lily::registry::checkpoint_architecture(path)?,
+    )?;
+    let ctx = MetalContext::new()?;
+    let options = LoadOptions {
+        mtp_drafts: DRAFTS,
+        dflash2: Some(
+            std::env::var_os("LILY_DFLASH2").context("set LILY_DFLASH2")?.into(),
+        ),
+        vision: VisionMode::Off,
+        ..Default::default()
+    };
+    let model =
+        <lily::graph_ir::GraphModel as LanguageModel>::load(&ctx, path, &options)?;
+    let scratch = model.new_scratch_with_capacity(&ctx, 512)?;
+    let mut engine = Engine { ctx: &ctx, model: &model, scratch };
+    let plain = engine.packed_draft(false)?;
+    let budgeted = engine.packed_draft(true)?;
+    assert_eq!(plain, budgeted, "full row budget changed packed replay");
+    Ok(())
+}
+
+impl<M: LanguageModel> Engine<'_, M> {
+    fn packed_draft(&mut self, budgeted: bool) -> Result<Vec<u32>> {
+        use lily::engine::{BatchRow, DraftRequest, VerifyBlock};
+
+        let model = self.model;
+        let ctx = self.ctx;
+        let params = SamplingParams::greedy();
+        let mut states = [model.new_state(ctx, 128)?, model.new_state(ctx, 128)?];
+        let mut pending = [0; 2];
+        let gated = lily::spec::control::draft_gate_env();
+        for (slot, state) in states.iter_mut().enumerate() {
+            let mut tokens = prompt(41 + slot * 12);
+            if gated {
+                // A cost-aware drafter can skip an unpredictable continuation
+                // entirely. Give each session a distinct, repeating motif so
+                // both sessions actually have proposals to roll back.
+                let period = 5 + slot * 2;
+                for i in period..tokens.len() {
+                    tokens[i] = tokens[i % period];
+                }
+            }
+            pending[slot] = self.draw(state, &tokens)?.token;
+        }
+        let width = states.len();
+        model.resize_session_slots(ctx, &mut self.scratch, width)?;
+        let rows = model.max_verify_batch_rows(&self.scratch);
+        ensure!(rows >= width * (1 + DRAFTS), "need six packed rows, got {rows}");
+        let mut trace = Vec::new();
+        for step in 1..=2 {
+            let mut reqs: Vec<_> = states
+                .iter_mut()
+                .enumerate()
+                .map(|(slot, state)| DraftRequest {
+                    state,
+                    slot,
+                    first: pending[slot],
+                    drafts: DRAFTS,
+                    params,
+                    step0: step,
+                })
+                .collect();
+            let drafts = if budgeted {
+                model.draft_initial_batch_budgeted(
+                    ctx,
+                    &mut self.scratch,
+                    &mut reqs,
+                    rows - width,
+                    width,
+                )?
+            } else {
+                model.draft_initial_batch(ctx, &mut self.scratch, &mut reqs)?
+            }
+            .context("packed DFlash2 did not run")?;
+            assert_eq!(drafts.len(), width);
+            for (slot, proposal) in drafts.iter().enumerate() {
+                let minimum = if gated { 1 } else { DRAFTS };
+                ensure!(
+                    (minimum..=DRAFTS).contains(&proposal.len()),
+                    "step {step}, slot {slot} got {} proposals, expected {minimum}..={DRAFTS}",
+                    proposal.len()
+                );
+            }
+            let mut blocks: Vec<_> = states
+                .iter_mut()
+                .enumerate()
+                .map(|(slot, state)| VerifyBlock {
+                    row: BatchRow {
+                        state,
+                        slot,
+                        token: pending[slot],
+                        draw: Draw { params: &params, step },
+                    },
+                    drafts: &drafts[slot],
+                })
+                .collect();
+            let draws = model.verify_batch(ctx, &mut self.scratch, &mut blocks)?;
+            let mut offset = 0;
+            for (slot, block) in blocks.iter_mut().enumerate() {
+                let end = offset + block.drafts.len() + 1;
+                let group = &draws[offset..end];
+                // Stop after the pending input even when proposals match.
+                // The next turn must start from this cut for each session.
+                model.finish_verify_block(
+                    ctx,
+                    &mut self.scratch,
+                    block,
+                    offset,
+                    group,
+                    1,
+                )?;
+                assert_eq!(block.row.state.pos(), 41 + slot * 12 + step);
+                pending[slot] = group[0];
+                trace.push(block.drafts.len() as u32);
+                trace.extend_from_slice(block.drafts);
+                trace.extend_from_slice(group);
+                offset = end;
+            }
+            assert_eq!(draws.len(), offset);
+        }
+        Ok(trace)
     }
 }

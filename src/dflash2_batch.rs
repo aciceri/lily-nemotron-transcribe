@@ -13,20 +13,22 @@ use anyhow::{Context as _, Result, ensure};
 
 use crate::dflash2::{
     DFlash2Config, DFlash2Scratch, DFlash2State, DFlash2Weights, attention_chunks,
+    dflash2_project_sets, write_batched_attn_descs,
 };
 use crate::engine::proposals::VerifyCost;
 use crate::kernels::Pos;
 use crate::kernels::dflash2 as kd;
 use crate::kernels::elementwise::{add_bf16, copy_words, silu_mul_bf16};
+use crate::kernels::glm53::QWeightLayout;
 use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::qwen_gguf::{
     GEMV_MAX_ROWS, GEMV_MAX_ROWS_CMAT, GEMV_MAX_ROWS_WIDE, gemv_sets,
-    gemv_supports_wide,
+    gemv_supports_part,
 };
 use crate::kernels::sample::{DraftDists, SamplingParams};
 use crate::kernels::skinny::DENSE_SMALLM_THRESHOLD;
 use crate::metal::{ComputePass, MetalContext};
-use crate::moe_ffn::{gguf_project_sets, prefix_rows, project_mat};
+use crate::moe_ffn::{prefix_rows, project_mat};
 use crate::spec::control::allocate_batched_dflash2_budget;
 use crate::tensor::{DType, Tensor};
 use crate::weights::LinearWeights;
@@ -122,34 +124,6 @@ impl DFlash2BatchScratch {
     }
 }
 
-/// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
-fn dflash2_batch_project_sets(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    a: &Tensor,
-    sets: &[(&LinearWeights, &Tensor)],
-    dequant: &Tensor,
-) -> Result<()> {
-    let single = sets
-        .iter()
-        .map(|&(w, y)| match w.gguf()?.parts.as_slice() {
-            [part] => Some((part, y)),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>();
-    if let Some(single) = single
-        && kd::draft_gemm_sets(ctx, pass, a, &single, a.shape()[0])?
-    {
-        return Ok(());
-    }
-    if !gguf_project_sets(ctx, pass, a, sets)? {
-        for &(w, out) in sets {
-            project_mat(ctx, pass, a, w, out, dequant)?;
-        }
-    }
-    Ok(())
-}
-
 /// Runs DFlash2's transformer layers across `states.len()` concurrent sessions
 /// in one shared GPU pass with uniform per-session `block_len` (`2..=block_size`)
 /// and per-session `(state, pos, rope_delta)`.
@@ -158,8 +132,15 @@ fn dflash2_batch_project_sets(
 /// `[anchor, mask, ..., mask]` embeddings for every session. Linear
 /// projections and grouped causal convolutions run once over all
 /// `batch * block_len` rows (with `block_size = block_len` isolating each
-/// session's dynamic convolution window); QK-norm/RoPE and sliding-window GQA
-/// execute per session against that session's own KV ring.
+/// session's dynamic convolution window); for `batch > 1`, QK-norm/RoPE,
+/// split-K ring-KV attention, and split-K combine execute as one grouped
+/// dispatch per stage across all active lanes via `sc.attn_lane_descs` and
+/// disjoint `sc.attn_partial` slices (zero inter-session barriers). Single-
+/// session calls (`batch == 1`) stay on the zero-overhead solo fast path.
+///
+/// Because `sc.attn_lane_descs` is updated via host `write_bytes`, this
+/// function must be called at most once per uncommitted `ComputePass` (and
+/// only while no prior pass referencing `sc` is still in flight on the GPU).
 ///
 /// Returns the `[batch * block_len, hidden_size]` BF16 post-final-norm view;
 /// session `bi`'s prediction rows sit at `bi * block_len + 1 ..`.
@@ -174,6 +155,55 @@ pub fn encode_draft_block_body_batch_varlen(
     dequant: &Tensor,
 ) -> Result<Tensor> {
     let batch = states.len();
+    if batch == 0 {
+        return encode_draft_block_body_batch_lanes(
+            weights,
+            ctx,
+            pass,
+            &[],
+            sc,
+            block_len,
+            dequant,
+        );
+    }
+    if batch <= 64 {
+        let mut stack_lanes = [(states[0].0, 0usize, 0i64, 0usize, 0usize); 64];
+        for (bi, &(state, pos, rope_delta)) in states.iter().enumerate() {
+            stack_lanes[bi] = (state, pos, rope_delta, bi * block_len, block_len);
+        }
+        return encode_draft_block_body_batch_lanes(
+            weights,
+            ctx,
+            pass,
+            &stack_lanes[..batch],
+            sc,
+            block_len,
+            dequant,
+        );
+    }
+    let lanes: Vec<(&DFlash2State, usize, i64, usize, usize)> = states
+        .iter()
+        .enumerate()
+        .map(|(bi, &(state, pos, rope_delta))| {
+            (state, pos, rope_delta, bi * block_len, block_len)
+        })
+        .collect();
+    encode_draft_block_body_batch_lanes(
+        weights, ctx, pass, &lanes, sc, block_len, dequant,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_draft_block_body_batch_lanes(
+    weights: &DFlash2Weights,
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    lanes: &[(&DFlash2State, usize, i64, usize, usize)],
+    sc: &DFlash2Scratch,
+    block_len: usize,
+    dequant: &Tensor,
+) -> Result<Tensor> {
+    let batch = lanes.len();
     let cfg = &weights.config;
     ensure!(
         batch >= 1 && batch <= sc.max_batch,
@@ -196,8 +226,6 @@ pub fn encode_draft_block_body_batch_varlen(
     let nq = cfg.num_attention_heads;
     let nkv = cfg.num_key_value_heads;
     let hd = cfg.head_dim;
-    let q_w = nq * hd;
-    let kv_w = nkv * hd;
 
     let x = prefix_rows(&sc.x, total_rows)?;
     let x_norm = prefix_rows(&sc.x_norm, total_rows)?;
@@ -213,6 +241,28 @@ pub fn encode_draft_block_body_batch_varlen(
     let mlp_act = prefix_rows(&sc.mlp_act, total_rows)?;
     let mlp_out = prefix_rows(&sc.mlp_out, total_rows)?;
 
+    let batch_plan =
+        if batch > 1 { Some(write_batched_attn_descs(cfg, sc, lanes)?) } else { None };
+
+    let project = |a: &Tensor, sets: &[(&LinearWeights, &Tensor)]| -> Result<()> {
+        if block_len <= GEMV_MAX_ROWS_WIDE
+            && total_rows > GEMV_MAX_ROWS_WIDE
+            && total_rows <= GEMV_MAX_ROWS_CMAT
+            && !ctx.matrix_units()
+            && let Some(single) = sets
+                .iter()
+                .map(|&(w, y)| match w.gguf()?.parts.as_slice() {
+                    [part] if part.ty == crate::gguf::GgmlType::Bf16 => Some((part, y)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            && kd::draft_bf16_sets(ctx, pass, a, &single, total_rows)?
+        {
+            return Ok(());
+        }
+        dflash2_project_sets(ctx, pass, a, sets, dequant)
+    };
+
     rmsnorm_bf16(
         ctx,
         pass,
@@ -226,13 +276,7 @@ pub fn encode_draft_block_body_batch_varlen(
 
     for (l, layer) in weights.layers.iter().enumerate() {
         let qkv_in = if let Some(aconv) = &layer.attention_conv {
-            dflash2_batch_project_sets(
-                ctx,
-                pass,
-                &x_norm,
-                &[(&aconv.kernel_projection, &conv_delta)],
-                dequant,
-            )?;
+            project(&x_norm, &[(&aconv.kernel_projection, &conv_delta)])?;
             pass.level_barrier(&[&conv_delta])?;
             kd::grouped_conv_bf16(
                 ctx,
@@ -255,70 +299,100 @@ pub fn encode_draft_block_body_batch_varlen(
         };
 
         let qkv_sets = [(&layer.q_proj, &q), (&layer.k_proj, &k), (&layer.v_proj, &v)];
-        dflash2_batch_project_sets(ctx, pass, qkv_in, &qkv_sets, dequant)?;
+        project(qkv_in, &qkv_sets)?;
         pass.level_barrier(&[&q, &k, &v])?;
 
-        for (bi, &(_, pos, rope_delta)) in states.iter().enumerate() {
-            let qb = q.view(bi * block_len * q_w, &[block_len, nq, hd])?;
-            let kb = k.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
-            kd::qk_norm_rope_bf16(
+        if let Some((max_rows_per_lane, max_chunks)) = batch_plan {
+            let layer_descs = sc.attn_lane_descs.view(
+                l * batch * kd::ATTN_LANE_DESC_U32S,
+                &[batch * kd::ATTN_LANE_DESC_U32S],
+            )?;
+            kd::qk_norm_rope_batched_bf16(
                 ctx,
                 pass,
-                &qb,
-                &kb,
+                &q,
+                &k,
                 &layer.q_norm,
                 &layer.k_norm,
-                block_len,
-                Pos::host(pos),
-                rope_delta,
+                &layer_descs,
+                batch,
+                max_rows_per_lane,
                 nq,
                 nkv,
                 cfg.rms_norm_eps,
                 cfg.rope_theta,
             )?;
-        }
-        pass.level_barrier(&[&q, &k])?;
+            pass.level_barrier(&[&q, &k])?;
 
-        for (bi, &(state, pos, _)) in states.iter().enumerate() {
-            let qb = q.view(bi * block_len * q_w, &[block_len, nq, hd])?;
-            let kb = k.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
-            let vb = v.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
-            let ob = attn_out.view(bi * block_len * q_w, &[block_len, nq, hd])?;
-            let layer_ring = state.layer_ring_slots[l];
-            let layer_window = cfg.layer_sliding_window[l]
-                .unwrap_or_else(|| layer_ring.saturating_sub(cfg.block_size));
-            let chunks = attention_chunks(pos);
-            kd::attn_bf16(
+            kd::attn_batched_bf16(
                 ctx,
                 pass,
-                &qb,
-                &state.k_rings[l],
-                &state.v_rings[l],
-                &kb,
-                &vb,
+                &q,
+                &k,
+                &v,
                 &sc.attn_partial,
-                &ob,
-                block_len,
-                Pos::host(pos),
+                &attn_out,
+                &layer_descs,
+                batch,
+                max_rows_per_lane,
+                max_chunks,
                 nq,
                 nkv,
-                layer_ring,
-                layer_window,
-                chunks,
                 cfg.layer_is_causal[l],
             )?;
-            if bi + 1 < batch && chunks > 1 {
-                pass.level_barrier(&[&sc.attn_partial])?;
+        } else {
+            let (state, pos, rope_delta, row_offset, row_count) = lanes[0];
+            if row_count > 0 {
+                let q_w = nq * hd;
+                let kv_w = nkv * hd;
+                let qb = q.view(row_offset * q_w, &[row_count, nq, hd])?;
+                let kb = k.view(row_offset * kv_w, &[row_count, nkv, hd])?;
+                let vb = v.view(row_offset * kv_w, &[row_count, nkv, hd])?;
+                let ob = attn_out.view(row_offset * q_w, &[row_count, nq, hd])?;
+                kd::qk_norm_rope_bf16(
+                    ctx,
+                    pass,
+                    &qb,
+                    &kb,
+                    &layer.q_norm,
+                    &layer.k_norm,
+                    row_count,
+                    Pos::host(pos),
+                    rope_delta,
+                    nq,
+                    nkv,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+                pass.level_barrier(&[&q, &k])?;
+
+                let layer_ring = state.layer_ring_slots[l];
+                let layer_window = cfg.layer_sliding_window[l]
+                    .unwrap_or_else(|| layer_ring.saturating_sub(cfg.block_size));
+                let chunks = attention_chunks(pos);
+                kd::attn_bf16(
+                    ctx,
+                    pass,
+                    &qb,
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    &kb,
+                    &vb,
+                    &sc.attn_partial,
+                    &ob,
+                    row_count,
+                    Pos::host(pos),
+                    nq,
+                    nkv,
+                    layer_ring,
+                    layer_window,
+                    chunks,
+                    cfg.layer_is_causal[l],
+                )?;
             }
         }
 
-        dflash2_batch_project_sets(
-            ctx,
-            pass,
-            &attn_out,
-            &[(&layer.o_proj, &o_out)],
-            dequant,
-        )?;
+        project(&attn_out, &[(&layer.o_proj, &o_out)])?;
         pass.level_barrier(&[&o_out])?;
 
         if let Some(aconv) = &layer.attention_conv {
@@ -386,13 +460,7 @@ pub fn encode_draft_block_body_batch_varlen(
         }
 
         let mlp_in = if let Some(mconv) = &layer.mlp_conv {
-            dflash2_batch_project_sets(
-                ctx,
-                pass,
-                &x_norm,
-                &[(&mconv.kernel_projection, &conv_delta)],
-                dequant,
-            )?;
+            project(&x_norm, &[(&mconv.kernel_projection, &conv_delta)])?;
             pass.level_barrier(&[&conv_delta])?;
             kd::grouped_conv_bf16(
                 ctx,
@@ -415,17 +483,11 @@ pub fn encode_draft_block_body_batch_varlen(
         };
 
         let gu_sets = [(&layer.gate_proj, &mlp_gate), (&layer.up_proj, &mlp_up)];
-        dflash2_batch_project_sets(ctx, pass, mlp_in, &gu_sets, dequant)?;
+        project(mlp_in, &gu_sets)?;
         pass.level_barrier(&[&mlp_gate, &mlp_up])?;
         silu_mul_bf16(ctx, pass, &mlp_gate, &mlp_up, &mlp_act)?;
         pass.level_barrier(&[&mlp_act])?;
-        dflash2_batch_project_sets(
-            ctx,
-            pass,
-            &mlp_act,
-            &[(&layer.down_proj, &mlp_out)],
-            dequant,
-        )?;
+        project(&mlp_act, &[(&layer.down_proj, &mlp_out)])?;
         pass.level_barrier(&[&mlp_out])?;
 
         let next_norm = if l + 1 < weights.layers.len() {
@@ -496,9 +558,7 @@ fn project_lm_head_chunked(
     pred_hs: &Tensor,
     w: &LinearWeights,
     out: &Tensor,
-    total_pred: usize,
-    h: usize,
-    out_cols: usize,
+    (total_pred, h, out_cols): (usize, usize, usize),
     dequant: &Tensor,
 ) -> Result<()> {
     let chunk_max = GEMV_MAX_ROWS_CMAT.min(DENSE_SMALLM_THRESHOLD);
@@ -589,11 +649,14 @@ where
 
     let total_block_rows = batch * block_len;
     let mut host_ids = vec![cfg.mask_token_id; total_block_rows];
-    let mut state_pos: Vec<(&DFlash2State, usize, i64)> = Vec::with_capacity(batch);
+    let mut lanes: Vec<(&DFlash2State, usize, i64, usize, usize)> =
+        Vec::with_capacity(batch);
     for (bi, &idx) in active.iter().enumerate() {
         let req = &requests[idx];
+        let n = counts[idx];
+        let lane_rows = if cfg.is_causal { cfg.attn_block_len(n) } else { block_len };
         host_ids[bi * block_len] = req.first;
-        state_pos.push((req.state, req.pos, req.rope_delta));
+        lanes.push((req.state, req.pos, req.rope_delta, bi * block_len, lane_rows));
     }
 
     let block_ids_view = sc.inner.block_ids.view(0, &[total_block_rows])?;
@@ -608,8 +671,8 @@ where
     embed_fn(&pass, &block_ids_view, &x_view)?;
     pass.level_barrier(&[&x_view])?;
 
-    let all_norm = encode_draft_block_body_batch_varlen(
-        weights, ctx, &pass, &state_pos, &sc.inner, block_len, dequant,
+    let all_norm = encode_draft_block_body_batch_lanes(
+        weights, ctx, &pass, &lanes, &sc.inner, block_len, dequant,
     )?;
 
     // Pack every active session's prediction hidden states contiguously into
@@ -635,7 +698,24 @@ where
         AffineCompactNarrow { low_rows: usize, spec_from: usize },
     }
 
-    let logits_mode = if all_narrow
+    // Preserve the serial GEMV reduction for top-k when each request fits
+    // the wide kernel but their packed F32 logits cross its row limit.
+    let logits_mode = if !all_narrow
+        && block_len <= GEMV_MAX_ROWS_WIDE + 1
+        && total_pred > GEMV_MAX_ROWS_WIDE
+        && total_pred <= GEMV_MAX_ROWS_CMAT
+        && !ctx.matrix_units()
+        && let Some(g) = target_lm_head.gguf()
+        && let [part] = g.parts.as_slice()
+        && kd::draft_bf16_sets(
+            ctx,
+            &pass,
+            &pred_hs_all,
+            &[(part, &sc.batch_pred_logits)],
+            total_pred,
+        )? {
+        BatchLogitsMode::Full
+    } else if all_narrow
         && !target_lm_head.has_lora()
         && let Some((low_rows, spec_from)) = sc.inner.narrow_range
     {
@@ -643,6 +723,7 @@ where
         if let (Some(narrow_buf), Some(gguf)) =
             (&sc.batch_pred_logits_narrow, target_lm_head.gguf())
             && gguf.parts.len() == 1
+            && gguf.parts[0].layout == QWeightLayout::RowMajor
         {
             let p = &gguf.parts[0];
             let mut low_w = p.clone();
@@ -651,25 +732,22 @@ where
             let mut spec_w = p.clone();
             spec_w.t = p.t.view(spec_from * p.row_bytes, &[spec_rows * p.row_bytes])?;
             spec_w.rows = spec_rows;
-            let wide_step = if gemv_supports_wide(
-                ctx,
-                p.ty,
-                p.cols,
-                low_w.rows,
-                GEMV_MAX_ROWS_WIDE,
-            ) && gemv_supports_wide(
-                ctx,
-                p.ty,
-                p.cols,
-                spec_w.rows,
-                GEMV_MAX_ROWS_WIDE,
-            ) {
-                GEMV_MAX_ROWS_WIDE
-            } else {
-                GEMV_MAX_ROWS
-            };
-            for r in (0..total_pred).step_by(wide_step) {
-                let rows = (total_pred - r).min(wide_step);
+            let mut r = 0usize;
+            while r < total_pred {
+                let rem = total_pred - r;
+                let a_rem = sc.batch_pred_hs.view(r * h, &[rem, h])?;
+                let rows = [
+                    rem.min(GEMV_MAX_ROWS_CMAT),
+                    rem.min(GEMV_MAX_ROWS_WIDE),
+                    rem.min(GEMV_MAX_ROWS),
+                ]
+                .into_iter()
+                .find(|&cand| {
+                    cand <= GEMV_MAX_ROWS
+                        || (gemv_supports_part(ctx, &low_w, &a_rem, cand)
+                            && gemv_supports_part(ctx, &spec_w, &a_rem, cand))
+                })
+                .unwrap_or_else(|| rem.min(GEMV_MAX_ROWS));
                 let a_r = sc.batch_pred_hs.view(r * h, &[rows, h])?;
                 let base = r * vocab;
                 let y_low = narrow_buf.view(base, &[narrow_buf.numel() - base])?;
@@ -684,6 +762,7 @@ where
                     h,
                     Some(vocab),
                 )?;
+                r += rows;
             }
             BatchLogitsMode::StridedNarrow { low_rows, spec_from }
         } else if let LinearWeights::Affine(q) = target_lm_head {
@@ -699,9 +778,7 @@ where
                 &pred_hs_all,
                 &low_w,
                 &low_out,
-                total_pred,
-                h,
-                low_rows,
+                (total_pred, h, low_rows),
                 dequant,
             )?;
             pass.level_barrier(&[dequant])?;
@@ -711,9 +788,7 @@ where
                 &pred_hs_all,
                 &spec_w,
                 &spec_out,
-                total_pred,
-                h,
-                spec_rows,
+                (total_pred, h, spec_rows),
                 dequant,
             )?;
             pass.level_barrier(&[&sc.batch_pred_logits])?;
@@ -726,9 +801,7 @@ where
                 &pred_hs_all,
                 target_lm_head,
                 &all_logits,
-                total_pred,
-                h,
-                vocab,
+                (total_pred, h, vocab),
                 dequant,
             )?;
             BatchLogitsMode::Full
@@ -741,9 +814,7 @@ where
             &pred_hs_all,
             target_lm_head,
             &all_logits,
-            total_pred,
-            h,
-            vocab,
+            (total_pred, h, vocab),
             dequant,
         )?;
         BatchLogitsMode::Full

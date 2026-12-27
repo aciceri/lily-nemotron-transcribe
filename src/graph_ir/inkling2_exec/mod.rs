@@ -1109,6 +1109,9 @@ pub(crate) struct Inkling2GraphExec {
     vision: MultimodalTower,
     /// Optional SSD-backed routed-expert cache (2-tensor fused GGUF mode).
     expert_cache: Option<ExpertCache>,
+    /// Residency belongs to this cache. Reusing scratch from a previous
+    /// load must never suppress a wait on a bucket that can now evict.
+    decode_delays: Vec<usize>,
     #[cfg(target_os = "linux")]
     ane: Option<Inkling2AnePrefill>,
     /// Format of the attention K/V caches (`--kv-cache`, [`resolve_kv_format`]):
@@ -1130,6 +1133,11 @@ impl Inkling2GraphExec {
             layer.slot_of = Some(slot_of);
             layer.n_slots = n_slots;
         }
+        self.decode_delays = if std::env::var_os("LILY_EXPERT_TRACE").is_none() {
+            route_delays(&self.schedule, |ip| cache.fixed_gguf_layer(ip))
+        } else {
+            Vec::new()
+        };
         self.expert_cache = Some(cache);
         Ok(())
     }
@@ -1576,6 +1584,9 @@ pub(crate) struct Inkling2GraphScratch {
     ffn_normed: Tensor,
     router_logits: Tensor,
     exp_ids: Tensor,
+    /// Single-row routing can reuse the prompt allocation with one
+    /// non-overlapping view per visit, including repeated physical layers.
+    decode_routes: Vec<Tensor>,
     moe_slots: Option<Tensor>,
     moe_gu_scale_rk: Option<Tensor>,
     moe_dn_scale_rk: Option<Tensor>,
@@ -1598,6 +1609,28 @@ pub(crate) struct Inkling2GraphScratch {
     embed_staging: Option<Tensor>,
     tok_embd_paged: Option<Arc<crate::gguf::embed::PagedEmbed>>,
     vocab: usize,
+}
+
+/// Scratch can outlive a model load. Each visit gets a view with the same
+/// stride, so a single width check covers every pair of adjacent visits.
+fn route_views_match(views: &[Tensor], visits: usize, top_k: usize) -> bool {
+    views.len() == visits && views.first().is_some_and(|ids| ids.numel() == top_k)
+}
+
+/// Count forward to the next visit that must resolve its experts. Always
+/// wait at the final visit so the worker finishes reading before scratch
+/// is reused, including when the entire slab fits.
+fn route_delays(
+    schedule: &[(usize, usize, usize)],
+    fixed: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut delays = vec![0; schedule.len()];
+    for i in (0..schedule.len().saturating_sub(1)).rev() {
+        if fixed(schedule[i].1) {
+            delays[i] = delays[i + 1] + 1;
+        }
+    }
+    delays
 }
 
 impl Inkling2GraphScratch {
@@ -1729,6 +1762,14 @@ impl Inkling2GraphScratch {
             ctx.matrix_units() && h.is_multiple_of(64) && ff.is_multiple_of(64),
             exec.layers.iter().any(LayerW::slotted_with_scales),
         );
+        let exp_ids = Tensor::zeros(ctx, &[r * k_exp], DType::U32)?;
+        let mut decode_routes = Vec::new();
+        if r >= exec.schedule.len() && exec.decode_delays.iter().any(|&d| d > 0) {
+            for i in 0..exec.schedule.len() {
+                decode_routes.push(exp_ids.view(i * k_exp, &[k_exp])?);
+            }
+        }
+
         let max_group_tiles = (r * k_exp).div_ceil(32) + cfg.n_expert + 1;
         let moe_group_tiles =
             Some(Tensor::zeros(ctx, &[3 * max_group_tiles], DType::U32)?);
@@ -1868,7 +1909,8 @@ impl Inkling2GraphScratch {
             wo_out: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             ffn_normed: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             router_logits: Tensor::zeros(ctx, &[r, cfg.n_expert], DType::F32)?,
-            exp_ids: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
+            exp_ids,
+            decode_routes,
             moe_slots: exec
                 .expert_cache
                 .is_some()

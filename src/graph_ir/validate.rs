@@ -33,8 +33,7 @@ impl WeightStorage {
             Self::Mxfp8 => Some(8),
             Self::Affine { bits, .. } => Some(bits),
             Self::Gguf { type_id } => GgmlType::from_id(type_id).map(|ty| {
-                let bv = ty.block_values();
-                if bv == 0 { 0 } else { (ty.block_bytes() * 8) / bv }
+                (ty.block_bytes() * 8).checked_div(ty.block_values()).unwrap_or(0)
             }),
         }
     }
@@ -1247,12 +1246,7 @@ pub fn validate_spec(
                         ("k", k_weight, num_kv_heads * head_dim, h),
                         ("v", v_weight, num_kv_heads * head_dim, h),
                         ("o", o_weight, h, num_q_heads * head_dim),
-                        (
-                            "indexer_q",
-                            indexer_q_weight,
-                            indexer_heads * indexer_dim,
-                            h,
-                        ),
+                        ("indexer_q", indexer_q_weight, indexer_heads * indexer_dim, h),
                         ("indexer_k", indexer_k_weight, *indexer_dim, h),
                         ("indexer_weights", indexer_weights_proj, *indexer_heads, h),
                     ] {
@@ -1318,7 +1312,9 @@ pub fn validate_spec(
                         );
                     }
                 }
-                GraphOp::AttnResMix { query_weight, block_size, hidden_size, .. } => {
+                GraphOp::AttnResMix {
+                    query_weight, block_size, hidden_size, ..
+                } => {
                     if *block_size == 0 {
                         errors.push(ValidationError::InvalidOp {
                             context: ctx.clone(),
@@ -2378,12 +2374,7 @@ pub fn validate_spec_gguf(
                         ("k", k_weight, num_kv_heads * head_dim, h),
                         ("v", v_weight, num_kv_heads * head_dim, h),
                         ("o", o_weight, h, num_q_heads * head_dim),
-                        (
-                            "indexer_q",
-                            indexer_q_weight,
-                            indexer_heads * indexer_dim,
-                            h,
-                        ),
+                        ("indexer_q", indexer_q_weight, indexer_heads * indexer_dim, h),
                         ("indexer_k", indexer_k_weight, *indexer_dim, h),
                         ("indexer_weights", indexer_weights_proj, *indexer_heads, h),
                     ] {
@@ -2448,7 +2439,9 @@ pub fn validate_spec_gguf(
                         );
                     }
                 }
-                GraphOp::AttnResMix { query_weight, block_size, hidden_size, .. } => {
+                GraphOp::AttnResMix {
+                    query_weight, block_size, hidden_size, ..
+                } => {
                     if *block_size == 0 {
                         errors.push(ValidationError::InvalidOp {
                             context: ctx.clone(),

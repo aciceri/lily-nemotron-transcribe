@@ -35,6 +35,10 @@ pub const GEMV_MAX_ROWS_WIDE: usize = 8;
 /// Activation rows a cooperative-matrix BF16 GEMV (`qwen_gguf_cmat_bf16.comp`)
 /// takes in one dispatch on matrix-unit GPUs.
 pub const GEMV_MAX_ROWS_CMAT: usize = 16;
+/// Maximum activation rows a row-parallel `qg_g16_moe_down2_*` kernel takes
+/// in a single dispatch along `gl_WorkGroupID.y` (bounded by Vulkan's
+/// guaranteed `maxComputeWorkGroupCount[1]`).
+pub const MOE_DOWN2_MAX_ROWS: usize = u16::MAX as usize;
 
 /// Whether the cooperative-matrix BF16 GEMV/small-batch GEMM kernels
 /// (`qwen_gguf_cmat_bf16.comp`) are enabled (on whenever the device has
@@ -508,7 +512,7 @@ pub(crate) fn use_verify_grouped_moe_for(
         && (moe_verify_grouped_min_rows(gate, down)..=GEMV_MAX_ROWS_WIDE).contains(&m)
 }
 
-fn i8_decode_enabled() -> bool {
+pub(crate) fn i8_decode_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("LILY_QWEN_I8_DECODE").is_none_or(|v| v != "0")
@@ -1106,8 +1110,8 @@ fn repacked_q8_0_gemv_eligible(
     if !ctx.matrix_units()
         || ctx.max_workgroup_invocations() < 128
         || !(1..=GEMV_MAX_ROWS_WIDE).contains(&m)
-        || x.binding().1 % 4 != 0
-        || x_row_stride % 4 != 0
+        || !x.binding().1.is_multiple_of(4)
+        || !x_row_stride.is_multiple_of(4)
         || x_row_stride < sets[0].0.cols
         || u32::try_from(x_row_stride).is_err()
         || u32::try_from(m).is_err()
@@ -2271,7 +2275,8 @@ pub fn moe_down_slotted(
         (n, true, rpt, 256, false)
     } else if g16_kernels_enabled()
         && ff == 512
-        && m <= GEMV_MAX_ROWS_WIDE
+        && (1..=MOE_DOWN2_MAX_ROWS).contains(&m)
+        && m.checked_mul(used).is_some_and(|n| u32::try_from(n).is_ok())
         && !old_moe()
         && matches!(
             down.ty,
@@ -2300,12 +2305,13 @@ pub fn moe_down_slotted(
     } else if g16_kernels_enabled()
         && i8_decode_enabled()
         && ff == 512
-        && m <= GEMV_MAX_ROWS
+        && (1..=MOE_DOWN2_MAX_ROWS).contains(&m)
+        && m.checked_mul(used).is_some_and(|n| u32::try_from(n).is_ok())
         && act.binding().1.is_multiple_of(4)
         && !old_moe()
         && down.ty == GgmlType::Q6K
     {
-        ("qg_g16_moe_down2_q6_k", true, 8, 256, false)
+        ("qg_g16_moe_down2_q6_k", false, 8, 256, false)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -2434,7 +2440,7 @@ pub fn moe_down_hc_inject_supported(
         && i8_decode_enabled()
         && down.ty == GgmlType::Q6K
         && ff == 512
-        && (1..=GEMV_MAX_ROWS).contains(&m)
+        && (1..=MOE_DOWN2_MAX_ROWS).contains(&m)
         && (1..=32).contains(&g)
         && act.binding().1.is_multiple_of(4)
         && !old_moe()
@@ -2461,6 +2467,10 @@ pub fn moe_down_hc_inject(
     ensure!(
         moe_down_hc_inject_supported(down, ff, act, m, hc.g),
         "moe_down_hc_inject unsupported shape"
+    );
+    ensure!(
+        m.checked_mul(used).is_some_and(|n| u32::try_from(n).is_ok()),
+        "moe_down_hc_inject m * used overflows u32"
     );
     ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
     ensure!(ff <= down.cols, "down rows of {} for {ff} activations", down.cols);
@@ -2520,7 +2530,7 @@ pub fn moe_down_hc_inject(
             &inv_g.to_le_bytes(),
         ],
         Grid::Threadgroups {
-            groups: (hidden.div_ceil(8), 1, 1),
+            groups: (hidden.div_ceil(8), m, 1),
             threadgroup: (256, 1, 1),
         },
     )
@@ -3952,6 +3962,9 @@ fn moe_verify_grouped_inner(
     dispatch_moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 
+// Two 64x40 BF16 buffers per operand plus 8x64 F32 outputs and one flag.
+const Q4K_M8_PAD_BYTES: usize = 2 * 2 * 64 * 40 * 2 + 8 * 64 * 4 + 4;
+
 fn sgemm_m8_name(ty: GgmlType, small: bool) -> Option<&'static str> {
     Some(match (ty, small) {
         (GgmlType::Q4K, false) => "qg_sgemm_q4_k_m8",
@@ -4067,6 +4080,13 @@ pub fn sgemm_part(
         } else if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
             if !small && m > 32 && crate::kernels::glm53::m8_pingpong_enabled() {
                 match w.ty {
+                    GgmlType::Q4K
+                        if ctx.shader_int8()
+                            && ctx.max_workgroup_shared_memory()
+                                >= Q4K_M8_PAD_BYTES =>
+                    {
+                        Some("qg_sgemm_q4_k_m8_pad_t64")
+                    }
                     GgmlType::Q4K => Some("qg_sgemm_q4_k_m8_t64"),
                     GgmlType::Q8_0 => Some("qg_sgemm_q8_0_m8_t64"),
                     _ => sgemm_m8_name(w.ty, small),
@@ -5067,6 +5087,7 @@ pub fn quantize_affine_q4_g64(
 ///    (64t/WG = 32 lanes/row, zero shared memory, zero `barrier()`)
 /// 3. Fused Q8_0 `up` + sigmoid stream mix over `out_act` (`vec4` shared cache)
 ///    and `out_hn` (128t/WG = 4 lanes/col, 32 cols/WG).
+///
 /// Avoids recomputing `RMSNorm` 260× per HC and eliminates separate `hc_inject`
 /// and `silu_scaled` dispatches.
 #[cfg(target_os = "linux")]
@@ -5917,9 +5938,19 @@ fn moe_grouped_i8_kernel_supports(gate: GgmlType, down: GgmlType) -> bool {
         GgmlType::Q8_0
             | GgmlType::Q4K
             | GgmlType::Q5K
+            | GgmlType::Q6K
             | GgmlType::Q2K
             | GgmlType::Iq2Xxs
-    ) && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2K)
+            | GgmlType::Iq4Xs
+    ) && matches!(
+        down,
+        GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Q2K
+            | GgmlType::Iq4Xs
+    )
 }
 
 /// Whether `LILY_QG_MOE_I8_Q2` enables automatic routing of `IQ2_XXS`/`Q2_K`
@@ -5949,7 +5980,7 @@ pub fn moe_grouped_i8_supports(gate: GgmlType, down: GgmlType) -> bool {
 /// Minimum bytes needed for the quantized buffer `x_i8_scratch` in
 /// [`moe_grouped_i8`] for a specific weight type `ty` (`1.5 * m * k` bytes for
 /// `Q2_K`'s per-16 metadata, `1.25 * m * k` bytes for
-/// `Q8_0`/`Q4_K`/`IQ2_XXS`'s per-32 metadata).
+/// `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`IQ2_XXS`'s per-32 metadata).
 #[cfg(target_os = "linux")]
 pub fn moe_grouped_i8_x_bytes_for(m: usize, k: usize, ty: GgmlType) -> Option<usize> {
     if !k.is_multiple_of(64) || m == 0 || k == 0 {
@@ -5994,13 +6025,14 @@ pub fn moe_grouped_mixed_down_i8_act_bytes(pairs: usize, ff: usize) -> Option<us
 }
 
 /// Grouped MoE prefill using 16x16x16 `SINT8 x SINT8 -> SINT32` cooperative
-/// matrices for GGUF `Q8_0`, `Q4_K`, `Q2_K`, and `IQ2_XXS` experts
-/// (`qwen_gguf_moe_i8.comp`): quantizes `x` once into `x_i8_scratch` (g32 for
-/// `Q8_0`/`Q4_K`/`IQ2_XXS`, g16 for `Q2_K`), fuses `SiLU(gate) * up` +
-/// in-threadgroup/in-register quantization straight into `sc.act` (g32 for
-/// `Q8_0`/`Q4_K` down, g16 for `Q2_K` down), runs the raw-int8 down pass over
-/// active width `ff` (skipping any padded tail when `ff < down.cols`) into
-/// `sc.down`, and finishes with `moe_combine`.
+/// matrices for GGUF `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q2_K`, and
+/// `IQ2_XXS` experts (`qwen_gguf_moe_i8.comp`): quantizes `x` once into
+/// `x_i8_scratch` (g32 for `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`IQ2_XXS`, g16
+/// for `Q2_K`), fuses `SiLU(gate) * up` + in-register quantization straight
+/// into `sc.act` (g32 for `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS` down, g16 for
+/// `Q2_K` down), runs the raw-int8 down pass over active width `ff` (skipping
+/// any padded tail when `ff < down.cols`) into `sc.down`, and finishes with
+/// `moe_combine`.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_i8(
@@ -6037,7 +6069,12 @@ pub fn moe_grouped_i8(
     let k_align = |ty: GgmlType| {
         if matches!(
             ty,
-            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2K | GgmlType::Iq2Xxs
+            GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Q2K
+                | GgmlType::Iq2Xxs
+                | GgmlType::Iq4Xs
         ) {
             256usize
         } else {
@@ -6116,12 +6153,16 @@ pub fn moe_grouped_i8(
     let gu_name = match (gate.ty, act_g16) {
         (GgmlType::Iq2Xxs, true) => "qg_gemm_moe_gate_up_i8_iq2_xxs",
         (GgmlType::Iq2Xxs, false) => "qg_gemm_moe_gate_up_i8_iq2_xxs_g32",
+        (GgmlType::Iq4Xs, true) => "qg_gemm_moe_gate_up_i8_iq4_xs_g16",
+        (GgmlType::Iq4Xs, false) => "qg_gemm_moe_gate_up_i8_iq4_xs",
         (GgmlType::Q2K, true) => "qg_gemm_moe_gate_up_i8_q2_k",
         (GgmlType::Q2K, false) => "qg_gemm_moe_gate_up_i8_q2_k_g32",
         (GgmlType::Q4K, true) => "qg_gemm_moe_gate_up_i8_q4_k_g16",
         (GgmlType::Q4K, false) => "qg_gemm_moe_gate_up_i8_q4_k",
         (GgmlType::Q5K, true) => "qg_gemm_moe_gate_up_i8_q5_k_g16",
         (GgmlType::Q5K, false) => "qg_gemm_moe_gate_up_i8_q5_k",
+        (GgmlType::Q6K, true) => "qg_gemm_moe_gate_up_i8_q6_k_g16",
+        (GgmlType::Q6K, false) => "qg_gemm_moe_gate_up_i8_q6_k",
         (GgmlType::Q8_0, true) => "qg_gemm_moe_gate_up_i8_q8_0_g16",
         (GgmlType::Q8_0, false) => "qg_gemm_moe_gate_up_i8_q8_0",
         (other, _) => anyhow::bail!("grouped GGUF INT8 MoE unsupported gate {other:?}"),
@@ -6154,9 +6195,11 @@ pub fn moe_grouped_i8(
     pass.memory_barrier()?;
 
     let dn_name = match down.ty {
+        GgmlType::Iq4Xs => "qg_gemm_moe_down_i8_iq4_xs",
         GgmlType::Q2K => "qg_gemm_moe_down_i8_q2_k",
         GgmlType::Q4K => "qg_gemm_moe_down_i8_q4_k",
         GgmlType::Q5K => "qg_gemm_moe_down_i8_q5_k",
+        GgmlType::Q6K => "qg_gemm_moe_down_i8_q6_k",
         GgmlType::Q8_0 => "qg_gemm_moe_down_i8_q8_0",
         other => anyhow::bail!("grouped GGUF INT8 MoE unsupported down {other:?}"),
     };
@@ -6354,16 +6397,18 @@ fn q8_i8_tile_override() -> Option<usize> {
     })
 }
 
-/// Fused direct zero-shared-memory Q8_0 dense prefill GEMM over one or more
-/// sibling projections sharing the same BF16 input `a [m, k]`. Row-major
-/// weights quantize `a` once into `MatB_i8` tiled layout in `scratch`
-/// (`quant_bf16_to_i8_g32_b`) and dispatch `qg_gemm_q8_0_nt_nax_i8_direct_m16`
-/// (`m <= 16`), `qg_gemm_q8_0_nt_nax_i8_direct` (`m > 16`, default), or
-/// `qg_gemm_q8_0_nt_nax_i8_m256` (when `LILY_Q8_I8_TILE=256` and `k % 64 == 0`);
-/// `Q8_0NaxTile16x32` repacked weights quantize `a` once into `MatA_i8`
-/// layout (`qg_quant_bf16_to_i8_g32_a_m32`) and dispatch
-/// `qg_gemm_q8_0_repacked_nt_nax_i8` (both layouts share the same scratch
-/// size, so mixed sets re-quantize into the same scratch between phases).
+/// Fused direct Q8_0 dense prefill GEMM over one or more sibling projections
+/// sharing the same BF16 input `a [m, k]`. Row-major weights quantize `a` once
+/// into `MatB_i8` tiled layout in `scratch` (`quant_bf16_to_i8_g32_b`) and
+/// dispatch `qg_gemm_q8_0_nt_nax_i8_direct_m16` (`m <= 16`),
+/// `qg_gemm_q8_0_nt_nax_i8_m128` (`m >= 128` and `k % 64 == 0`, or
+/// `LILY_Q8_I8_TILE=128`), `qg_gemm_q8_0_nt_nax_i8_direct` (`16 < m < 128`, or
+/// `k % 64 != 0`, or `LILY_Q8_I8_TILE=64`), or `qg_gemm_q8_0_nt_nax_i8_m256`
+/// (when `LILY_Q8_I8_TILE=256` and `k % 64 == 0`); `Q8_0NaxTile16x32` repacked
+/// weights quantize `a` once into `MatA_i8` layout
+/// (`qg_quant_bf16_to_i8_g32_a_m32`) and dispatch
+/// `qg_gemm_q8_0_repacked_nt_nax_i8` (both layouts share the same scratch size,
+/// so mixed sets re-quantize into the same scratch between phases).
 #[cfg(target_os = "linux")]
 pub fn gemm_q8_0_i8_sets(
     ctx: &MetalContext,
@@ -6427,8 +6472,7 @@ pub fn gemm_q8_0_i8_sets(
         } else if k.is_multiple_of(64) && tile_ov == Some(256) {
             ("qg_gemm_q8_0_nt_nax_i8_m256", 64usize, 256usize, 256usize)
         } else if k.is_multiple_of(64)
-            && (tile_ov == Some(128)
-                || (tile_ov.is_none() && m >= 128 && ctx.is_m5_ultra()))
+            && (tile_ov == Some(128) || (tile_ov.is_none() && m >= 128))
         {
             ("qg_gemm_q8_0_nt_nax_i8_m128", 64usize, 256usize, 128usize)
         } else {
@@ -6765,12 +6809,10 @@ pub fn gemv_q8_0_hc_inject(
     let (name, tg_x, rows_per_tg) =
         if m <= 4 && n >= 1024 && ctx.shader_int8() && k.is_multiple_of(32) {
             (R4_NAMES[m - 1], 64, 8)
-        } else if n <= 1024 {
-            (NAMES[m - 1], 64, 4)
-        } else if m <= 4 {
-            (NAMES[m - 1], 128, 8)
         } else {
-            (NAMES[m - 1], 256, 16)
+            // One output per 32-lane subgroup, including the partial last group.
+            let threads = if n <= 1024 { 64 } else { 128 };
+            (NAMES[m - 1], threads, threads / 32)
         };
     let pipe = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let inv_g = 1.0f32 / hc.g as f32;

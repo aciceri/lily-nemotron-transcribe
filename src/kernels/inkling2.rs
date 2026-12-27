@@ -6703,6 +6703,10 @@ pub fn spec_accept_dyn(
 }
 
 /// Parallel GPU short-conv history rollback across all `n_entries` (48 slots x 4) tensors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the public dispatch signature aligned with the rollback shader."
+)]
 pub fn sconv_rollback(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -6813,7 +6817,7 @@ impl GateGrid {
         // groups keep enough tiles in flight even when rows share experts.
         let (channels, threads) = match ty {
             GgmlType::Q8_0 if sessions => (8, 64),
-            GgmlType::Nvfp4 => (32, 64),
+            GgmlType::Nvfp4 => (16, 64),
             // GUM4_R of inkling2_moe_m4.comp: four weight rows a lane.
             GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S => (64, 256),
             _ => (32, 256),
@@ -6902,6 +6906,13 @@ pub fn moe_down_m4(
     )
 }
 
+/// Direct launches and the router's indirect command must cover the same
+/// number of down-projection channels, including the last partial group.
+pub(crate) fn down_m4_groups(ty: GgmlType, h: usize) -> usize {
+    let channels = if matches!(ty, GgmlType::Nvfp4 | GgmlType::Q8_0) { 32 } else { 64 };
+    h.div_ceil(channels)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn moe_down_m4_ex(
     ctx: &MetalContext,
@@ -6917,11 +6928,7 @@ pub fn moe_down_m4_ex(
     h: usize,
 ) -> Result<()> {
     let p = ctx.pipeline(moe_down_m4_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let gx = if matches!(w.ty, GgmlType::Nvfp4 | GgmlType::Q8_0) {
-        h.div_ceil(32)
-    } else {
-        h.div_ceil(64)
-    };
+    let gx = down_m4_groups(w.ty, h);
     let bufs = [
         situ_out.binding(),
         w.t.binding(),

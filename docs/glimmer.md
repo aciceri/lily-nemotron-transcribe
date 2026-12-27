@@ -105,19 +105,38 @@ turn and end of text stop generation. Raw completions keep the wire format.
   Setting `LILY_GLIMMER_GQA16=0` or `LILY_G16_KERNELS=0` falls both linear
   and tree global attention back to the split-K kernel.
 
+* With DFlash2 loaded, Glimmer packs Q4_K activations once per eligible
+  cooperative-matrix projection group of 9 to 16 rows. This covers tree
+  and linear target passes, including context copying, packed verification
+  across requests, the target vocabulary head and the tree assistant head.
+  Every matrix in a group must qualify. Packing reuses prefill scratch
+  with the same BF16 rounding as direct loads.
+  `LILY_GLIMMER_PACK_VERIFY=0` restores direct loads for these projections
+  and leaves the F32 K/V tile enabled.
+* For 16 such rows and row-major Q4_K attention weights, Glimmer tiles
+  the two 256-row K and V projections together in one dispatch. Each
+  subgroup handles two rows at a time with the same F32 reduction
+  as scalar decode. This separates Q and gate so they can share one
+  packed input. It requires the wide Q4_K and cooperative-matrix kernels.
+  `LILY_GLIMMER_TILE_KV=0` restores the original Q/K/V/gate dispatches
+  and disables Q/gate packing. Smaller batches, mixed quantization within
+  the attention group and repacked weights keep their usual paths.
+
 ## Check the port
 
-Run the kernel comparisons on a Vulkan device. The first checkpoint test
-checks GGUF metadata, escaped user text and every effort level. The
-second compares batched and serial decoding with DFlash2 across ring wrap.
+Run the kernel comparisons on a Vulkan device. The session check uses
+the target alone to test interrupted prefill, prefix forks and snapshot
+restore. The speculation check also needs the assistant and exercises
+draft verification and rollback.
 
 ```sh
-cargo test --locked --lib glimmer
-LILY_GLIMMER_GGUF="$model" cargo test --locked --lib -- \
-  --ignored glimmer_published_checkpoint --test-threads=1
+cargo test --locked --lib -- glimmer tiled_q4_k_kv packed_q4_k_verify \
+  gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8 --test-threads=1
+LILY_GLIMMER_GGUF="$model" cargo test --release --locked \
+  --test test_engine_conformance -- --ignored glimmer::session --test-threads=1
 LILY_GLIMMER_GGUF="$model" LILY_DFLASH2="$dir/assistant" \
-  cargo test --release --locked --lib -- \
-  --ignored glimmer_dflash2_batch_matches_serial --test-threads=1
+  cargo test --release --locked --test test_engine_conformance -- \
+  --ignored glimmer::speculation --test-threads=1
 ```
 
 Use `lily-probe --model "$model" --tokens prompt.json --out result.json`

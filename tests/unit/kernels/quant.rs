@@ -262,7 +262,8 @@ fn gemm_q8_grouped_matches_cpu() {
         }
     }
     let mut rng = StdRng::seed_from_u64(42);
-    let cases: [(&str, usize, usize, usize, Vec<usize>, bool); 8] = [
+    type GroupedCase = (&'static str, usize, usize, usize, Vec<usize>, bool);
+    let cases: [GroupedCase; 8] = [
         // All tile boundaries and sentinel padding with gs = 64.
         (
             "boundaries_gs64",
@@ -933,6 +934,427 @@ fn gemm_q8_grouped_i8_matches_cpu() {
     }
 }
 
+/// Fused grouped INT8 Gate+Up + BF16-rounded SiLU*up + direct MAT_I8_G32
+/// quantization (`gemm_quant_grouped_gu_i8_nt`) vs unfused
+/// `gemm_quant_grouped_i8_nt(gate)` + `gemm_quant_grouped_i8_nt(up)` +
+/// `silu_mul_quant_i8_g32`, verifying bit-identical packed `aq`/`meta` bytes
+/// AND bit-identical Down GEMM outputs across Q4/Q8, T32Sg4/T64Sg4, odd/even
+/// K/64, skewed/empty/partial tiles, sentinel blocks, and M = 17, 64, 512, 1024.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_grouped_gu_i8_matches_unfused_bit_exact() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xF2_5110);
+
+    let build_blocks = |counts: &[usize], n_per: usize, tile: MoeTile| -> Vec<u32> {
+        let mut blocks: Vec<u32> = Vec::new();
+        let mut base = 0u32;
+        for (expert, &t) in counts.iter().enumerate() {
+            for m0 in (0..t as u32).step_by(tile.rows()) {
+                for n0 in (0..n_per as u32).step_by(64) {
+                    blocks.extend_from_slice(&[
+                        base + m0,
+                        (expert * n_per) as u32 + n0,
+                        n0,
+                        base + t as u32,
+                    ]);
+                }
+            }
+            base += t as u32;
+        }
+        // Append trailing sentinel blocks (m0 >= m_end) as moe_build_blocks does.
+        for _ in 0..3 {
+            blocks.extend_from_slice(&[0u32, 0u32, 0u32, 0u32]);
+        }
+        blocks
+    };
+
+    // 1. Exhaustive Q4 & Q8, T32Sg4 & T64Sg4, odd K/64 (K=64, 192) & even K/64
+    // (K=128, 256), with skewed routing, empty experts, partial tiles, and
+    // end-to-end Down projection parity.
+    let shape_cases: &[(usize, usize, &[usize])] = &[
+        (64, 64, &[0, 1, 15, 16, 17, 31, 32, 33, 0, 65]),
+        (192, 128, &[1, 0, 3, 17, 32, 49, 64, 72]),
+        (128, 64, &[17]),
+        (128, 128, &[0, 11, 21, 32]),
+        (128, 128, &[0, 1, 7, 19, 31, 64, 97, 128, 165]),
+        (256, 128, &[0, 5, 17, 33, 64, 129, 256, 520]),
+        (2048, 512, &[0, 33, 64, 65]),
+    ];
+    for &(k, inter, counts) in shape_cases {
+        let e = counts.len();
+        let s: usize = counts.iter().sum();
+        let a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[s, k]).expect("ta");
+        let ta_i8 = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("ta_i8");
+        let pass = ctx.begin().expect("quant pass");
+        quant_bf16_to_i8_g32(&ctx, &pass, &ta, &ta_i8).expect("quant a");
+        pass.commit_wait().expect("quant wait");
+
+        for bits in [4usize, 8] {
+            let (gate_w, up_w, down_w) = if bits == 4 {
+                (
+                    random_quant(&ctx, &mut rng, e * inter, k).0,
+                    random_quant(&ctx, &mut rng, e * inter, k).0,
+                    random_quant(&ctx, &mut rng, e * k, inter).0,
+                )
+            } else {
+                (
+                    random_quant_q8_gs(&ctx, &mut rng, e * inter, k, 64).0,
+                    random_quant_q8_gs(&ctx, &mut rng, e * inter, k, 64).0,
+                    random_quant_q8_gs(&ctx, &mut rng, e * k, inter, 64).0,
+                )
+            };
+
+            let mut t32 = None;
+            for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+                let blocks_gu = build_blocks(counts, inter, tile);
+                let blocks_dn = build_blocks(counts, k, tile);
+                let nb_gu = blocks_gu.len() / 4;
+                let nb_dn = blocks_dn.len() / 4;
+                let t_bgu = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&blocks_gu),
+                    &[blocks_gu.len()],
+                    DType::U32,
+                )
+                .expect("blocks_gu");
+                let t_bdn = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&blocks_dn),
+                    &[blocks_dn.len()],
+                    DType::U32,
+                )
+                .expect("blocks_dn");
+
+                // Unfused reference: Gate GEMM + Up GEMM + silu_mul_quant + Down GEMM.
+                let eg = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("eg");
+                let eu = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("eu");
+                let ea_ref =
+                    Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea_ref");
+                let ed_ref = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("ed_ref");
+
+                // Fused candidate: Gate+Up+SiLU+Quant + Down GEMM.
+                let ea_fused =
+                    Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea_fused");
+                let ed_fused =
+                    Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("ed_fused");
+
+                let pass = ctx.begin().expect("moe pass");
+                gemm_quant_grouped_i8_nt(
+                    &ctx, &pass, &ta_i8, s, &gate_w, &eg, &t_bgu, nb_gu, tile,
+                )
+                .expect("unfused gate");
+                gemm_quant_grouped_i8_nt(
+                    &ctx, &pass, &ta_i8, s, &up_w, &eu, &t_bgu, nb_gu, tile,
+                )
+                .expect("unfused up");
+                pass.level_barrier(&[&eg, &eu]).expect("bar gu");
+                silu_mul_quant_i8_g32(&ctx, &pass, &eg, &eu, &ea_ref, s, inter)
+                    .expect("unfused silu_quant");
+                pass.level_barrier(&[&ea_ref]).expect("bar ea_ref");
+                gemm_quant_grouped_i8_nt(
+                    &ctx, &pass, &ea_ref, s, &down_w, &ed_ref, &t_bdn, nb_dn, tile,
+                )
+                .expect("unfused down");
+
+                gemm_quant_grouped_gu_i8_nt(
+                    &ctx, &pass, &ta_i8, s, &gate_w, &up_w, &ea_fused, inter, &t_bgu,
+                    nb_gu, tile,
+                )
+                .expect("fused gu");
+                pass.level_barrier(&[&ea_fused]).expect("bar ea_fused");
+                gemm_quant_grouped_i8_nt(
+                    &ctx, &pass, &ea_fused, s, &down_w, &ed_fused, &t_bdn, nb_dn, tile,
+                )
+                .expect("fused down");
+                pass.commit_wait().expect("moe wait");
+
+                let payload = s * inter + s * (inter / 32) * 8;
+                assert_eq!(
+                    &ea_fused.contents()[..payload],
+                    &ea_ref.contents()[..payload],
+                    "bit mismatch in packed MAT_I8_G32 output: bits={bits} tile={tile:?} k={k} inter={inter} s={s}"
+                );
+                assert_eq!(
+                    ed_fused.contents(),
+                    ed_ref.contents(),
+                    "bit mismatch in Down MoE output: bits={bits} tile={tile:?} k={k} inter={inter} s={s}"
+                );
+                // The unfused reference above also changes tile height.
+                // Compare both fused routes directly on identical inputs.
+                if let Some((gu, down)) = &t32 {
+                    assert_eq!(&ea_fused.contents()[..payload], gu);
+                    assert_eq!(ed_fused.contents(), down);
+                } else {
+                    t32 = Some((
+                        ea_fused.contents()[..payload].to_vec(),
+                        ed_fused.contents().to_vec(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Non-multiple-of-64 intermediate widths (`inter = 32, 96`, `inter % 32 == 0`)
+    // verified against exact CPU BF16-rounded SiLU*up + Splash quantization.
+    for inter in [32usize, 96] {
+        let (k, e) = (64usize, 3usize);
+        let counts = [0usize, 19, 37];
+        let s: usize = counts.iter().sum();
+        let a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[s, k]).expect("ta");
+        let ta_i8 = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("ta_i8");
+        let pass = ctx.begin().expect("quant");
+        quant_bf16_to_i8_g32(&ctx, &pass, &ta, &ta_i8).expect("quant");
+        pass.commit_wait().expect("wait");
+
+        let (gate_w, gate_deq) = random_quant_q8_gs(&ctx, &mut rng, e * inter, k, 64);
+        let (up_w, up_deq) = random_quant_q8_gs(&ctx, &mut rng, e * inter, k, 64);
+        let a_ref = cpu_ref::quant_dequant_i8_g32_splash(&a, k);
+
+        for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+            let mut blocks: Vec<u32> = Vec::new();
+            let mut base = 0u32;
+            for (expert, &t) in counts.iter().enumerate() {
+                for m0 in (0..t as u32).step_by(tile.rows()) {
+                    for n0 in (0..inter as u32).step_by(64) {
+                        blocks.extend_from_slice(&[
+                            base + m0,
+                            (expert * inter) as u32 + n0,
+                            n0,
+                            base + t as u32,
+                        ]);
+                    }
+                }
+                base += t as u32;
+            }
+            let nb = blocks.len() / 4;
+            let t_blk = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&blocks),
+                &[blocks.len()],
+                DType::U32,
+            )
+            .expect("blk");
+            let ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea");
+            let pass = ctx.begin().expect("gu32");
+            gemm_quant_grouped_gu_i8_nt(
+                &ctx, &pass, &ta_i8, s, &gate_w, &up_w, &ea, inter, &t_blk, nb, tile,
+            )
+            .expect("gu32");
+            pass.commit_wait().expect("wait");
+
+            let raw = ea.contents();
+            let groups = inter / 32;
+            let mut base = 0usize;
+            for (expert, &t) in counts.iter().enumerate() {
+                if t == 0 {
+                    continue;
+                }
+                let g_sub = cpu_ref::gemm_nt(
+                    &a_ref[base * k..(base + t) * k],
+                    &gate_deq[expert * inter * k..(expert + 1) * inter * k],
+                    t,
+                    k,
+                    inter,
+                );
+                let u_sub = cpu_ref::gemm_nt(
+                    &a_ref[base * k..(base + t) * k],
+                    &up_deq[expert * inter * k..(expert + 1) * inter * k],
+                    t,
+                    k,
+                    inter,
+                );
+                let g_bf = cpu_ref::round_bf16(&g_sub);
+                let u_bf = cpu_ref::round_bf16(&u_sub);
+                for r in 0..t {
+                    for g in 0..groups {
+                        let meta_off = s * inter + ((base + r) * groups + g) * 8;
+                        let sx_gpu = f32::from_le_bytes(
+                            raw[meta_off..meta_off + 4].try_into().unwrap(),
+                        );
+                        let qs_gpu = f32::from_le_bytes(
+                            raw[meta_off + 4..meta_off + 8].try_into().unwrap(),
+                        );
+                        let mut amax = 0.0f32;
+                        for j in 0..32 {
+                            let gv = g_bf[r * inter + g * 32 + j];
+                            let uv = u_bf[r * inter + g * 32 + j];
+                            let sv = (gv / (1.0 + (-gv).exp())) * uv;
+                            amax = amax.max(sv.abs());
+                        }
+                        assert!(
+                            (sx_gpu - amax / 127.0).abs() <= 1e-3 * amax.max(1.0),
+                            "inter={inter} tile={tile:?} r={} g={g}: sx gpu={sx_gpu} cpu={}",
+                            base + r,
+                            amax / 127.0
+                        );
+                        assert!(qs_gpu.is_finite());
+                    }
+                }
+                base += t;
+            }
+        }
+    }
+}
+
+/// Verifies fused grouped INT8 Gate+Up preserves exact zero-weight affine
+/// cancellation, `2^-100` underflow zeroing, and NaN/Inf propagation bit for
+/// bit against the unfused path for both Q4 and Q8 and both T32Sg4 and T64Sg4.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_grouped_gu_i8_nan_and_underflow_hygiene() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let (s, k, inter) = (18usize, 64usize, 64usize);
+    let mut raw_a = vec![0u16; s * k];
+    // Row 0: normal finite inputs (~1.0).
+    for (c, slot) in raw_a.iter_mut().enumerate().take(k) {
+        *slot = bf16::from_f32(if c % 2 == 0 { 1.0 } else { -0.5 }).to_bits();
+    }
+    // Row 1: qNaN -> must propagate qNaN to all output groups.
+    raw_a[k] = 0x7fc0;
+    // Row 2: +Inf -> must propagate qNaN.
+    raw_a[2 * k + 3] = 0x7f80;
+    // Row 3: -Inf -> must propagate qNaN.
+    raw_a[3 * k + 32] = 0xff80;
+    // Row 4: subnormal (<= 2^-100) -> input quantizes to exact 0.0 -> output exact 0.0.
+    raw_a[4 * k] = 0x0040;
+    // Row 5: exact 2^-100 threshold -> input quantizes to exact 0.0 -> output exact 0.0.
+    raw_a[5 * k] = 0x0d80;
+    // Row 6: tiny above-threshold input (2^-99) with tiny scale -> SiLU*up <= 2^-100 underflow.
+    raw_a[6 * k] = 0x0e00;
+    // Row 17 (second M-block in T32Sg4, odd row): sNaN -> must propagate qNaN.
+    raw_a[17 * k + 7] = 0x7f81;
+
+    let ta = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("ta");
+    ta.write_bytes(bytemuck::cast_slice(&raw_a)).expect("write a");
+    let ta_i8 = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("ta_i8");
+    let pass = ctx.begin().expect("quant");
+    quant_bf16_to_i8_g32(&ctx, &pass, &ta, &ta_i8).expect("quant");
+    pass.commit_wait().expect("wait");
+
+    let blocks: [u32; 4] = [0, 0, 0, s as u32];
+    let t_blk = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&blocks),
+        &[blocks.len()],
+        DType::U32,
+    )
+    .expect("blk");
+
+    for bits in [4usize, 8] {
+        let words = k / (32 / bits);
+        // Group 0 (cols 0..31): exact zero-weight affine cancellation (scale=1, bias=-max_q, code=max_q).
+        // Group 1 (cols 32..63): tiny positive weight (scale=2^-55, bias=0, code=1) so
+        // row 6 underflows before SiLU and row 0 underflows <= 2^-100 after SiLU(gate)*up.
+        let mut codes = vec![0u32; inter * words];
+        let mut scales = vec![0.0f32; inter];
+        let mut biases = vec![0.0f32; inter];
+        for r in 0..inter {
+            if r < 32 {
+                codes[r * words..(r + 1) * words].fill(0xffff_ffffu32);
+                scales[r] = 1.0;
+                biases[r] = if bits == 4 { -15.0 } else { -255.0 };
+            } else {
+                codes[r * words..(r + 1) * words].fill(if bits == 4 {
+                    0x1111_1111u32
+                } else {
+                    0x0101_0101u32
+                });
+                scales[r] = f32::from_bits(0x2400_0000); // 2^-55 (exact BF16)
+                biases[r] = 0.0;
+            }
+        }
+        let mk_w = || QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[inter, words],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_f32_as_bf16(&ctx, &scales, &[inter, 1]).expect("sc"),
+            biases: Tensor::from_f32_as_bf16(&ctx, &biases, &[inter, 1]).expect("bi"),
+            bits,
+            group_size: 64,
+            lora: None,
+        };
+        let gate_w = mk_w();
+        let up_w = mk_w();
+
+        for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+            let eg = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("eg");
+            let eu = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("eu");
+            let ea_ref = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea_ref");
+            let ea_fused =
+                Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea_fused");
+
+            let pass = ctx.begin().expect("pass");
+            gemm_quant_grouped_i8_nt(
+                &ctx, &pass, &ta_i8, s, &gate_w, &eg, &t_blk, 1, tile,
+            )
+            .expect("ref gate");
+            gemm_quant_grouped_i8_nt(
+                &ctx, &pass, &ta_i8, s, &up_w, &eu, &t_blk, 1, tile,
+            )
+            .expect("ref up");
+            pass.level_barrier(&[&eg, &eu]).expect("bar");
+            silu_mul_quant_i8_g32(&ctx, &pass, &eg, &eu, &ea_ref, s, inter)
+                .expect("ref silu");
+            gemm_quant_grouped_gu_i8_nt(
+                &ctx, &pass, &ta_i8, s, &gate_w, &up_w, &ea_fused, inter, &t_blk, 1,
+                tile,
+            )
+            .expect("fused gu");
+            pass.commit_wait().expect("wait");
+
+            let payload = s * inter + s * (inter / 32) * 8;
+            assert_eq!(
+                &ea_fused.contents()[..payload],
+                &ea_ref.contents()[..payload],
+                "hygiene mismatch vs unfused: bits={bits} tile={tile:?}"
+            );
+
+            let bytes = ea_fused.contents();
+            let meta = |r: usize, g: usize| -> (u32, u32) {
+                let off = s * inter + (r * (inter / 32) + g) * 8;
+                (
+                    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()),
+                )
+            };
+            // Row 0: group 0 exact zero-weight cancellation; group 1 underflows (2^-55 * 2^-55 = 2^-110 <= 2^-100).
+            assert_eq!(meta(0, 0), (0, 0));
+            assert_eq!(meta(0, 1), (0, 0));
+            // Rows 1, 2, 3, 17: NaN / Inf rows -> qNaN in both groups.
+            for &nr in &[1usize, 2, 3, 17] {
+                assert_eq!(
+                    meta(nr, 0),
+                    (0x7fc0_0000, 0x7fc0_0000),
+                    "bits={bits} tile={tile:?} row={nr} g0"
+                );
+                assert_eq!(
+                    meta(nr, 1),
+                    (0x7fc0_0000, 0x7fc0_0000),
+                    "bits={bits} tile={tile:?} row={nr} g1"
+                );
+            }
+            // Rows 4, 5, 6: zero/underflow -> exact (0, 0).
+            for &zr in &[4usize, 5, 6] {
+                assert_eq!(meta(zr, 0), (0, 0));
+                assert_eq!(meta(zr, 1), (0, 0));
+            }
+        }
+    }
+}
+
 /// Direct 2x INT8 NAX dense affine Q8 and Q4 GEMM (`gemm_quant_i8_sets` /
 /// `gemm_quant_i8_nt`, `gemm_q{4,8}_nt_nax_i8_m128`) vs Splash CPU reference
 /// across odd/medium/large M (17, 64, 128, 512, 1024), odd and tile-straddling
@@ -1561,6 +1983,25 @@ fn gemm_q4_grouped_tiles_bit_identical_across_heights() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn grouped_int8_tile_requires_fused_q8_and_enough_rows() {
+    use MoeTile::{T32Sg4, T64Sg4};
+    let policy = moe_tile_mroute_table();
+    for (m, expected) in
+        [(512, T32Sg4), (1023, T32Sg4), (1024, T64Sg4), (3071, T64Sg4), (3072, T64Sg4)]
+    {
+        let MoeRoute::Grouped(tile) = policy.route_for(m) else {
+            panic!("expected grouped route for {m} rows");
+        };
+        assert_eq!(tile.for_grouped_int8(m, true, [8; 3]), expected);
+        assert_eq!(tile.for_grouped_int8(m, false, [8; 3]), tile);
+        for bits in [[4, 8, 8], [8, 4, 8], [8, 8, 4], [4; 3]] {
+            assert_eq!(tile.for_grouped_int8(m, true, bits), tile);
+        }
+    }
+}
+
 /// Checks all three MoE routes at their row-count boundaries.
 #[test]
 fn shipped_table_routes_by_chunk_m() {
@@ -1847,7 +2288,8 @@ fn gemv_quant_sets_match_separate_bits() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(17);
     // (bits, N, f32 output) per set; K per case.
-    let cases: [(usize, &[(usize, usize, bool)]); 4] = [
+    type QuantSet = (usize, usize, bool);
+    let cases: [(usize, &[QuantSet]); 4] = [
         (2560, &[(8, 512, true), (8, 1280, false), (8, 1, true)]),
         (2560, &[(8, 1283, false), (8, 2049, false), (8, 7, true), (8, 33, false)]),
         (
@@ -3906,4 +4348,535 @@ fn quant_r1_i8_decode_timing() {
         "HILLCLIMB_METRIC name=total us={total_us:.3} gbps={:.2}",
         total_bytes / (total_us * 1e3)
     );
+}
+
+/// Isolated interleaved ABAB timing probe comparing fused
+/// `gemm_quant_grouped_gu_i8_nt` against unfused
+/// `gemm_quant_grouped_i8_nt(gate)` + `gemm_quant_grouped_i8_nt(up)` +
+/// `silu_mul_quant_i8_g32` at Qwen4-35B `oQ8e` (`E=256, K=2048, inter=512`)
+/// and Q4 (`E=128, K=2048, inter=512`) shapes across M = 512, 1024, 2048, 3072.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn grouped_gu_i8_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xF2_7171);
+
+    struct GuTimingCase {
+        label: &'static str,
+        bits: usize,
+        e: usize,
+        top_k: usize,
+        m: usize,
+        k: usize,
+        inter: usize,
+        tile: MoeTile,
+    }
+    let cases: &[GuTimingCase] = &[
+        GuTimingCase {
+            label: "q8_m512_t32",
+            bits: 8,
+            e: 256,
+            top_k: 8,
+            m: 512,
+            k: 2048,
+            inter: 512,
+            tile: MoeTile::T32Sg4,
+        },
+        GuTimingCase {
+            label: "q8_m1024_t32",
+            bits: 8,
+            e: 256,
+            top_k: 8,
+            m: 1024,
+            k: 2048,
+            inter: 512,
+            tile: MoeTile::T32Sg4,
+        },
+        GuTimingCase {
+            label: "q8_m2048_t32",
+            bits: 8,
+            e: 256,
+            top_k: 8,
+            m: 2048,
+            k: 2048,
+            inter: 512,
+            tile: MoeTile::T32Sg4,
+        },
+        GuTimingCase {
+            label: "q8_m3072_t64",
+            bits: 8,
+            e: 256,
+            top_k: 8,
+            m: 3072,
+            k: 2048,
+            inter: 512,
+            tile: MoeTile::T64Sg4,
+        },
+        GuTimingCase {
+            label: "q4_m1024_t32",
+            bits: 4,
+            e: 256,
+            top_k: 8,
+            m: 1024,
+            k: 2048,
+            inter: 512,
+            tile: MoeTile::T32Sg4,
+        },
+        GuTimingCase {
+            label: "q4_m3072_t64",
+            bits: 4,
+            e: 256,
+            top_k: 8,
+            m: 3072,
+            k: 2048,
+            inter: 512,
+            tile: MoeTile::T64Sg4,
+        },
+    ];
+
+    for c in cases {
+        let (label, bits, e, top_k, m, k, inter, tile) =
+            (c.label, c.bits, c.e, c.top_k, c.m, c.k, c.inter, c.tile);
+        let s = m * top_k;
+        let mut counts = vec![s / e; e];
+        for slot in counts.iter_mut().take(s % e) {
+            *slot += 1;
+        }
+        let mut blocks: Vec<u32> = Vec::new();
+        let mut base = 0u32;
+        for (expert, &t) in counts.iter().enumerate() {
+            for m0 in (0..t as u32).step_by(tile.rows()) {
+                for n0 in (0..inter as u32).step_by(64) {
+                    blocks.extend_from_slice(&[
+                        base + m0,
+                        (expert * inter) as u32 + n0,
+                        n0,
+                        base + t as u32,
+                    ]);
+                }
+            }
+            base += t as u32;
+        }
+        let nb = blocks.len() / 4;
+        let t_blk = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&blocks),
+            &[blocks.len()],
+            DType::U32,
+        )
+        .expect("blocks");
+        let a_i8 = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("a_i8");
+        let eg = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("eg");
+        let eu = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("eu");
+        let ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea");
+        let gate_w = random_weights(&ctx, &mut rng, bits, e * inter, k);
+        let up_w = random_weights(&ctx, &mut rng, bits, e * inter, k);
+
+        let iters = 8usize;
+        let run_unfused = || -> f64 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                gemm_quant_grouped_i8_nt(
+                    &ctx, &pass, &a_i8, s, &gate_w, &eg, &t_blk, nb, tile,
+                )
+                .expect("gate");
+                gemm_quant_grouped_i8_nt(
+                    &ctx, &pass, &a_i8, s, &up_w, &eu, &t_blk, nb, tile,
+                )
+                .expect("up");
+                pass.level_barrier(&[&eg, &eu]).expect("bar gu");
+                silu_mul_quant_i8_g32(&ctx, &pass, &eg, &eu, &ea, s, inter)
+                    .expect("silu");
+                pass.level_barrier(&[&ea]).expect("bar ea");
+            }
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let t = done.timing().expect("timing");
+            (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+        };
+        let run_fused = || -> f64 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                gemm_quant_grouped_gu_i8_nt(
+                    &ctx, &pass, &a_i8, s, &gate_w, &up_w, &ea, inter, &t_blk, nb, tile,
+                )
+                .expect("gu");
+                pass.level_barrier(&[&ea]).expect("bar ea");
+            }
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let t = done.timing().expect("timing");
+            (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+        };
+
+        // Warmup both paths (3x to lock DVFS clocks), then interleaved ABAB x 5.
+        for _ in 0..3 {
+            let _ = run_unfused();
+            let _ = run_fused();
+        }
+        let mut unf = Vec::new();
+        let mut fus = Vec::new();
+        for _ in 0..5 {
+            unf.push(run_unfused());
+            fus.push(run_fused());
+        }
+        let unf_raw = unf.clone();
+        let fus_raw = fus.clone();
+        unf.sort_by(f64::total_cmp);
+        fus.sort_by(f64::total_cmp);
+        let u_med = unf[2];
+        let f_med = fus[2];
+        let delta_pct = (u_med - f_med) / u_med * 100.0;
+        eprintln!(
+            "GU_TIMING {label}: unfused={u_med:.3}ms fused={f_med:.3}ms saved={:.3}ms ({delta_pct:+.2}%) raw_u={unf_raw:.3?} raw_f={fus_raw:.3?}",
+            u_med - f_med
+        );
+    }
+}
+
+/// Verifies `gemm_q8_nt_nax_i8_g64_m128_full` (auto-selected by
+/// `gemm_quant_i8_sets_prequantized` when `M % 128 == 0 && N % 64 == 0 &&
+/// c_off % 4 == 0`) matches generic `gemm_q8_nt_nax_i8_g64_m128` bit-for-bit
+/// across `M = 127, 128, 129, 1024, 4096`, N tails, `K = 64/128/256`,
+/// `GS = 64/128`, `G32`, `Q4`, NaN/underflow rows, and mixed projection sets.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_i8_g64_full_tile_matches_generic_bit_exact() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x13_8096);
+
+    // 1. Direct full-tile (`gemm_quant_i8_sets_prequantized`) vs generic
+    //    `gemm_q8_nt_nax_i8_g64_m128` bit-exact parity across M = 128, 1024,
+    //    4096, K = 64 (0-iter peeled loop), 128 (1-iter), 256 (3-iter), and
+    //    GS = 64 / 128, including NaN and 2^-100 underflow rows.
+    let full_cases: &[(usize, usize, usize, usize)] = &[
+        (128, 64, 64, 64),
+        (128, 128, 128, 128),
+        (128, 256, 256, 64),
+        (1024, 192, 128, 64),
+        (1024, 256, 256, 128),
+        (4096, 128, 128, 64),
+    ];
+    for &(m, n, k, gs) in full_cases {
+        let mut a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        a[0] = f32::NAN;
+        for x in &mut a[(m - 1) * k..m * k] {
+            *x = cpu_ref::INT8_ACT_MIN_AMAX;
+        }
+        let (w, _) = random_quant_q8_gs(&ctx, &mut rng, n, k, gs);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let need = i8_b_qs_g64_scratch_bytes(m, k).expect("scratch");
+        let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+        let c_full = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_full");
+        let c_gen = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_gen");
+
+        let pass = ctx.begin().expect("pass");
+        quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &ta, &sc).expect("q64");
+        pass.level_barrier(&[&sc]).expect("bar");
+        gemm_quant_i8_sets_prequantized(&ctx, &pass, &sc, m, k, &[(&w, &c_full)], true)
+            .expect("full");
+        gemm_q8_g64_prequantized_named(
+            &ctx,
+            &pass,
+            &sc,
+            m,
+            k,
+            &w,
+            &c_gen,
+            "gemm_q8_nt_nax_i8_g64_m128",
+        )
+        .expect("generic");
+        pass.commit_wait().expect("commit");
+
+        assert_eq!(
+            c_full.raw_bytes(),
+            c_gen.raw_bytes(),
+            "full-tile vs generic mismatch at M={m} N={n} K={k} GS={gs}"
+        );
+        let got = c_full.to_f32().expect("read");
+        assert!(
+            got[..n].iter().all(|v| v.is_nan()),
+            "full-tile NaN row 0 failed at M={m} N={n} K={k}"
+        );
+        assert!(
+            got[(m - 1) * n..m * n].iter().all(|&v| v == 0.0),
+            "full-tile 2^-100 row failed at M={m} N={n} K={k}"
+        );
+    }
+
+    // 2. Non-multiple M tails (127, 129) and N tails (65, 127, 130) must keep
+    //    routing to the generic kernel cleanly, and mixed projection sets
+    //    (full-tile Q8 + N-tail Q8 + Q4, both G64 and G32) must match
+    //    single-projection dispatches bit-for-bit.
+    for &m in &[127usize, 128, 129] {
+        let k = 128usize;
+        let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let (w_full, _) = random_quant_q8_gs(&ctx, &mut rng, 128, k, 64);
+        let (w_gs128, _) = random_quant_q8_gs(&ctx, &mut rng, 192, k, 128);
+        let (w_ntail, _) = random_quant_q8_gs(&ctx, &mut rng, 130, k, 64);
+        let (w_q4, _) = random_quant(&ctx, &mut rng, 128, k);
+
+        for use_g64 in [true, false] {
+            let need = if use_g64 {
+                i8_b_qs_g64_scratch_bytes(m, k).expect("g64 scratch")
+            } else {
+                i8_b_qs_scratch_bytes(m, k).expect("g32 scratch")
+            };
+            let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+            let c0_mix = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c0_mix");
+            let c1_mix = Tensor::zeros(&ctx, &[m, 192], DType::BF16).expect("c1_mix");
+            let c2_mix = Tensor::zeros(&ctx, &[m, 130], DType::BF16).expect("c2_mix");
+            let c3_mix = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c3_mix");
+            let c0_ref = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c0_ref");
+            let c1_ref = Tensor::zeros(&ctx, &[m, 192], DType::BF16).expect("c1_ref");
+            let c2_ref = Tensor::zeros(&ctx, &[m, 130], DType::BF16).expect("c2_ref");
+            let c3_ref = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c3_ref");
+
+            let pass = ctx.begin().expect("pass");
+            if use_g64 {
+                quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &ta, &sc).expect("q64");
+            } else {
+                quant_bf16_to_i8_g32_b_qs(&ctx, &pass, &ta, &sc).expect("q32");
+            }
+            pass.level_barrier(&[&sc]).expect("bar");
+            gemm_quant_i8_sets_prequantized(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &[
+                    (&w_full, &c0_mix),
+                    (&w_gs128, &c1_mix),
+                    (&w_ntail, &c2_mix),
+                    (&w_q4, &c3_mix),
+                ],
+                use_g64,
+            )
+            .expect("mixed sets");
+            if use_g64 {
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w_full,
+                    &c0_ref,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("ref0");
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w_gs128,
+                    &c1_ref,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("ref1");
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w_ntail,
+                    &c2_ref,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("ref2");
+            } else {
+                gemm_quant_i8_sets_prequantized(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &[(&w_full, &c0_ref), (&w_gs128, &c1_ref), (&w_ntail, &c2_ref)],
+                    false,
+                )
+                .expect("g32 ref");
+            }
+            gemm_quant_i8_sets_prequantized(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &[(&w_q4, &c3_ref)],
+                use_g64,
+            )
+            .expect("q4 ref");
+            pass.commit_wait().expect("commit");
+
+            assert_eq!(
+                c0_mix.raw_bytes(),
+                c0_ref.raw_bytes(),
+                "c0 m={m} g64={use_g64}"
+            );
+            assert_eq!(
+                c1_mix.raw_bytes(),
+                c1_ref.raw_bytes(),
+                "c1 m={m} g64={use_g64}"
+            );
+            assert_eq!(
+                c2_mix.raw_bytes(),
+                c2_ref.raw_bytes(),
+                "c2 m={m} g64={use_g64}"
+            );
+            assert_eq!(
+                c3_mix.raw_bytes(),
+                c3_ref.raw_bytes(),
+                "c3 m={m} g64={use_g64}"
+            );
+        }
+    }
+}
+
+/// Isolated interleaved ABAB timing probe for `gemm_quant_i8_sets_prequantized`
+/// comparing `gemm_q8_nt_nax_i8_g64_m128_full` against generic
+/// `gemm_q8_nt_nax_i8_g64_m128` at exact Qwen4-35B-A3B projection shapes
+/// across `M = 1024, 2048, 4096` (QKV / O / GDN / shared-expert projections).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn gemm_quant_i8_g64_dense_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x13_6464);
+
+    let shapes: &[(&str, usize, usize, usize)] = &[
+        ("gdn_in_10240x2048_m1024", 1024, 10240, 2048),
+        ("attn_qkv_8192x2048_m1024", 1024, 8192, 2048),
+        ("attn_o_2048x4096_m1024", 1024, 2048, 4096),
+        ("shexp_gu_1024x2048_m1024", 1024, 1024, 2048),
+        ("shexp_dn_2048x512_m1024", 1024, 2048, 512),
+        ("gdn_in_10240x2048_m2048", 2048, 10240, 2048),
+        ("attn_qkv_8192x2048_m2048", 2048, 8192, 2048),
+        ("attn_o_2048x4096_m2048", 2048, 2048, 4096),
+        ("gdn_in_10240x2048_m4096", 4096, 10240, 2048),
+        ("attn_qkv_8192x2048_m4096", 4096, 8192, 2048),
+        ("attn_o_2048x4096_m4096", 4096, 2048, 4096),
+        ("shexp_gu_1024x2048_m4096", 4096, 1024, 2048),
+    ];
+
+    for &(slabel, m, n, k) in shapes {
+        let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let w = random_weights(&ctx, &mut rng, 8, n, k);
+        let need = i8_b_qs_g64_scratch_bytes(m, k).expect("scratch");
+        let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+        let c_gen = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_gen");
+        let c_full = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_full");
+
+        let pass = ctx.begin().expect("pass");
+        quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &ta, &sc).expect("q64");
+        pass.commit_wait().expect("commit");
+
+        // Bit-exact check on the actual benchmark tensors.
+        {
+            let pass = ctx.begin().expect("pass");
+            gemm_q8_g64_prequantized_named(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &w,
+                &c_gen,
+                "gemm_q8_nt_nax_i8_g64_m128",
+            )
+            .expect("generic");
+            gemm_quant_i8_sets_prequantized(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &[(&w, &c_full)],
+                true,
+            )
+            .expect("full");
+            pass.commit_wait().expect("commit");
+            assert_eq!(c_full.raw_bytes(), c_gen.raw_bytes(), "mismatch on {slabel}");
+        }
+
+        let iters = if m >= 4096 && n >= 8192 { 6usize } else { 10usize };
+        let run_generic = || -> f64 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w,
+                    &c_gen,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("generic");
+                pass.level_barrier(&[&c_gen]).expect("bar");
+            }
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let t = done.timing().expect("timing");
+            (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+        };
+        let run_full = || -> f64 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                gemm_quant_i8_sets_prequantized(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &[(&w, &c_full)],
+                    true,
+                )
+                .expect("full");
+                pass.level_barrier(&[&c_full]).expect("bar");
+            }
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let t = done.timing().expect("timing");
+            (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+        };
+
+        for _ in 0..3 {
+            let _ = run_generic();
+            let _ = run_full();
+        }
+        let mut gen_s = Vec::new();
+        let mut full_s = Vec::new();
+        for rep in 0..6 {
+            if rep % 2 == 0 {
+                gen_s.push(run_generic());
+                full_s.push(run_full());
+            } else {
+                full_s.push(run_full());
+                gen_s.push(run_generic());
+            }
+        }
+        gen_s.sort_by(f64::total_cmp);
+        full_s.sort_by(f64::total_cmp);
+        let g_med = 0.5 * (gen_s[2] + gen_s[3]);
+        let f_med = 0.5 * (full_s[2] + full_s[3]);
+        let pct = (g_med - f_med) / g_med * 100.0;
+        let tflops_g = (2.0 * m as f64 * n as f64 * k as f64) / (g_med * 1e9);
+        let tflops_f = (2.0 * m as f64 * n as f64 * k as f64) / (f_med * 1e9);
+        eprintln!(
+            "G64_DENSE_TIMING {slabel}: generic={g_med:.3}ms ({tflops_g:.2} TF/s) full={f_med:.3}ms ({tflops_f:.2} TF/s) delta={pct:+.2}%"
+        );
+    }
 }

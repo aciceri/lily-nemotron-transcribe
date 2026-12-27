@@ -216,6 +216,27 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Apply each token's branch to every hyper-connection stream, rounding
+/// after injection. The caller supplies BF16-rounded activations and logits.
+#[cfg(target_os = "linux")]
+pub fn hc_inject(
+    hyper: &[f32],
+    branch: &[f32],
+    inj: &[f32],
+    h: usize,
+    g: usize,
+) -> Vec<f32> {
+    let mut out = hyper.to_vec();
+    for (stream, dst) in out.chunks_exact_mut(h).enumerate() {
+        let weight = 2.0 * sigmoid(inj[stream] / g as f32);
+        let start = stream / g * h;
+        for (v, &b) in dst.iter_mut().zip(&branch[start..start + h]) {
+            *v = bf16::from_f32(b.mul_add(weight, *v)).to_f32();
+        }
+    }
+    out
+}
+
 /// [`gated_rmsnorm`] with an arbitrary gate activation (Qwen3.8-Flash-Next
 /// gates with a plain sigmoid).
 pub fn gated_rmsnorm_with(
@@ -512,9 +533,9 @@ pub fn ane_gelu_erf_f16(
             let a = z.abs();
             let t = 1.0 / (1.0 + 0.3275911 * a);
             let poly = t
-                * (0.254829592
-                    + t * (-0.284496736
-                        + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+                * (0.254_829_6
+                    + t * (-0.284_496_72
+                        + t * (1.421_413_8 + t * (-1.453_152_1 + t * 1.061_405_4))));
             let erf = sign * (1.0 - poly * (-a * a).exp());
             let y = 0.5 * x * (1.0 + erf);
             dst[c * dst_stride_u16 + r] = half::f16::from_f32(y).to_bits();
@@ -567,6 +588,32 @@ pub fn ane_unpack_add_f16_to_f32(
                     .to_f32();
         }
     }
+}
+
+/// Keep bitwise checks exact while reporting the first mismatched element
+/// and the extent of drift instead of dumping two entire output buffers.
+#[track_caller]
+pub fn assert_same_bits<const WIDTH: usize>(
+    actual: &[u8],
+    expected: &[u8],
+    case: std::fmt::Arguments<'_>,
+) {
+    assert_eq!(actual.len(), expected.len(), "{case}: byte length mismatch");
+    assert!(actual.len().is_multiple_of(WIDTH));
+    if actual == expected {
+        return;
+    }
+    let mut differences = actual
+        .chunks_exact(WIDTH)
+        .zip(expected.chunks_exact(WIDTH))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b);
+    let (i, (a, b)) = differences.next().expect("unequal buffers");
+    panic!(
+        "{case}: {} of {} differ, first at {i}: {a:02x?} vs {b:02x?}",
+        1 + differences.count(),
+        actual.len() / WIDTH
+    );
 }
 
 /// Asserts element-wise `|a - e| <= atol + rtol * |e|`, reporting the first

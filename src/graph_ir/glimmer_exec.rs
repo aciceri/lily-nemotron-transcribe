@@ -297,8 +297,17 @@ pub(crate) struct GlimmerGraphState {
 }
 
 impl GlimmerGraphState {
+    #[cfg(test)]
+    pub(crate) fn from_core(core: UnifiedState) -> Self {
+        Self { core, draft: None, pending: None }
+    }
+
     pub(crate) fn pos(&self) -> usize {
         self.core.pos()
+    }
+
+    pub(crate) fn position(&self) -> usize {
+        self.pos()
     }
 
     pub(crate) fn advance(&mut self, n: usize) {
@@ -334,10 +343,13 @@ impl GlimmerGraphState {
         self.core.set_verified_end(self.core.pos() + VERIFY);
     }
 
-    pub(crate) fn rollback(&mut self, n: usize) {
-        let target = self.core.pos().saturating_sub(n);
-        self.core.truncate(target);
-        self.core.set_verified_end(self.core.pos() + VERIFY);
+    /// Rewinds the state cursor back to `pos`, failing if `pos` is past the
+    /// current position.
+    pub(crate) fn rollback(&mut self, pos: usize) -> Result<()> {
+        let cur = self.core.pos();
+        ensure!(pos <= cur, "cannot rollback from {cur} to {pos}");
+        self.truncate(pos);
+        Ok(())
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -363,11 +375,8 @@ impl GlimmerGraphState {
 
     pub(crate) fn snapshot(&self, ctx: &MetalContext) -> Result<GlimmerGraphSnapshot> {
         let core = self.core.snapshot(ctx)?;
-        let draft = self
-            .draft
-            .as_ref()
-            .map(|d| d.snapshot(ctx).map(Rc::new))
-            .transpose()?;
+        let draft =
+            self.draft.as_ref().map(|d| d.snapshot(ctx).map(Rc::new)).transpose()?;
         Ok(GlimmerGraphSnapshot { core, draft })
     }
 
@@ -387,11 +396,8 @@ impl GlimmerGraphState {
         let Some(core) = self.core.snapshot_at(ctx, pos, fed_from)? else {
             return Ok(None);
         };
-        let draft = self
-            .draft
-            .as_ref()
-            .map(|d| d.snapshot(ctx).map(Rc::new))
-            .transpose()?;
+        let draft =
+            self.draft.as_ref().map(|d| d.snapshot(ctx).map(Rc::new)).transpose()?;
         Ok(Some(GlimmerGraphSnapshot { core, draft }))
     }
 
@@ -768,7 +774,7 @@ fn fit_context_for_limit(
 /// every member is an eligible `Q4_K` tensor (same `cols`, `cols >= 256`,
 /// `cols % 256 == 0`, fits signed 32-bit `uvec2` indices). Mixed-quant groups
 /// (e.g. `Q4_K_M` where `attn_v` is `Q6_K`) are left raw so prefill never
-/// falls through `can_use_i8_q4_k_repacked` into `glm53::gemm` with a
+/// falls through `i8_q4_k_repacked_eligible` into `glm53::gemm` with a
 /// partially-repacked group.
 fn select_repack_tensors(
     lookup: impl Fn(&str) -> Option<(GgmlType, usize, usize, u64)>,
@@ -1460,10 +1466,9 @@ impl GlimmerGraphExec {
         let vision = match mmproj_path.as_deref() {
             Some(p) => MultimodalTower::Glimmer {
                 vision: Box::new(
-                    vision::GlimmerVision::load(ctx, p, d.hidden_size)
-                        .with_context(|| {
-                            format!("loading Glimmer mmproj {}", p.display())
-                        })?,
+                    vision::GlimmerVision::load(ctx, p, d.hidden_size).with_context(
+                        || format!("loading Glimmer mmproj {}", p.display()),
+                    )?,
                 ),
             },
             None => MultimodalTower::None,
@@ -1964,10 +1969,7 @@ impl GlimmerGraphExec {
             self.canonical,
             "pipelined GPU decode requires canonical Muse Glimmer geometry"
         );
-        ensure!(
-            state.pos() < state.capacity(),
-            "Glimmer step exceeds cache capacity"
-        );
+        ensure!(state.pos() < state.capacity(), "Glimmer step exceeds cache capacity");
         ensure!(
             out_logits.dtype() == DType::F32 && out_logits.numel() >= self.vocab_size,
             "out_logits must be F32 with at least {} elements",
@@ -2111,6 +2113,25 @@ impl GlimmerGraphExec {
             sc.resize_session_slots(ctx, slot + 1)?;
         }
         Ok(())
+    }
+
+    fn project_linear(
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        xb: &Tensor,
+        x: &Tensor,
+        sets: &[(&QWeight, &Tensor)],
+        rows: usize,
+        mode: GemvMode,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if glm53::try_glimmer_verify(ctx, p, sets, x, xb, rows, mode)? {
+            // Adapters consume the original F32 input once, after all base
+            // projections including the separate narrow K/V writes.
+            crate::lora::apply_lora_qweight_sets(ctx, p, sets, x, rows)?;
+            return p.memory_barrier();
+        }
+        Self::project(ctx, p, xb, x, sets, rows, mode)
     }
 
     fn project(
@@ -2338,7 +2359,7 @@ impl GlimmerGraphExec {
         let res_pipe = ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?;
 
         for (i, l) in self.layers.iter().enumerate() {
-            Self::project(
+            Self::project_linear(
                 ctx,
                 p,
                 &sc.xb,
@@ -2408,7 +2429,7 @@ impl GlimmerGraphExec {
                         &*sub.packed(&sc.gate, self.q_dim)?,
                         &*sub.packed(&sc.heads, self.q_dim)?,
                         &*sub.packed(&sc.partial, CANONICAL_PARTIAL_ROW)?,
-                        &*q_pack,
+                        &q_pack,
                         sub.len,
                         sub.state.pos() + within,
                         window,
@@ -2418,7 +2439,7 @@ impl GlimmerGraphExec {
             }
             p.memory_barrier()?;
 
-            Self::project(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m, mode)?;
+            Self::project_linear(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m, mode)?;
             p.dispatch_at(
                 &res_pipe,
                 &[
@@ -2433,7 +2454,7 @@ impl GlimmerGraphExec {
             )?;
             p.memory_barrier()?;
 
-            Self::project(
+            Self::project_linear(
                 ctx,
                 p,
                 &sc.xb,
@@ -2445,7 +2466,7 @@ impl GlimmerGraphExec {
             inkling2::silu_mul(ctx, p, &sc.ff_gate, &sc.up, &sc.up, m * self.ff)?;
             p.memory_barrier()?;
 
-            Self::project(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m, mode)?;
+            Self::project_linear(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m, mode)?;
             let next_norm = self.layers.get(i + 1).map_or(&self.norm, |n| &n.pre_attn);
             p.dispatch_at(
                 &res_pipe,
@@ -2533,7 +2554,7 @@ impl GlimmerGraphExec {
                 Cow::Owned(sc.h.view((m - logits) * self.h, &[logits * self.h])?)
             };
             let dst = out_logits.unwrap_or(&sc.verify_logits);
-            mode.sets_chunked(ctx, p, &[(&self.output, dst)], &x, logits)?;
+            glm53::glimmer_head(ctx, p, (&self.output, dst), &x, &sc.xb, logits, mode)?;
             p.memory_barrier()?;
             self.apply_logits(ctx, p, dst, logits)?;
         }
@@ -3453,6 +3474,22 @@ impl GlimmerGraphExec {
             "Glimmer tree step exceeds cache capacity"
         );
         let mode = GemvMode::WideVerify;
+        let knobs = crate::env_tuning::knobs();
+        let q_gate_scratch = knobs.glimmer_pack_verify.then_some(&sc.xb);
+        let project = |x: &Tensor, sets: &[(&QWeight, &Tensor)]| -> Result<()> {
+            if (knobs.glimmer_tile_kv
+                && glm53::try_tiled_q4_k_kv(ctx, p, sets, x, m, q_gate_scratch)?)
+                || (knobs.glimmer_pack_verify
+                    && glm53::try_packed_q4_k_verify(ctx, p, sets, x, &sc.xb, m)?)
+            {
+                // Both paths write only the base projections. Run adapters once
+                // on the original group and F32 input. LoRA orders its updates
+                // after both base writes before the consumer barrier below.
+                crate::lora::apply_lora_qweight_sets(ctx, p, sets, x, m)?;
+                return p.memory_barrier();
+            }
+            Self::project(ctx, p, &sc.xb, x, sets, m, mode)
+        };
         gemma4::embed(ctx, p, &self.embed, &sc.tree.tokens, &sc.y, m, 1.0)?;
         p.memory_barrier()?;
         inkling2::rms_norm(ctx, p, &sc.y, None, &sc.x, m, self.h, EMBED_NORM_EPS)?;
@@ -3473,14 +3510,9 @@ impl GlimmerGraphExec {
         let res_pipe = ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?;
 
         for (i, l) in self.layers.iter().enumerate() {
-            Self::project(
-                ctx,
-                p,
-                &sc.xb,
+            project(
                 &sc.h,
                 &[(&l.q, &sc.q), (&l.k, &sc.k), (&l.v, &sc.v), (&l.gate, &sc.gate)],
-                m,
-                mode,
             )?;
             let (k, v) = s.core.row_major_kv(i)?;
             p.dispatch_at(
@@ -3522,7 +3554,7 @@ impl GlimmerGraphExec {
             )?;
             p.memory_barrier()?;
 
-            Self::project(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m, mode)?;
+            project(&sc.heads, &[(&l.o, &sc.y)])?;
             p.dispatch_at(
                 &res_pipe,
                 &[
@@ -3537,19 +3569,11 @@ impl GlimmerGraphExec {
             )?;
             p.memory_barrier()?;
 
-            Self::project(
-                ctx,
-                p,
-                &sc.xb,
-                &sc.h,
-                &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)],
-                m,
-                mode,
-            )?;
+            project(&sc.h, &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)])?;
             inkling2::silu_mul(ctx, p, &sc.ff_gate, &sc.up, &sc.up, m * self.ff)?;
             p.memory_barrier()?;
 
-            Self::project(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m, mode)?;
+            project(&sc.up, &[(&l.down, &sc.y)])?;
             let next_norm = self.layers.get(i + 1).map_or(&self.norm, |n| &n.pre_attn);
             p.dispatch_at(
                 &res_pipe,
@@ -3582,7 +3606,15 @@ impl GlimmerGraphExec {
                 )?;
             }
         }
-        mode.sets_chunked(ctx, p, &[(&self.output, &sc.verify_logits)], &sc.h, m)?;
+        glm53::glimmer_tree_head(
+            ctx,
+            p,
+            &self.output,
+            &sc.h,
+            &sc.verify_logits,
+            m,
+            knobs.glimmer_pack_verify.then_some(&sc.xb),
+        )?;
         p.memory_barrier()?;
         self.apply_logits(ctx, p, &sc.verify_logits, m)
     }
@@ -3685,12 +3717,16 @@ impl GlimmerGraphExec {
         df::cast_bf16_to_f32(ctx, p, &pred, &sc.x, depth * self.h)?;
         p.memory_barrier()?;
         let logits = ds.pred_logits.view(0, &[depth * self.vocab_size])?;
-        GemvMode::WideVerify.sets_chunked(
+        // The draft body and tail use sc.dequant, leaving sc.xb available.
+        // The tail orders the logits and its own hidden projection before top-k.
+        glm53::glimmer_tree_head(
             ctx,
             p,
-            &[(&self.output, &logits)],
+            &self.output,
             &sc.x,
+            &logits,
             depth,
+            crate::env_tuning::knobs().glimmer_pack_verify.then_some(&sc.xb),
         )?;
         d.encode_draft_tree_tail(
             ctx,
@@ -3830,11 +3866,9 @@ impl GlimmerGraphExec {
         p.end()
     }
 
+    #[inline]
     fn batch_dflash2_enabled() -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::env::var_os("LILY_BATCH_DFLASH2").is_none_or(|v| v != "0")
-        })
+        crate::env_tuning::knobs().batch_dflash2
     }
 
     /// Run DFlash2 for `2..=DEFAULT_MAX_BATCH` concurrent sessions in one shared

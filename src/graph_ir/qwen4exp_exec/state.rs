@@ -472,16 +472,54 @@ impl Qwen4ExpGraphState {
         );
         self.ensure_dflash2_full_capacity(ctx, tokens)?;
         if tokens <= self.capacity {
+            if crate::experts::expert_cache::has_active_borrow() {
+                let _ =
+                    crate::experts::expert_cache::ensure_active_state_kv_registered(
+                        self.id,
+                        self.cache_bytes(self.capacity) as u64,
+                    )?;
+            }
             return Ok(());
         }
         let capacity = round_capacity(tokens)?.min(self.max_capacity);
+        // On low-RAM streaming loads with an active ExpertBorrowManager,
+        // deterministically reclaim any conflicting borrowed expert slots
+        // BEFORE allocating the grown KV buffers, tracking this state's bytes
+        // by `self.id` so overlapping states do not clobber one another.
+        // Resident loads pay zero cost (`has_active_borrow()` is always false).
+        let borrow_active = crate::experts::expert_cache::has_active_borrow();
+        let prev_kv_bytes = self.cache_bytes(self.capacity) as u64;
+        if borrow_active {
+            let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
+                self.id,
+                self.cache_bytes(capacity) as u64,
+            )?;
+        }
         let mut layers = std::mem::take(&mut self.layers);
         for lstate in &mut layers {
-            self.grow_attn(ctx, lstate, capacity)?;
+            if let Err(err) = self.grow_attn(ctx, lstate, capacity) {
+                self.layers = layers;
+                if borrow_active {
+                    let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
+                        self.id,
+                        prev_kv_bytes,
+                    );
+                }
+                return Err(err);
+            }
         }
         self.layers = layers;
         if let Some(mut mtp) = self.mtp.take() {
-            self.grow_attn(ctx, &mut mtp.layer, capacity)?;
+            if let Err(err) = self.grow_attn(ctx, &mut mtp.layer, capacity) {
+                self.mtp = Some(mtp);
+                if borrow_active {
+                    let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
+                        self.id,
+                        prev_kv_bytes,
+                    );
+                }
+                return Err(err);
+            }
             self.mtp = Some(mtp);
         }
         self.capacity = capacity;
@@ -857,6 +895,14 @@ impl Qwen4ExpGraphState {
 }
 
 // --- scratch structs -------------------------------------------------------
+
+impl Drop for Qwen4ExpGraphState {
+    fn drop(&mut self) {
+        if crate::experts::expert_cache::has_active_borrow() {
+            let _ = crate::experts::expert_cache::set_active_state_kv_bytes(self.id, 0);
+        }
+    }
+}
 
 pub(super) struct QsaScratch {
     pub(super) scores: Tensor,
@@ -1804,7 +1850,7 @@ impl Qwen4ExpGraphScratch {
         capacity: usize,
     ) -> Result<Self> {
         let cfg = &exec.cfg;
-        let capacity = capacity.max(1).min(MAX_SEQ);
+        let capacity = capacity.clamp(1, MAX_SEQ);
         let splits =
             sdpa_split64_scratch_splits(capacity.min(cfg.indexer.dense_limit()));
         let h = cfg.hidden_size;

@@ -242,6 +242,17 @@ fn cmat_hc_inject_kernel_name(bits: usize, sk: usize) -> &'static str {
     }
 }
 
+/// The Q8 verify tile stores eight rows of partial sums and loads every
+/// column without clamping. Keep the same Split-K tree as the full tile.
+#[cfg(target_os = "linux")]
+fn cmat_verify_tile(bits: usize, gs: usize, sk: usize, m: usize, n: usize) -> bool {
+    bits == 8
+        && matches!(gs, 64 | 128)
+        && sk == 8
+        && (1..=8).contains(&m)
+        && n.is_multiple_of(16)
+}
+
 #[cfg(target_os = "linux")]
 fn dispatch_cmat_sk(
     ctx: &MetalContext,
@@ -262,7 +273,17 @@ fn dispatch_cmat_sk(
     ensure!(matches!(sk, 4 | 8), "skinny cmat sk must be 4 or 8 (got {sk})");
     crate::kernels::ensure_disjoint_quant(w, c, "skinny cmat weight/output")?;
     crate::kernels::ensure_disjoint(a, c, "skinny cmat input/output")?;
-    let name = cmat_kernel_name(w.bits, c.dtype(), sk);
+    let name = if cmat_verify_tile(w.bits, w.group_size, sk, m, n) {
+        match (w.group_size, c.dtype()) {
+            (64, DType::BF16) => "gemm_skinny_q8_bf16_cmat_sk8_g64",
+            (64, DType::F32) => "gemm_skinny_q8_f32_cmat_sk8_g64",
+            (128, DType::BF16) => "gemm_skinny_q8_bf16_cmat_sk8_g128",
+            (128, DType::F32) => "gemm_skinny_q8_f32_cmat_sk8_g128",
+            _ => unreachable!("unsupported Q8 verify tile"),
+        }
+    } else {
+        cmat_kernel_name(w.bits, c.dtype(), sk)
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -748,7 +769,7 @@ fn skinny_q8_sg(ctx: &MetalContext, m: usize, n: usize, rows_per_sg: usize) -> u
         return 1;
     }
     let sg = forced.unwrap_or(if ctx.is_m5_ultra() && n >= 256 { 4 } else { 1 });
-    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
     sg.min(max_sg).min(n.div_ceil(rows_per_sg).max(1))
 }
 
@@ -765,6 +786,48 @@ fn skinny_rows_grid(
     Grid::Threadgroups {
         groups: (n.div_ceil(rows_per_sg * sg), 1, 1),
         threadgroup: (32 * sg, 1, 1),
+    }
+}
+
+/// With 32 lanes per set, all lanes receive the same subgroup sum. Use
+/// distinct lanes for stores only in the supported shaderInt8 kernels.
+/// Keeping the original name as the fallback preserves explicit selections
+/// of the scalar kernels, including those in the timing probes.
+#[cfg(target_os = "linux")]
+fn q8_lane_store_kernel(
+    name: &'static str,
+    lanes_log2: usize,
+    hc_groups: Option<usize>,
+) -> &'static str {
+    if lanes_log2 != 5 {
+        return name;
+    }
+    match (hc_groups, name) {
+        (None, "gemm_skinny_q8_bf16_reg_m2_r1_i8") => {
+            "gemm_skinny_q8_bf16_reg_m2_r1_lane_i8"
+        }
+        (None, "gemm_skinny_q8_bf16_reg_m3_r1_i8") => {
+            "gemm_skinny_q8_bf16_reg_m3_r1_lane_i8"
+        }
+        (None, "gemm_skinny_q8_bf16_reg_m4_r1_i8") => {
+            "gemm_skinny_q8_bf16_reg_m4_r1_lane_i8"
+        }
+        (None, "gemm_skinny_q8_bf16_reg_m2_i8") => "gemm_skinny_q8_bf16_reg_m2_lane_i8",
+        (None, "gemm_skinny_q8_bf16_reg_m3_i8") => "gemm_skinny_q8_bf16_reg_m3_lane_i8",
+        (None, "gemm_skinny_q8_bf16_reg_m4_i8") => "gemm_skinny_q8_bf16_reg_m4_lane_i8",
+        (None, "gemm_skinny_q8_f32_reg_m2_i8") => "gemm_skinny_q8_f32_reg_m2_lane_i8",
+        (None, "gemm_skinny_q8_f32_reg_m3_i8") => "gemm_skinny_q8_f32_reg_m3_lane_i8",
+        (None, "gemm_skinny_q8_f32_reg_m4_i8") => "gemm_skinny_q8_f32_reg_m4_lane_i8",
+        (Some(4), "gemm_skinny_q8_hc_inject_m2_i8") => {
+            "gemm_skinny_q8_hc_inject_m2_lane_i8"
+        }
+        (Some(4), "gemm_skinny_q8_hc_inject_m3_i8") => {
+            "gemm_skinny_q8_hc_inject_m3_lane_i8"
+        }
+        (Some(4), "gemm_skinny_q8_hc_inject_m4_i8") => {
+            "gemm_skinny_q8_hc_inject_m4_lane_i8"
+        }
+        _ => name,
     }
 }
 
@@ -794,6 +857,7 @@ fn dispatch_q8_reg(
     } else {
         names[m - 1]
     };
+    let name = q8_lane_store_kernel(name, lanes_log2, None);
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -1207,6 +1271,7 @@ pub fn gemm_skinny_quant_hc_inject(
         (false, true) => Q8_HC_INJECT_FNS_R1[m - 2],
         (false, false) => Q8_HC_INJECT_FNS[m - 2],
     };
+    let name = q8_lane_store_kernel(name, lanes_log2, Some(g));
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -1363,7 +1428,15 @@ fn dispatch_cmat_hc_inject_sk(
     crate::kernels::ensure_disjoint(inj, hyper, "skinny cmat hc_inject inj/hyper")?;
 
     let inv_g = 1.0f32 / g as f32;
-    let name = cmat_hc_inject_kernel_name(w.bits, sk);
+    let name = if cmat_verify_tile(w.bits, w.group_size, sk, m, n) {
+        if w.group_size == 64 {
+            "gemm_skinny_q8_hc_inject_cmat_sk8_g64"
+        } else {
+            "gemm_skinny_q8_hc_inject_cmat_sk8_g128"
+        }
+    } else {
+        cmat_hc_inject_kernel_name(w.bits, sk)
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

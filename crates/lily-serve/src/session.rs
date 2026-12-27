@@ -104,9 +104,7 @@ use super::transcript::{
     DivergenceKind, PrefixDivergence, RETOKENIZATION_BOUNDARY_SLACK, TokenDecoder,
     TurnMarkers, classify_prefix_divergence,
 };
-use lily::engine::{
-    DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout,
-};
+use lily::engine::{DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout};
 use lily::generate::DecodeCheckpointer;
 use lily::metal::MetalContext;
 use lily::qwen4exp::ImageSpan;
@@ -997,6 +995,9 @@ pub struct SessionStore<M: LanguageModel> {
     durable_min_tokens: Arc<AtomicUsize>,
     /// The least room the write ahead keeps free of writes (`None`: off).
     write_ahead_floor: Option<usize>,
+    /// A write displaced an earlier copy in eviction order. Retrying while
+    /// idle would cycle through the same sessions until the next request.
+    write_ahead_stalled: bool,
     /// Bytes of the most recent new sessions at their release.
     recent_new: VecDeque<usize>,
     /// Evictions of the acquire or release in progress.
@@ -1039,6 +1040,7 @@ impl<M: LanguageModel> SessionStore<M> {
             disk: None,
             durable_min_tokens: Arc::new(AtomicUsize::new(0)),
             write_ahead_floor: None,
+            write_ahead_stalled: false,
             recent_new: VecDeque::with_capacity(RECENT_NEW_SESSIONS),
             evictions: Evictions::default(),
             in_flight_bytes: 0,
@@ -1120,11 +1122,21 @@ impl<M: LanguageModel> SessionStore<M> {
         self
     }
 
+    /// Initial token spacing between decode checkpoints (`0` when disabled).
+    pub fn decode_interval(&self) -> usize {
+        self.decode_interval
+    }
+
     /// Attaches chat-template [`TurnMarkers`] so [`Self::acquire`] classifies
     /// assistant-boundary re-tokenization drift against the matched lineage.
     pub fn with_turn_markers(mut self, markers: TurnMarkers) -> Self {
         self.turn_markers = Some(markers);
         self
+    }
+
+    /// Configured chat-template [`TurnMarkers`], if any.
+    pub fn turn_markers(&self) -> Option<&TurnMarkers> {
+        self.turn_markers.as_ref()
     }
 
     /// The decode checkpoints of a generation whose prefill ended with a
@@ -1266,6 +1278,30 @@ impl<M: LanguageModel> SessionStore<M> {
         )
     }
 
+    /// Like [`Self::acquire`], supplying a token decoder closure invoked only
+    /// when `turn_markers` are configured and the prompt diverges inside a
+    /// cached assistant turn (never called on exact prefix hits).
+    pub fn acquire_with_decoder(
+        &mut self,
+        ctx: &MetalContext,
+        model: &M,
+        prompt: &[u32],
+        images: &[CachedImage],
+        cache_key: Option<&str>,
+        decode: TokenDecoder<'_>,
+    ) -> Result<Acquired<M>> {
+        let markers = self.turn_markers.clone();
+        self.acquire_with_retokenization(
+            ctx,
+            model,
+            prompt,
+            images,
+            cache_key,
+            markers.as_ref(),
+            Some(decode),
+        )
+    }
+
     /// Like [`Self::acquire`], additionally running exact-invariant
     /// assistant-boundary and canonicalized re-tokenization analysis when
     /// `markers` (and optionally `decode`) are supplied.
@@ -1291,22 +1327,10 @@ impl<M: LanguageModel> SessionStore<M> {
         if let Some(disk) = self.disk.as_mut() {
             disk.expire();
         }
-        let (agreement, divergent_tail) = agreement(
-            prompt,
-            images,
-            self.entries
-                .iter()
-                .chain(self.parked())
-                .map(|s| (s.tokens.as_slice(), s.images.as_slice()))
-                .chain(self.disk.iter().flat_map(|d| {
-                    d.entries()
-                        .iter()
-                        .map(|e| (e.tokens.as_slice(), e.images.as_slice()))
-                })),
-        );
-        let divergence = markers.and_then(|m| {
+        let (agreement, divergent_tail, divergence) = {
             let cap = prompt.len().saturating_sub(1);
-            let best_tokens = self
+            let mut best: Option<(usize, &[u32])> = None;
+            for (toks, imgs) in self
                 .entries
                 .iter()
                 .chain(self.parked())
@@ -1316,24 +1340,46 @@ impl<M: LanguageModel> SessionStore<M> {
                         .iter()
                         .map(|e| (e.tokens.as_slice(), e.images.as_slice()))
                 }))
-                .max_by_key(|&(toks, imgs)| {
-                    shared_prefix(toks, imgs, prompt, images).min(cap)
-                })
-                .map(|(toks, _)| toks)?;
-            let mut div = classify_prefix_divergence(best_tokens, prompt, m, decode);
-            // Images can cap the shared prefix earlier than raw tokens; when
-            // that happens before `cap`, the divergence is an image mismatch
-            // rather than a text/assistant-turn drift.
-            if div.exact_lcp > agreement {
-                div.exact_lcp = agreement;
-                div.safe_resume_limit = agreement.min(cap);
-                if agreement < cap {
-                    div.kind = DivergenceKind::SemanticMismatch;
-                    div.enclosing_turn = None;
+            {
+                let lcp = shared_prefix(toks, imgs, prompt, images).min(cap);
+                // Break equal-LCP ties in favor of the shorter lineage so an
+                // exact-prefix session (`toks.len() == lcp`) always wins over
+                // a longer divergent session and avoids invoking `decode`.
+                let better = match best {
+                    None => true,
+                    Some((b_lcp, b_toks)) => {
+                        lcp > b_lcp || (lcp == b_lcp && toks.len() < b_toks.len())
+                    }
+                };
+                if better {
+                    best = Some((lcp, toks));
                 }
             }
-            Some(div)
-        });
+            let (agreement, divergent_tail, best_tokens) = match best {
+                Some((lcp, toks)) if lcp > 0 => (
+                    lcp,
+                    toks[lcp..toks.len().min(lcp + DIVERGENT_TAIL_TOKENS)].to_vec(),
+                    Some(toks),
+                ),
+                _ => (0, Vec::new(), None),
+            };
+            let divergence = markers.zip(best_tokens).map(|(m, best_toks)| {
+                let mut div = classify_prefix_divergence(best_toks, prompt, m, decode);
+                // Images can cap the shared prefix earlier than raw tokens; when
+                // that happens before `cap`, the divergence is an image mismatch
+                // rather than a text/assistant-turn drift.
+                if div.exact_lcp > agreement {
+                    div.exact_lcp = agreement;
+                    div.safe_resume_limit = agreement.min(cap);
+                    if agreement < cap {
+                        div.kind = DivergenceKind::SemanticMismatch;
+                        div.enclosing_turn = None;
+                    }
+                }
+                div
+            });
+            (agreement, divergent_tail, divergence)
+        };
         let mut acquired =
             self.acquire_resumable(ctx, model, prompt, images, cache_key)?;
         // A session taken as is or cut back grows from here: what stays
@@ -1809,6 +1855,9 @@ impl<M: LanguageModel> SessionStore<M> {
             return true;
         }
         let Some(floor) = self.write_ahead_floor else { return false };
+        if self.write_ahead_stalled {
+            return false;
+        }
         let Some(disk) = self.disk.as_ref() else { return false };
         if !healthy {
             return false;
@@ -1955,6 +2004,7 @@ impl<M: LanguageModel> SessionStore<M> {
                     durable: false,
                     lineage: Some(session.lineage),
                 };
+                let before = disk.len();
                 let committed = if evict_for_space {
                     disk.commit(reserved, &new, bytes)
                 } else {
@@ -1962,6 +2012,15 @@ impl<M: LanguageModel> SessionStore<M> {
                 };
                 match committed {
                     Ok(Some(id)) => {
+                        // Only a trim that breaks the resident LRU prefix
+                        // blocks progress. A normal spill can still replace
+                        // any copy and always rechecks its presence.
+                        if disk.len() <= before {
+                            self.write_ahead_stalled = self.entries.iter().any(|older| {
+                                older.last_used < session.last_used
+                                    && matches!(&older.disk, DiskCopy::Written(id) if !disk.contains(id))
+                            });
+                        }
                         eprintln!(
                             "session cache: wrote {n} tokens ahead to disk as {id} in {secs:.2}s ({} entries, {:.1}/{:.1} GB on disk)",
                             disk.len(),
@@ -2186,6 +2245,7 @@ impl<M: LanguageModel> SessionStore<M> {
             }
             self.recent_new.push_back(session.bytes());
         }
+        self.write_ahead_stalled = false;
         self.clock = self.clock.wrapping_add(1);
         session.last_used = self.clock;
         session.last_used_ms = super::now_ms();

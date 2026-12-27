@@ -63,21 +63,8 @@
 #define GLM53_NO_IQ2_XXS_DOT
 #endif
 #include "common.glsl"
-#include "glm53_quant.glsl"
 
 #define GLM53_MMAX 4u
-
-// Sum over the `width` lanes of an aligned lane group (width a power of two
-// up to 32); every lane of the group gets the sum.
-float glm53_group_sum(float v, uint width) {
-    if (width >= 32u) return subgroupAdd(v);
-    if (width > 16u) v += subgroupShuffleXor(v, 16u);
-    if (width > 8u) v += subgroupShuffleXor(v, 8u);
-    if (width > 4u) v += subgroupShuffleXor(v, 4u);
-    if (width > 2u) v += subgroupShuffleXor(v, 2u);
-    if (width > 1u) v += subgroupShuffleXor(v, 1u);
-    return v;
-}
 
 // ---------------------------------------------------------------------------
 // GEMV over up to four weights of one type that share their input (one
@@ -127,6 +114,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq2_xxs_m7) || \
     defined(KERNEL_glm53_gemv_iq2_xxs_m8)
 #define GEMV_TYPE GLM53_IQ2_XXS
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_bf16_m1) || defined(KERNEL_glm53_gemv_bf16_m1_r2) || \
     defined(KERNEL_glm53_gemv_bf16_m2) || \
     defined(KERNEL_glm53_gemv_bf16_m3) || defined(KERNEL_glm53_gemv_bf16_m4) || \
@@ -154,6 +142,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_q4_0_m2) || \
     defined(KERNEL_glm53_gemv_q4_0_m3) || defined(KERNEL_glm53_gemv_q4_0_m4)
 #define GEMV_TYPE GLM53_Q4_0
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_q5_k_m1) || defined(KERNEL_glm53_gemv_q5_k_m1_r2) || \
     defined(KERNEL_glm53_gemv_q5_k_m2) || \
     defined(KERNEL_glm53_gemv_q5_k_m3) || defined(KERNEL_glm53_gemv_q5_k_m4) || \
@@ -177,6 +166,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq4_nl_m2) || \
     defined(KERNEL_glm53_gemv_iq4_nl_m3) || defined(KERNEL_glm53_gemv_iq4_nl_m4)
 #define GEMV_TYPE GLM53_IQ4_NL
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_iq2_s_m1) || \
     defined(KERNEL_glm53_gemv_iq2_s_m2) || \
     defined(KERNEL_glm53_gemv_iq2_s_m3) || defined(KERNEL_glm53_gemv_iq2_s_m4)
@@ -205,7 +195,23 @@ float glm53_group_sum(float v, uint width) {
 #elif defined(KERNEL_glm53_gemv_iq4_xs_m1) || defined(KERNEL_glm53_gemv_iq4_xs_m2) || \
     defined(KERNEL_glm53_gemv_iq4_xs_m3) || defined(KERNEL_glm53_gemv_iq4_xs_m4)
 #define GEMV_TYPE GLM53_IQ4_XS
+#define GLM53_EXACT_GEMV_WEIGHTS
 #endif
+
+#include "glm53_quant.glsl"
+
+// Sum over the `width` lanes of an aligned lane group (width a power of two
+// up to 32); every lane of the group gets the sum.
+float glm53_group_sum(float v, uint width) {
+    if (width >= 32u) return subgroupAdd(v);
+    if (width > 16u) v += subgroupShuffleXor(v, 16u);
+    if (width > 8u) v += subgroupShuffleXor(v, 8u);
+    if (width > 4u) v += subgroupShuffleXor(v, 4u);
+    if (width > 2u) v += subgroupShuffleXor(v, 2u);
+    if (width > 1u) v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
 #ifdef GEMV_TYPE
 #if defined(KERNEL_glm53_gemv_q8_0_m1) || \
     defined(KERNEL_glm53_gemv_q4_k_m1) || defined(KERNEL_glm53_gemv_q4_k_m1_r2) || \

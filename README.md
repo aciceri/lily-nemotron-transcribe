@@ -190,8 +190,14 @@ tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
 - **Qwen3.5-9B on 16 GB.** The 5.8 GB Q4_K checkpoint fits comfortably alongside a desktop session
   with `LILY_ANE_PREFILL=0` (`120 tok/s` prefill, `20.0 / 25.6 tok/s` plain / drafted) or capped
   FFN-only ANE (`LILY_ANE_PREFILL=int4 LILY_ANE_PREFILL_LAYERS=16 LILY_ANE_PREFILL_MIXER=0`,
-  `154 tok/s` prefill). Leaving uncapped auto ANE enabled on 9B pins all 96 ANE programs on top of
-  the 5.8 GB weights and can exhaust 16 GB RAM.
+  `154 tok/s` prefill).
+- **Automatic dense ANE admission.** Lily uses the smaller of the live memory ceiling and
+  `--memory-limit-gb` (if set). It budgets weights, GPU scratch and one session with checkpoints
+  before loading FFNs, then mixer projections. Without an explicit memory limit, if a session
+  growing to `--max-seq` would already exceed that ceiling on GPU alone, ANE admission reserves
+  for 4096 tokens instead (or the model window if shorter). This leaves the server context and
+  cache policy unchanged. Long requests can still run out of memory. Setting
+  `LILY_ANE_PREFILL_LAYERS` bypasses automatic admission and can exhaust memory on 16 GB machines.
 - **Fanless thermal throttling.** The M4 Air clocks down under sustained GPU load as the die reaches
   80–100 °C. Heat-soaked runs measure lower than cool starts.
 - **Qwen4-35B-A3B (`UD-IQ1_M`) on 16 GB M4 Air.** Fused-dequant FP16-FMA dense and grouped MoE
@@ -540,9 +546,9 @@ build time by `crates/lily-shaders` with `glslc`
 cargo test --locked
 ```
 
-runs the kernel tests against CPU references, the shader compilation test
-and the API tests on the local GPU; they need no checkpoint. Tests that need
-weights are ignored by default and take `LILY_MODEL_DIR_FLASH` (Qwen3.8-Flash-Next),
+The build compiles Vulkan shaders to SPIR-V. The test suite checks GPU
+kernels against CPU references and exercises the API without a checkpoint.
+Tests that need weights are ignored by default and take `LILY_MODEL_DIR_FLASH` (Qwen3.8-Flash-Next),
 `LILY_QWEN36_GGUF`, `LILY_GLM53_GGUF`, `LILY_DS4_GGUF` or `LILY_GEMMA4_GGUF`.
 [CONTRIBUTING.md](CONTRIBUTING.md) has the gates.
 

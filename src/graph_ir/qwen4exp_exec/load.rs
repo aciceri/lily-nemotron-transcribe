@@ -1911,7 +1911,8 @@ impl Qwen4ExpGraphExec {
             None
         };
 
-        let kv_format = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let (kv_format, session_context) =
+            options.resolve_gguf_session(kv_format_from_env()?);
         let cached_states = CachedStates::from_env()?.unwrap_or(options.cached_states);
         let expert_slots = std::env::var("LILY_EXPERT_SLOTS")
             .ok()
@@ -2105,7 +2106,7 @@ impl Qwen4ExpGraphExec {
             checkpoints,
         )?
         .saturating_add(dflash2_ring_bytes.saturating_mul(1 + checkpoints as u64));
-        let requested_session = match options.session_context {
+        let requested_session = match session_context {
             Some(sc) => Some(
                 compute_session_bytes_for(
                     &cfg,
@@ -2122,7 +2123,7 @@ impl Qwen4ExpGraphExec {
             None => None,
         };
         #[cfg(target_os = "linux")]
-        let requested_session_peak = match options.session_context {
+        let requested_session_peak = match session_context {
             Some(sc) => Some(
                 compute_session_peak(
                     &cfg,
@@ -2162,7 +2163,7 @@ impl Qwen4ExpGraphExec {
             && cfg.vocab_size == QWEN38_VOCAB
             && std::env::var("LILY_EMBED_PAGED").map_or(true, |v| v != "0");
 
-        let loop_kv_format = options.session_context.map_or(kv_format, |s| s.kv_format);
+        let loop_kv_format = session_context.map_or(kv_format, |s| s.kv_format);
         let loop_sidecar_reserve =
             loop_sidecar_budget_bytes(&cfg, loop_core, 512, loop_kv_format);
         let base_scratch_reserve = gguf_scratch_reserve(&cfg, ctx.matrix_units())
@@ -2534,7 +2535,21 @@ impl Qwen4ExpGraphExec {
                     trunk_exps as f64 / GB,
                 );
                 let builder =
-                    ExpertCacheBuilder::new(&gguf.path, expert_usage, expert_usage_out);
+                    ExpertCacheBuilder::new(&gguf.path, expert_usage, expert_usage_out)
+                        .with_borrow_budget(
+                            crate::experts::expert_cache::BorrowBudget {
+                                total_budget_bytes: effective_limit
+                                    .unwrap_or(actual_target),
+                                fixed_resident_bytes: ane_budget
+                                    .resident_bytes
+                                    .saturating_add(ane_budget.scratch_reserve),
+                                kv_reserved_bytes: plan_session,
+                                // Vision headroom stays 0 until `prefill.rs`
+                                // wires vision borrow guards around image encoding.
+                                vision_reserved_bytes: 0,
+                                safety_margin_bytes: 0,
+                            },
+                        );
                 let cache = builder.build(
                     store,
                     effective_limit,
@@ -2835,7 +2850,7 @@ impl Qwen4ExpGraphExec {
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
-            hc_unfused: std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some(),
+            hc_unfused: crate::env_tuning::knobs().qwen_hc_unfused,
             hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
                 .is_some(),
             hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
@@ -2939,7 +2954,8 @@ impl Qwen4ExpGraphExec {
             cfg.indexer.head_dim
         );
 
-        let kv_format = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let (kv_format, session_context) =
+            options.resolve_session_kv(kv_format_from_env()?);
         let cached_states = CachedStates::from_env()?.unwrap_or(options.cached_states);
         let expert_slots = std::env::var("LILY_EXPERT_SLOTS")
             .ok()
@@ -3112,7 +3128,7 @@ impl Qwen4ExpGraphExec {
         )?;
 
         let drafts_under_cache = load_mtp;
-        let session = match options.session_context {
+        let session = match session_context {
             Some(s) => compute_session_bytes_for(
                 &cfg,
                 drafts_under_cache,
@@ -3123,7 +3139,7 @@ impl Qwen4ExpGraphExec {
             )?,
             None => 0,
         };
-        let fit_session = match options.session_context {
+        let fit_session = match session_context {
             Some(s) => {
                 session.max(crate::engine::memory::budget_floor(s.kv_format) as u64)
             }
@@ -3157,7 +3173,7 @@ impl Qwen4ExpGraphExec {
             )
         });
         let session_reserve =
-            (planned && expert_slots.is_some() && options.session_context.is_some())
+            (planned && expert_slots.is_some() && session_context.is_some())
                 .then_some(session);
         let expert_cache = match expert_slots {
             Some(n_slots) => {
@@ -3192,26 +3208,12 @@ impl Qwen4ExpGraphExec {
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
-                let live = LiveUsage::new(&ranking, n_slots, cfg.num_experts_per_tok)
-                    .with_half_life(Some(half_life));
                 ensure!(
                     n_slots >= 2 * e,
                     "an expert cache needs at least {} slots (two layers' worth), got {n_slots}",
                     2 * e
                 );
-                let lru_share_env = std::env::var("LILY_EXPERT_LRU_SHARE")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok());
-                let lru_share = native_lru_share(
-                    lru_share_env,
-                    ranking.is_uniform(),
-                    n_slots,
-                    num_layers,
-                    e,
-                );
-                let policy =
-                    SlotPolicy::new(n_slots, num_layers, e, &ranking, lru_share)?;
-                let pinned_slots = policy.pinned();
+                let before_slab = ctx.current_allocated() as u64;
                 let mut cache = ExpertCache::new(
                     ctx,
                     n_slots,
@@ -3221,6 +3223,41 @@ impl Qwen4ExpGraphExec {
                     h,
                     cfg.quantization,
                 )?;
+                let borrow_init = cache.plan_affine_borrow(
+                    crate::experts::expert_cache::BorrowBudget {
+                        total_budget_bytes: options
+                            .memory_limit
+                            .or(machine_memory)
+                            .unwrap_or(working_set),
+                        fixed_resident_bytes: before_slab,
+                        kv_reserved_bytes: session.max(fit_session),
+                        // Vision headroom stays 0 until `prefill.rs` wires
+                        // vision borrow guards around image encoding.
+                        vision_reserved_bytes: 0,
+                        safety_margin_bytes: 0,
+                    },
+                );
+                let init_slots =
+                    borrow_init.as_ref().map_or(n_slots, |init| init.plan.base_slots);
+                if let Some(init) = borrow_init {
+                    cache = cache.with_borrow_init(init)?;
+                }
+                let live =
+                    LiveUsage::new(&ranking, init_slots, cfg.num_experts_per_tok)
+                        .with_half_life(Some(half_life));
+                let lru_share_env = std::env::var("LILY_EXPERT_LRU_SHARE")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok());
+                let lru_share = native_lru_share(
+                    lru_share_env,
+                    ranking.is_uniform(),
+                    init_slots,
+                    num_layers,
+                    e,
+                );
+                let policy =
+                    SlotPolicy::new(init_slots, num_layers, e, &ranking, lru_share)?;
+                let pinned_slots = policy.pinned();
                 eprintln!(
                     "expert cache: {n_slots} slots for {} experts, usage {}, live promotion {}, usage half-life {}, persisted to {}",
                     num_layers * e,
@@ -3497,7 +3534,7 @@ impl Qwen4ExpGraphExec {
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
-            hc_unfused: std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some(),
+            hc_unfused: crate::env_tuning::knobs().qwen_hc_unfused,
             hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
                 .is_some(),
             hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
@@ -3527,19 +3564,6 @@ impl Qwen4ExpGraphExec {
 
     #[cfg(target_os = "linux")]
     fn configure_draft_depth(&mut self, ctx: &MetalContext) {
-        if self.loop_sidecar.is_some() {
-            self.default_drafts = 0;
-            return;
-        }
-        let resident = ctx.matrix_units()
-            && self.mtp.is_some()
-            && self.expert_cache.is_none()
-            && self.memory_limit.is_none()
-            && matches!(self.kv_format(), KvFormat::Q8 | KvFormat::Q4)
-            && self.verify_max_drafts == MAX_DRAFTS;
-        if !resident {
-            return;
-        }
         let affine_expert_ok =
             |a: &QuantWeights| matches!(a.bits, 4 | 8) && a.group_size == 64;
         let affine = self.cfg.gguf_down_cols.is_none()
@@ -3583,23 +3607,28 @@ impl Qwen4ExpGraphExec {
                     })
                 })
             });
-        if !resident_q8 && !affine {
-            return;
+        let outcome = resolve_default_draft_depth(DraftDepthConfig {
+            has_loop_sidecar: self.loop_sidecar.is_some(),
+            matrix_units: ctx.matrix_units(),
+            has_mtp: self.mtp.is_some(),
+            dflash2_max_drafts: self.dflash2.as_ref().map(|df| df.config.max_drafts()),
+            expert_cache: self.expert_cache.is_some(),
+            has_memory_limit: self.memory_limit.is_some(),
+            kv_format: self.kv_format(),
+            verify_max_drafts: self.verify_max_drafts,
+            spec_max_drafts: self.spec_max_drafts,
+            current_default_drafts: self.default_drafts,
+            affine,
+            resident_q8,
+            wide_row_invariant: self.wide_row_invariant,
+            draft_gate: self.draft_gate,
+            adaptive_depth: adaptive_depth_env(),
+        });
+        self.default_drafts = outcome.default_drafts;
+        if outcome.set_mtp_wide_row_invariant {
+            self.mtp_wide_row_invariant = true;
         }
-        if resident_q8 && self.dflash2.is_none() {
-            self.default_drafts = 3;
-        }
-        if !(affine || self.wide_row_invariant) || !adaptive_depth_env() {
-            return;
-        }
-        let wide = GEMV_MAX_ROWS_WIDE - 1;
-        self.default_drafts = match &self.dflash2 {
-            Some(df) if self.draft_gate => wide.min(df.config.max_drafts()),
-            Some(_) => return,
-            None => wide,
-        };
-        self.mtp_wide_row_invariant = true;
-        self.spec_max_drafts = self.spec_max_drafts.max(self.default_drafts);
+        self.spec_max_drafts = outcome.spec_max_drafts;
     }
 
     fn trunk_wide_row_invariant(
@@ -3611,7 +3640,7 @@ impl Qwen4ExpGraphExec {
     ) -> bool {
         if !ctx.shader_int8()
             || cfg.hc_count > 4
-            || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some()
+            || crate::env_tuning::knobs().qwen_hc_unfused
         {
             return false;
         }
@@ -3780,6 +3809,29 @@ impl Qwen4ExpGraphExec {
         self.acquire_reserve = Some(peak(self, context)?);
         Ok(context)
     }
+
+    /// Live [`crate::experts::expert_cache::ExpertBorrowStats`] when streaming
+    /// experts with dynamic KV/vision borrowing enabled (`None` on resident
+    /// loads).
+    #[allow(dead_code)]
+    pub(crate) fn expert_borrow_stats(
+        &self,
+    ) -> Option<crate::experts::expert_cache::ExpertBorrowStats> {
+        self.expert_cache.as_ref().and_then(ExpertCache::borrow_stats)
+    }
+
+    /// Reclaims borrowed expert slots BEFORE KV growth or expands into freed KV
+    /// headroom on low-RAM streaming loads (no-op on resident loads).
+    #[allow(dead_code)]
+    pub(crate) fn prepare_kv_bytes(
+        &self,
+        new_kv_active: u64,
+    ) -> Result<crate::experts::expert_cache::BorrowDelta> {
+        match &self.expert_cache {
+            Some(cache) => cache.prepare_kv_bytes(new_kv_active),
+            None => Ok(crate::experts::expert_cache::BorrowDelta::default()),
+        }
+    }
 }
 
 /// Resolves the wide `ContextCopy` verification ceiling (`copy_verify_max`),
@@ -3870,4 +3922,106 @@ fn resolve_copy_verify_max(
         gdn_max_rows,
         dflash2_mat_cap,
     )
+}
+
+/// Inputs governing default speculative draft depth selection for a loaded
+/// [`Qwen4ExpGraphExec`]. Kept free of GPU handles so host unit tests can
+/// cover resident GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`), DFlash2-only,
+/// affine, expert-cache, loop-sidecar, and non-NAX configurations directly.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DraftDepthConfig {
+    pub(super) has_loop_sidecar: bool,
+    pub(super) matrix_units: bool,
+    pub(super) has_mtp: bool,
+    pub(super) dflash2_max_drafts: Option<usize>,
+    pub(super) expert_cache: bool,
+    pub(super) has_memory_limit: bool,
+    pub(super) kv_format: KvFormat,
+    pub(super) verify_max_drafts: usize,
+    pub(super) spec_max_drafts: usize,
+    pub(super) current_default_drafts: usize,
+    pub(super) affine: bool,
+    pub(super) resident_q8: bool,
+    pub(super) wide_row_invariant: bool,
+    pub(super) draft_gate: bool,
+    pub(super) adaptive_depth: bool,
+}
+
+/// Resolved default draft depth and speculative cap updates produced by
+/// [`resolve_default_draft_depth`].
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DraftDepthOutcome {
+    pub(super) default_drafts: usize,
+    pub(super) spec_max_drafts: usize,
+    pub(super) set_mtp_wide_row_invariant: bool,
+}
+
+/// Pure host decision logic for [`Qwen4ExpGraphExec::configure_draft_depth`].
+///
+/// Resident Qwen4 GGUF checkpoints with wide verify support (`Q4_K`, `Q5_K`,
+/// `Q6_K`, `IQ4_XS`, `Q8_0`) and a loaded DFlash2 assistant select up to
+/// `GEMV_MAX_ROWS_WIDE - 1` (`7`) default drafts when confidence gating and
+/// adaptive depth are active, even when no MTP head is loaded. Preserves
+/// existing loop-sidecar, non-NAX, expert-cache, affine, resident-Q8 MTP, and
+/// `--mtp-drafts 0` (`spec_max_drafts == 0`) behavior.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn resolve_default_draft_depth(cfg: DraftDepthConfig) -> DraftDepthOutcome {
+    if cfg.has_loop_sidecar {
+        return DraftDepthOutcome {
+            default_drafts: 0,
+            spec_max_drafts: cfg.spec_max_drafts,
+            set_mtp_wide_row_invariant: false,
+        };
+    }
+    let unchanged = DraftDepthOutcome {
+        default_drafts: cfg.current_default_drafts,
+        spec_max_drafts: cfg.spec_max_drafts,
+        set_mtp_wide_row_invariant: false,
+    };
+    let has_drafter = cfg.has_mtp || cfg.dflash2_max_drafts.is_some();
+    let resident = cfg.matrix_units
+        && has_drafter
+        && cfg.spec_max_drafts > 0
+        && !cfg.expert_cache
+        && !cfg.has_memory_limit
+        && matches!(cfg.kv_format, KvFormat::Q8 | KvFormat::Q4)
+        && cfg.verify_max_drafts == MAX_DRAFTS;
+    if !resident {
+        return unchanged;
+    }
+    let resident_gguf_dflash2 =
+        cfg.dflash2_max_drafts.is_some() && cfg.wide_row_invariant;
+    if !cfg.resident_q8 && !cfg.affine && !resident_gguf_dflash2 {
+        return unchanged;
+    }
+    let mut default_drafts = cfg.current_default_drafts;
+    if cfg.resident_q8 && cfg.dflash2_max_drafts.is_none() {
+        default_drafts = 3;
+    }
+    if !(cfg.affine || cfg.wide_row_invariant) || !cfg.adaptive_depth {
+        return DraftDepthOutcome {
+            default_drafts,
+            spec_max_drafts: cfg.spec_max_drafts,
+            set_mtp_wide_row_invariant: false,
+        };
+    }
+    let wide = GEMV_MAX_ROWS_WIDE - 1;
+    let next_default = match cfg.dflash2_max_drafts {
+        Some(df_max) if cfg.draft_gate => wide.min(df_max),
+        Some(_) => {
+            return DraftDepthOutcome {
+                default_drafts,
+                spec_max_drafts: cfg.spec_max_drafts,
+                set_mtp_wide_row_invariant: false,
+            };
+        }
+        None => wide,
+    };
+    DraftDepthOutcome {
+        default_drafts: next_default,
+        spec_max_drafts: cfg.spec_max_drafts.max(next_default),
+        set_mtp_wide_row_invariant: true,
+    }
 }

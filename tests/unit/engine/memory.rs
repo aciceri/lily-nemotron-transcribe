@@ -24,6 +24,43 @@ fn fixture() -> (Limits, ExecutionRequest) {
 }
 
 #[test]
+fn kv_override_applies_to_the_live_cache_and_expert_reserve() {
+    use crate::engine::LoadOptions;
+    use crate::kernels::attention::KvFormat::{Q4, Q8};
+
+    for (cli, env) in [(Q4, Q8), (Q8, Q4)] {
+        let sc = SessionContext { max_seq: 16_384, checkpoints: 3, kv_format: cli };
+        let mut opts = LoadOptions {
+            kv_format: cli,
+            session_context: Some(sc),
+            ..Default::default()
+        };
+        assert_eq!(opts.resolve_session_kv(None), (cli, Some(sc)));
+        assert_eq!(
+            opts.resolve_session_kv(Some(env)),
+            (env, Some(SessionContext { kv_format: env, ..sc }))
+        );
+        assert_eq!(opts.resolve_gguf_session(None), (cli, Some(sc)));
+        for count in [1, 5] {
+            opts.session_checkpoints = Some(count);
+            let gguf = SessionContext { checkpoints: count, kv_format: env, ..sc };
+            assert_eq!(opts.resolve_gguf_session(Some(env)), (env, Some(gguf)));
+            assert_eq!(
+                opts.resolve_gguf_session(None),
+                (cli, Some(SessionContext { checkpoints: count, ..sc }))
+            );
+            assert_eq!(
+                opts.resolve_session_kv(Some(env)),
+                (env, Some(SessionContext { kv_format: env, ..sc }))
+            );
+        }
+        opts.session_context = None;
+        assert_eq!(opts.resolve_session_kv(Some(env)), (env, None));
+        assert_eq!(opts.resolve_gguf_session(Some(env)), (env, None));
+    }
+}
+
+#[test]
 fn measure_scratch_and_non_vulkan_storage_once() {
     let (limits, req) = fixture();
     let plan = limits.plan(&req, 12 * GB, 2 * GB);
@@ -151,4 +188,18 @@ fn idle_memory_pool_borrows_and_enforces_pre_reclaim_before_kv_or_vision_growth(
     assert!(pool.can_fit_vision(u64::MAX).is_err());
     assert!(pool.set_kv_active(u64::MAX).is_err());
     assert!(pool.set_vision_active(u64::MAX).is_err());
+}
+
+#[test]
+fn dense_ane_keeps_a_ceiling_when_gguf_needs_no_global_limit() {
+    let host = Some(32 << 30);
+    let available = Some(17 << 30);
+    assert_eq!(
+        auto_gguf_memory_limit(6 << 30, host, available, 24 << 30, None, false),
+        None
+    );
+    assert_eq!(
+        gguf_memory_ceiling(host, available, 24 << 30, None, false),
+        Some((17 << 30) - 1_500_000_000)
+    );
 }

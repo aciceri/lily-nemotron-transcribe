@@ -346,13 +346,13 @@ mod store {
         Acquired, DecodeCheckpoints, DiskCopy, Evictions, Lineage, Lineages,
         SessionStore,
     };
+    use crate::disk::DiskStore;
     use lily::engine::{
         DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, Segment,
         SnapshotApi,
     };
     use lily::generate::DecodeCheckpointer;
     use lily::metal::{EncodedPass, MetalContext};
-    use crate::disk::DiskStore;
     use lily::tensor::Tensor;
 
     /// Budget bytes per token of capacity: a 300-token session is 300 000.
@@ -902,6 +902,60 @@ mod store {
         let acquired = f.store.acquire(&f.ctx, &Model, &longer, &[], None).expect("a");
         assert_eq!(acquired.reused, 300);
         assert_holds(&acquired.session.state, &a);
+    }
+
+    #[test]
+    fn write_ahead_stops_when_the_disk_cannot_hold_the_eviction_prefix() {
+        let mut f = fixture("ahead-pressure", 1_000_000, Some(600_000));
+        // Two copies would cover the next admission. Only one fits on disk.
+        f.store.disk = Some(DiskStore::open(&f.root, "fake", 400, 0).unwrap());
+        for seed in 1..=3 {
+            serve(&mut f, &prompt(seed, 300));
+        }
+        // Join explicitly so a retry loop fails in a bounded number of calls.
+        for _ in 0..2 {
+            assert!(f.store.write_ahead(&f.ctx));
+            let written = f.store.finish_write(false, false).expect("write in flight");
+            f.store.entries.push(written);
+            assert_eq!(f.store.disk().unwrap().len(), 1);
+        }
+        for _ in 0..3 {
+            assert!(!f.store.write_ahead(&f.ctx), "idle writes must converge");
+        }
+        // The first copy was displaced. A real eviction must still spill it.
+        let (next, _) = serve(&mut f, &prompt(4, 300));
+        assert_eq!((next.evictions.spilled, next.evictions.written_ahead), (1, 0));
+        let mut turn = prompt(1, 300);
+        turn.push(42);
+        let (retry, _) = serve(&mut f, &turn);
+        assert!(retry.from_disk.is_some());
+        assert_eq!(retry.reused, 300);
+        assert!(f.store.write_ahead(&f.ctx), "a new request allows another pass");
+    }
+
+    #[test]
+    fn trimming_disk_only_sessions_keeps_write_ahead_moving() {
+        let mut f = fixture("ahead-progress", 1_000_000, Some(600_000));
+        f.store.disk = Some(DiskStore::open(&f.root, "fake", 800, 0).unwrap());
+        // One large spill forces a trim on the first write and leaves
+        // room for the second, even when all disk timestamps tie.
+        serve(&mut f, &prompt(1, 600));
+        for seed in 2..=4 {
+            serve(&mut f, &prompt(seed, 300));
+        }
+        assert_eq!(f.store.disk().unwrap().len(), 1);
+        for seed in [2, 3] {
+            assert!(f.store.write_ahead(&f.ctx));
+            let written = f.store.finish_write(false, false).expect("write in flight");
+            f.store.entries.push(written);
+            let Some(DiskCopy::Written(id)) = copy_of(&f, seed) else {
+                panic!("expected a resident copy for session {seed}")
+            };
+            assert!(f.store.disk().unwrap().contains(&id));
+        }
+        assert!(!f.store.write_ahead(&f.ctx));
+        let (next, _) = serve(&mut f, &prompt(5, 300));
+        assert_eq!((next.evictions.spilled, next.evictions.written_ahead), (0, 1));
     }
 
     #[test]
@@ -1538,6 +1592,29 @@ mod store {
         assert!(disk.entries().iter().any(|e| e.tokens == lineage));
     }
 
+    #[test]
+    fn a_cancelled_disk_fork_resumes_without_overwriting_its_parent() {
+        let mut f = fixture("cancelled-fork", 1_000_000, None);
+        let lineage = answered(&mut f);
+        serve(&mut f, &prompt(2, 300));
+        let next = diverging(&lineage, 750);
+        let stopped = serve_stopped(&mut f, &next, 760);
+        assert!(stopped.from_disk.is_some());
+        assert_eq!((stopped.reused, stopped.forked), (699, true));
+        let (retry, _) = serve(&mut f, &next);
+        assert_eq!((retry.reused, retry.from_disk), (760, None));
+        let child = f.store.entries.iter().find(|s| s.tokens == next).unwrap();
+        assert_holds(&child.state, &next);
+
+        // The divergent suffix must never reach the parent's recurrent state.
+        let mut original = lineage.clone();
+        original.push(123);
+        let parent = f.store.acquire(&f.ctx, &Model, &original, &[], None).unwrap();
+        assert!(parent.from_disk.is_some());
+        assert_eq!(parent.reused, lineage.len());
+        assert_holds(&parent.session.state, &lineage);
+    }
+
     // --- the acquire reserve ---------------------------------------------------
 
     /// The fixture's store with `reserve` bytes kept free for each request.
@@ -2049,5 +2126,183 @@ mod store {
         assert_eq!(div.safe_resume_limit, 20);
         assert_eq!(div.kind, DivergenceKind::SemanticMismatch);
         assert_eq!(div.enclosing_turn, None);
+    }
+
+    #[test]
+    fn acquire_with_decoder_skips_decode_on_exact_hits_and_classifies_canonical_drift()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::transcript::{DivergenceKind, TurnMarkers};
+
+        let markers =
+            TurnMarkers { im_start: 901, im_end: 902, assistant: vec![903, 904] };
+        let mut f = fixture("retok-decoder-e2e", 10_000_000, None);
+        f.store = std::mem::replace(&mut f.store, SessionStore::new(10_000_000, 16, 3))
+            .with_prefix_block_checkpoints(4)
+            .with_turn_markers(markers);
+        assert_eq!(f.store.decode_interval(), 64);
+
+        // Synthetic vocabulary mapping token IDs to assistant/tool-call pieces:
+        // - 500..660: shared assistant prose ("x ")
+        // - 700: `<tool_call>{"b": 2, "a": 1}</tool_call>` (original generated)
+        // - 701, 702: `<tool_call>{"a":1,` + `"b":2}</tool_call>` (reformatted JSON)
+        // - 703, 704: `<tool_call>{"b": 2, ` + `"a": 1}</tool_call>` (pure BPE retok)
+        // - 705: `<tool_call>{"a":99,"b":2}</tool_call>` (semantic edit)
+        let decode_calls = AtomicUsize::new(0);
+        let decode = |ids: &[u32]| -> anyhow::Result<String> {
+            decode_calls.fetch_add(1, Ordering::Relaxed);
+            let mut out = String::new();
+            for &id in ids {
+                match id {
+                    700 => out.push_str(r#"<tool_call>{"b": 2, "a": 1}</tool_call>"#),
+                    701 => out.push_str(r#"<tool_call>{"a":1,"#),
+                    702 => out.push_str(r#""b":2}</tool_call>"#),
+                    703 => out.push_str(r#"<tool_call>{"b": 2, "#),
+                    704 => out.push_str(r#""a": 1}</tool_call>"#),
+                    705 => out.push_str(r#"<tool_call>{"a":99,"b":2}</tool_call>"#),
+                    _ => out.push_str("x "),
+                }
+            }
+            Ok(out)
+        };
+
+        // Turn 1: 140-token prompt ending in `<|im_start|>assistant\n` + 140-token
+        // reply ending with tool call token 700 and `<|im_end|>`.
+        let mut p1 = prompt(1, 137);
+        p1.extend_from_slice(&[901, 903, 904]);
+        let mut reply1: Vec<u32> = (500..638).collect();
+        reply1.push(700);
+        reply1.push(902);
+        serve_generating(&mut f, &p1, &reply1);
+        // Stored lineage has `p1` (140) + `reply1[..139]` (139) = 279 tokens;
+        // 64-token decode checkpoints sit at 139 + 64 = 203 and 139 + 128 = 267.
+        let lineage = [p1.clone(), reply1[..139].to_vec()].concat();
+        assert_eq!(positions_of(&f, 1), [139, 203, 267]);
+
+        // 1. Exact prefix hit: decoder MUST NOT be called (0 ns overhead).
+        let mut exact_next = lineage.clone();
+        exact_next.extend_from_slice(&[902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_exact = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &exact_next, &[], None, &decode)
+            .expect("exact acquire");
+        assert_eq!(acq_exact.reused, lineage.len());
+        assert_eq!(
+            acq_exact.divergence.map(|d| d.kind),
+            Some(DivergenceKind::ExactPrefix)
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::Relaxed),
+            0,
+            "decoder must never run on exact prefix hits"
+        );
+        drop(acq_exact.session);
+
+        // Rebuild turn 1 so its 64-token decode checkpoints [203, 267] are live.
+        serve_generating(&mut f, &p1, &reply1);
+
+        // 2. Canonical tool-call JSON drift at token 278 (`700` -> `[701, 702]`):
+        //    resumes at 64-token checkpoint 267, cuts back in place, and
+        //    classifies as ToolCallReformat.
+        let mut tool_drift = lineage[..278].to_vec();
+        tool_drift.extend_from_slice(&[701, 702, 902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_tool = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &tool_drift, &[], None, &decode)
+            .expect("tool drift acquire");
+        assert_eq!(acq_tool.reused, 267);
+        assert!(acq_tool.cut_back.is_some());
+        let div_tool = acq_tool.divergence.expect("tool divergence");
+        assert_eq!(div_tool.kind, DivergenceKind::ToolCallReformat);
+        assert_eq!(div_tool.exact_lcp, 278);
+        assert!(acq_tool.reused <= div_tool.safe_resume_limit);
+        assert!(decode_calls.load(Ordering::Relaxed) >= 2);
+        drop(acq_tool.session);
+
+        // Rebuild turn 1 lineage for pure BPE re-tokenization & semantic-edit tests.
+        serve_generating(&mut f, &p1, &reply1);
+
+        // 3. Pure BPE re-tokenization drift (`700` -> `[703, 704]`):
+        //    byte-identical decoded text -> RetokenizationDrift.
+        let mut bpe_drift = lineage[..278].to_vec();
+        bpe_drift.extend_from_slice(&[703, 704, 902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_bpe = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &bpe_drift, &[], None, &decode)
+            .expect("bpe drift acquire");
+        assert_eq!(acq_bpe.reused, 267);
+        assert!(acq_bpe.cut_back.is_some());
+        assert_eq!(
+            acq_bpe.divergence.map(|d| d.kind),
+            Some(DivergenceKind::RetokenizationDrift)
+        );
+        drop(acq_bpe.session);
+
+        // 4. Semantic edit (`700` -> `705`): classified as SemanticMismatch while
+        //    still strictly enforcing reused <= exact_lcp.
+        serve_generating(&mut f, &p1, &reply1);
+        let mut sem_edit = lineage[..278].to_vec();
+        sem_edit.extend_from_slice(&[705, 902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_sem = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &sem_edit, &[], None, &decode)
+            .expect("semantic edit acquire");
+        let div_sem = acq_sem.divergence.expect("semantic divergence");
+        assert_eq!(div_sem.kind, DivergenceKind::SemanticMismatch);
+        assert!(acq_sem.reused <= div_sem.safe_resume_limit);
+        drop(acq_sem.session);
+
+        // 5. Equal-LCP tie-breaking: when a shorter exact-prefix session and a
+        //    longer divergent session share the same LCP, the exact-prefix
+        //    session wins and skips calling `decode` altogether.
+        let mut f_tie = fixture("retok-tie", 8_000_000, None);
+        f_tie.store =
+            std::mem::replace(&mut f_tie.store, SessionStore::new(8_000_000, 16, 3))
+                .with_prefix_block_checkpoints(4)
+                .with_turn_markers(TurnMarkers {
+                    im_start: 901,
+                    im_end: 902,
+                    assistant: vec![903, 904],
+                });
+        let base = prompt(5, 100);
+        let mut longer_div = base.clone();
+        longer_div.extend(prompt(6, 40));
+        serve(&mut f_tie, &longer_div);
+        serve(&mut f_tie, &base);
+        let calls_before = decode_calls.load(Ordering::Relaxed);
+        let mut exact_ext = base.clone();
+        exact_ext.extend(prompt(7, 20));
+        let acq_tie = f_tie
+            .store
+            .acquire_with_decoder(&f_tie.ctx, &Model, &exact_ext, &[], None, &decode)
+            .expect("tie acquire");
+        assert_eq!(acq_tie.reused, base.len());
+        assert_eq!(
+            acq_tie.divergence.map(|d| d.kind),
+            Some(DivergenceKind::ExactPrefix)
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::Relaxed),
+            calls_before,
+            "exact-prefix tie winner must not invoke decoder"
+        );
+        drop(acq_tie.session);
+
+        // 6. Unrelated prompt (`lcp == 0`): skips `classify_prefix_divergence`
+        //    entirely (no decoder call and `divergence == None`).
+        let calls_before = decode_calls.load(Ordering::Relaxed);
+        let unrelated = prompt(99, 60);
+        let acq_miss = f_tie
+            .store
+            .acquire_with_decoder(&f_tie.ctx, &Model, &unrelated, &[], None, &decode)
+            .expect("unrelated acquire");
+        assert_eq!(acq_miss.reused, 0);
+        assert!(acq_miss.divergence.is_none());
+        assert_eq!(
+            decode_calls.load(Ordering::Relaxed),
+            calls_before,
+            "lcp == 0 cold miss must never invoke decoder"
+        );
     }
 }

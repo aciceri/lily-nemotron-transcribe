@@ -73,6 +73,22 @@ pub enum MoeTile {
 }
 
 impl MoeTile {
+    /// Refine the grouped tile only after selecting the activation format.
+    /// Q8 switches to BF16 by default on the ordinary 64-row route.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_grouped_int8(
+        self,
+        rows: usize,
+        fused: bool,
+        bits: [usize; 3],
+    ) -> Self {
+        if self == Self::T32Sg4 && rows >= 1024 && fused && bits == [8; 3] {
+            Self::T64Sg4
+        } else {
+            self
+        }
+    }
+
     /// Row-tile height T — the block map's granularity.
     pub fn rows(self) -> usize {
         match self {
@@ -115,6 +131,22 @@ impl MoeTile {
         match self {
             Self::T32Sg4 => "gemm_q8_nt_nax_i8_grouped_t32x4",
             Self::T64Sg4 => "gemm_q8_nt_nax_i8_grouped_t64x4",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nax_i8_gu_kernel(self) -> &'static str {
+        match self {
+            Self::T32Sg4 => "gemm_q4_nt_nax_i8_grouped_gu_t32x4",
+            Self::T64Sg4 => "gemm_q4_nt_nax_i8_grouped_gu_t64x4",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nax_i8_q8_gu_kernel(self) -> &'static str {
+        match self {
+            Self::T32Sg4 => "gemm_q8_nt_nax_i8_grouped_gu_t32x4",
+            Self::T64Sg4 => "gemm_q8_nt_nax_i8_grouped_gu_t64x4",
         }
     }
 
@@ -288,7 +320,7 @@ pub fn gemv_quant(
     #[cfg(target_os = "linux")]
     {
         if w.bits == 4 {
-            return gemv_q4_rows(ctx, pass, w, x, y, n, k, None);
+            return gemv_q4_rows(ctx, pass, w, x, y, None);
         }
         if q8_r4_i8_ok(ctx, w) {
             let fn_name = match (k == 512, y.dtype()) {
@@ -391,10 +423,9 @@ fn gemv_q4_rows(
     w: &QuantWeights,
     x: &Tensor,
     y: &Tensor,
-    n: usize,
-    k: usize,
     indirect: Option<&Tensor>,
 ) -> Result<()> {
+    let (n, k) = (w.out_features(), w.in_features());
     let (lanes_log2, rows) = rows_layout(w);
     let i8 = q4_i8_enabled(ctx);
     let fn_name = match (i8, y.dtype(), rows) {
@@ -467,7 +498,7 @@ pub fn gemv_quant_indirect(
     ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
     ensure!(y.numel() == n, "y numel {} != N {n}", y.numel());
     if w.bits == 4 {
-        return gemv_q4_rows(ctx, pass, w, x, y, n, k, Some(indirect));
+        return gemv_q4_rows(ctx, pass, w, x, y, Some(indirect));
     }
     let use_r1_i8 = q8_r1_i8_ok(ctx, w);
     let fn_name = match (use_r1_i8, y.dtype()) {
@@ -699,7 +730,7 @@ fn q8_r1_sg() -> usize {
 fn q8_r1_sg_for(ctx: &MetalContext, rows: usize) -> usize {
     static SMALL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     static LMHEAD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
     let sg = if rows >= 65_536
         && let Some(sg) =
             *LMHEAD.get_or_init(|| parse_q8_r1_sg_env("LILY_Q8_R1_LMHEAD_SG"))
@@ -1842,19 +1873,25 @@ type BufferBinding<'a> = (&'a crate::metal::GpuBuffer, usize);
 const I8_QUANT_GRID_Y_STRIDE: usize = 32_768;
 
 /// Splits a packed INT8-activation buffer (`>= s * k * 5 / 4` bytes) into its
-/// `(aq, meta)` GPU bindings: `s * k` bytes of `MAT_I8_G32` codes followed by
-/// `s * (k / 32) * 8` bytes of `vec2(sx, xsum)` metadata.
+/// `(aq, meta)` GPU bindings for any `k` divisible by 32: `s * k` bytes of
+/// `MAT_I8_G32` codes followed by `s * (k / 32) * 8` bytes of `vec2(sx, xsum)`
+/// metadata.
 #[cfg(target_os = "linux")]
-fn i8_g32_bindings(
+fn i8_g32_bindings_g32(
     packed: &Tensor,
     s: usize,
     k: usize,
 ) -> Result<(BufferBinding<'_>, BufferBinding<'_>)> {
-    ensure!(k.is_multiple_of(64), "INT8 g32 activations require K % 64 == 0 (got {k})");
+    ensure!(
+        k > 0 && k.is_multiple_of(32),
+        "INT8 g32 activations require K > 0 and K % 32 == 0 (got {k})"
+    );
     let aq_bytes =
         s.checked_mul(k).ok_or_else(|| anyhow::anyhow!("aq_bytes overflow"))?;
     let meta_bytes = (aq_bytes / 32) * 8;
-    let total = aq_bytes + meta_bytes;
+    let total = aq_bytes
+        .checked_add(meta_bytes)
+        .ok_or_else(|| anyhow::anyhow!("INT8 g32 buffer size overflow"))?;
     ensure!(
         packed.byte_len() >= total,
         "INT8 g32 buffer holds {} bytes, needs {total} for [{s}, {k}]",
@@ -1863,6 +1900,18 @@ fn i8_g32_bindings(
     let (buf, off) = packed.binding();
     ensure!(off.is_multiple_of(8), "INT8 g32 buffer offset {off} not 8-byte aligned");
     Ok(((buf, off), (buf, off + aq_bytes)))
+}
+
+/// Splits a packed INT8-activation buffer (`>= s * k * 5 / 4` bytes) into its
+/// `(aq, meta)` GPU bindings for 64-K-stepped grouped GEMM inputs.
+#[cfg(target_os = "linux")]
+fn i8_g32_bindings(
+    packed: &Tensor,
+    s: usize,
+    k: usize,
+) -> Result<(BufferBinding<'_>, BufferBinding<'_>)> {
+    ensure!(k.is_multiple_of(64), "INT8 g32 activations require K % 64 == 0 (got {k})");
+    i8_g32_bindings_g32(packed, s, k)
 }
 
 #[cfg(target_os = "linux")]
@@ -2062,6 +2111,127 @@ pub fn gemm_quant_grouped_i8_nt(
     )
 }
 
+/// Whether the fused grouped INT8 Gate+Up + BF16-rounded SiLU*up + direct
+/// `MAT_I8_G32` quantization path (`gemm_q{4,8}_nt_nax_i8_grouped_gu_t*`) is
+/// enabled. Defaults ON; set `LILY_INT8_MOE_GU_FUSE=0` to fall back to
+/// separate Gate/Up grouped GEMMs + `silu_mul_quant_i8_g32`.
+#[cfg(target_os = "linux")]
+pub fn grouped_i8_gu_fused_enabled() -> bool {
+    crate::env_tuning::knobs().int8_moe_gu_fuse
+}
+
+/// Paired Gate+Up block-mapped grouped Q4/Q8 affine INT8 GEMM
+/// (`SINT8 x UINT8 -> SINT32`) with fused RNE BF16 rounding, `SiLU(gate) * up`,
+/// and direct `MAT_I8_G32` quantization into `out_packed` (`>= s * n * 5 / 4`
+/// bytes) for the Down grouped GEMM.
+///
+/// Consumes the standard 64-column `blocks` map built by `moe_build_blocks`,
+/// splitting each 64-column entry into two 32-column G32 workgroups via
+/// `groups = (n_blocks * 2, 1, 1)` (`threadgroup = (128, 1, 1)`, 4 subgroups),
+/// supporting any intermediate width `n % 32 == 0` with identical `bits` and
+/// `group_size` across `gate_w` and `up_w`. Output bytes (`aq` and `(sx, qsum)`
+/// metadata) match unfused `gemm_quant_grouped_i8_nt(gate)` +
+/// `gemm_quant_grouped_i8_nt(up)` + `silu_mul_quant_i8_g32` bit for bit.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_quant_grouped_gu_i8_nt(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a_packed: &Tensor,
+    s: usize,
+    gate_w: &QuantWeights,
+    up_w: &QuantWeights,
+    out_packed: &Tensor,
+    n: usize,
+    blocks: &Tensor,
+    n_blocks: usize,
+    tile: MoeTile,
+) -> Result<()> {
+    let (w_rows_g, k_g) = check_quant(gate_w)?;
+    let (w_rows_u, k_u) = check_quant(up_w)?;
+    ensure!(
+        ctx.matrix16_int8(),
+        "fused grouped INT8 Gate+Up GEMM requires 16x16x16 INT8/UINT8 cooperative matrices"
+    );
+    ensure!(
+        matches!(gate_w.bits, 4 | 8) && up_w.bits == gate_w.bits,
+        "fused grouped INT8 Gate+Up GEMM needs matching 4- or 8-bit gate/up weights (got {}/{})",
+        gate_w.bits,
+        up_w.bits
+    );
+    ensure!(
+        gate_w.group_size >= 64
+            && gate_w.group_size.is_power_of_two()
+            && up_w.group_size == gate_w.group_size,
+        "fused grouped INT8 Gate+Up GEMM needs matching power-of-two group_size >= 64 (got {}/{})",
+        gate_w.group_size,
+        up_w.group_size
+    );
+    ensure!(
+        k_g == k_u && k_g.is_multiple_of(64),
+        "fused grouped INT8 Gate+Up GEMM needs matching K % 64 == 0 (got {k_g}/{k_u})"
+    );
+    ensure!(
+        n > 0 && n.is_multiple_of(32),
+        "fused grouped INT8 Gate+Up GEMM needs N % 32 == 0 (got {n})"
+    );
+    ensure!(
+        w_rows_g == w_rows_u && w_rows_g.is_multiple_of(n),
+        "fused grouped INT8 Gate+Up GEMM weight rows {w_rows_g}/{w_rows_u} not a matching multiple of N {n}"
+    );
+    ensure!(blocks.dtype() == DType::U32, "block map must be U32");
+    let block_words =
+        n_blocks.checked_mul(4).ok_or_else(|| anyhow::anyhow!("n_blocks overflow"))?;
+    ensure!(blocks.numel() >= block_words && n_blocks > 0, "bad block map");
+    let groups_x = n_blocks
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("fused Gate+Up grid overflow"))?;
+    if s == 0 {
+        return Ok(());
+    }
+    let (in_aq, in_meta) = i8_g32_bindings(a_packed, s, k_g)?;
+    let (out_aq, out_meta) = i8_g32_bindings_g32(out_packed, s, n)?;
+    crate::kernels::ensure_disjoint(
+        a_packed,
+        out_packed,
+        "grouped i8 gu input/output",
+    )?;
+    crate::kernels::ensure_disjoint_quant(
+        gate_w,
+        out_packed,
+        "grouped i8 gu gate/output",
+    )?;
+    crate::kernels::ensure_disjoint_quant(up_w, out_packed, "grouped i8 gu up/output")?;
+    crate::kernels::ensure_disjoint(blocks, out_packed, "grouped i8 gu blocks/output")?;
+    let kernel = if gate_w.bits == 4 {
+        tile.nax_i8_gu_kernel()
+    } else {
+        tile.nax_i8_q8_gu_kernel()
+    };
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            gate_w.codes.binding(),
+            gate_w.scales.binding(),
+            gate_w.biases.binding(),
+            up_w.codes.binding(),
+            up_w.scales.binding(),
+            up_w.biases.binding(),
+            in_aq,
+            in_meta,
+            out_aq,
+            out_meta,
+            blocks.binding(),
+        ],
+        &[&u32_bytes(k_g), &u32_bytes(n), &u32_bytes(gate_w.group_size)],
+        Grid::Threadgroups {
+            groups: (groups_x, 1, 1),
+            threadgroup: (32 * tile.simdgroups(), 1, 1),
+        },
+    )
+}
+
 /// Minimum scratch bytes required by [`quant_bf16_to_i8_g32_b_qs`],
 /// [`gemm_quant_i8_nt`], and [`gemm_quant_i8_sets`] for `[m, k]` activations.
 #[cfg(target_os = "linux")]
@@ -2194,16 +2364,9 @@ pub fn quant_bf16_to_i8_g64_b_qs<'a>(
 /// 4 MMAs per 64-K step before a single FP32 rescale). Defaults ON (`true`);
 /// set `LILY_AFFINE_I8_G64=0` to force per-32 activation quantization for A/B.
 #[cfg(target_os = "linux")]
+#[inline]
 pub fn affine_i8_g64_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LILY_AFFINE_I8_G64").ok().is_none_or(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
-    })
+    crate::env_tuning::knobs().affine_i8_g64
 }
 
 /// Whether the direct 2x INT8 NAX affine Q4/Q8 dense prefill GEMM
@@ -2310,11 +2473,17 @@ pub fn gemm_quant_i8_sets_prequantized(
         );
         crate::kernels::ensure_disjoint(scratch, c, "affine i8 scratch/output")?;
         crate::kernels::ensure_disjoint_quant(w, c, "affine i8 weight/output")?;
-        let kernel = match (w.bits, use_g64) {
-            (8, true) => "gemm_q8_nt_nax_i8_g64_m128",
-            (8, false) => "gemm_q8_nt_nax_i8_m128",
-            (_, true) => "gemm_q4_nt_nax_i8_g64_m128",
-            (_, false) => "gemm_q4_nt_nax_i8_m128",
+        let full_tile = w.bits == 8
+            && use_g64
+            && m.is_multiple_of(128)
+            && n.is_multiple_of(64)
+            && c.binding().1.is_multiple_of(4);
+        let kernel = match (w.bits, use_g64, full_tile) {
+            (8, true, true) => "gemm_q8_nt_nax_i8_g64_m128_full",
+            (8, true, false) => "gemm_q8_nt_nax_i8_g64_m128",
+            (8, false, _) => "gemm_q8_nt_nax_i8_m128",
+            (_, true, _) => "gemm_q4_nt_nax_i8_g64_m128",
+            (_, false, _) => "gemm_q4_nt_nax_i8_m128",
         };
         let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
         pass.dispatch_at(
@@ -2336,6 +2505,43 @@ pub fn gemm_quant_i8_sets_prequantized(
         )?;
     }
     Ok(())
+}
+
+/// Test-only helper to dispatch a specific Q8 g64 dense kernel variant by name
+/// against prequantized activations in `scratch`.
+#[cfg(all(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q8_g64_prequantized_named(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    scratch: &Tensor,
+    m: usize,
+    k: usize,
+    w: &QuantWeights,
+    c: &Tensor,
+    kernel: &'static str,
+) -> Result<()> {
+    let (n, wk) = check_quant(w)?;
+    ensure!(wk == k, "weight K {wk} != {k}");
+    let (aq_b, sx_b, qs_b) = i8_b_qs_g64_bindings(scratch, m, k)?;
+    let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[
+            aq_b,
+            sx_b,
+            qs_b,
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            c.binding(),
+        ],
+        &[&u32_bytes(m), &u32_bytes(n), &u32_bytes(k), &u32_bytes(w.group_size)],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(64), m.div_ceil(128), 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
 }
 
 /// Direct 2x INT8 NAX dense affine Q4/Q8 prefill GEMM across one or more

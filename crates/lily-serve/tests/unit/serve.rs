@@ -171,6 +171,11 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
     assert!(check(Nvfp4, true, Some(GB), Some(1)).is_ok());
     assert!(check(Bf16, true, None, None).is_err());
     assert!(check(Q8, true, None, Some(2)).is_err());
+    // Qwen4 supplies its own cache floor even when experts stream. Passing
+    // --cache-bytes must not opt out of its KV and batch restrictions.
+    assert!(check_memory_options(Q8, true, Some(GB), Some(1), Some(GB)).is_ok());
+    assert!(check_memory_options(Q8, true, Some(GB), Some(2), Some(GB)).is_err());
+    assert!(check_memory_options(Bf16, true, Some(GB), Some(1), Some(GB)).is_err());
     // The resident model.
     assert!(check(Q8, false, Some(700 << 20), Some(4)).is_ok());
     assert!(check(Bf16, false, None, Some(4)).is_ok());
@@ -184,15 +189,20 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
 
 #[test]
 fn effective_context_takes_the_smallest_of_flag_kernel_and_checkpoint() {
-    use lily::kernels::attention::MAX_SEQ;
-    let limit = effective_max_seq::<lily::graph_ir::GraphModel>;
+    use lily::graph_ir::GraphModel;
+    let limit = effective_max_seq::<GraphModel>;
+    // Glimmer supports 1M tokens. GraphModel advertises that ceiling and
+    // reports the tighter window of a loaded checkpoint separately.
+    const GRAPH_LIMIT: usize = 1 << 20;
+    assert_eq!(GraphModel::KERNEL_CONTEXT, GRAPH_LIMIT);
     assert_eq!(limit(131_072, 262_144), 131_072);
-    assert_eq!(limit(300_000, 262_144), MAX_SEQ.min(262_144));
+    assert_eq!(limit(300_000, 262_144), 262_144);
     assert_eq!(limit(131_072, 65_536), 65_536);
-    assert_eq!(limit(usize::MAX, 1 << 20), MAX_SEQ.min(1 << 20));
+    assert_eq!(limit(usize::MAX, GRAPH_LIMIT), GRAPH_LIMIT);
+    assert_eq!(limit(usize::MAX, GRAPH_LIMIT + 1), GRAPH_LIMIT);
     // An undeclared window (0) only leaves the kernel limit.
     assert_eq!(limit(131_072, 0), 131_072);
-    assert_eq!(limit(usize::MAX, 0), MAX_SEQ);
+    assert_eq!(limit(usize::MAX, 0), GRAPH_LIMIT);
 }
 
 #[test]
@@ -1597,4 +1607,141 @@ fn the_user_turn_opener_follows_the_template() {
     let inkling = tokenizer(&["<|message_system|>", "<|message_user|>"]);
     assert_eq!(user_turn_opener(&inkling), [11]);
     assert!(user_turn_opener(&tokenizer(&["<|other|>"])).is_empty());
+}
+
+#[test]
+fn decode_checkpoint_interval_uses_64_token_blocks_by_default_and_honors_explicit_cli()
+{
+    use dashboard::settings::FlagValue;
+
+    let make_opts = |tokens: usize, flag: Option<FlagValue>| ServeOptions {
+        bind: "127.0.0.1:8000".to_owned(),
+        max_seq: 4096,
+        cache_bytes: None,
+        kv_format: None,
+        cached_states: None,
+        max_sessions: 4,
+        ngram_storage: NgramStorage::Paged,
+        ngram_checkpoint: None,
+        ngram_preload: false,
+        ngram_lock: false,
+        mtp_drafts: None,
+        dflash2: None,
+        loop_sidecar: None,
+        repack_q8: false,
+        repack_q4k: false,
+        lora: None,
+        memory_limit: None,
+        vision: VisionMode::Off,
+        mmproj: None,
+        image_max_pixels: 0,
+        image_min_pixels: 0,
+        disk_cache_dir: None,
+        disk_cache_bytes: 0,
+        disk_cache_ttl_secs: 0,
+        durable_min_tokens: 0,
+        decode_checkpoint_tokens: tokens,
+        checkpoints_per_session: CHECKPOINTS_PER_SESSION,
+        thinking: false,
+        reasoning_effort: None,
+        thinking_controls: api::ThinkingDefaults::default(),
+        thinking_texts: None,
+        queue: 4,
+        max_batch: None,
+        sampling: SamplingOverrides::default(),
+        idle_unload_secs: 0,
+        pin_weights: pin::PinMode::Off,
+        pin_hold_secs: 0,
+        inject_metal_fault: None,
+        flags: flag.into_iter().collect(),
+        stats_db: None,
+        machine_stats: machine::MachineStats::Off,
+        api_key: None,
+    };
+
+    // A native expert reserve always covers three prompt checkpoints,
+    // but the store may keep fewer and never adds decode snapshots there.
+    for prompt in [1, CHECKPOINTS_PER_SESSION] {
+        let mut opts = make_opts(2048, None);
+        opts.checkpoints_per_session = prompt;
+        assert_eq!(
+            checkpoint_plan(&opts, false),
+            (prompt + DECODE_CHECKPOINTS_PER_SESSION, Some(disk::PREFIX_BLOCK_TOKENS))
+        );
+        assert_eq!(checkpoint_plan(&opts, true), (prompt, None));
+        opts.decode_checkpoint_tokens = 0;
+        assert_eq!(checkpoint_plan(&opts, false), (prompt, None));
+        assert_eq!(checkpoint_plan(&opts, true), (prompt, None));
+    }
+
+    // Disabled when 0.
+    assert_eq!(decode_checkpoint_interval(&make_opts(0, None)), None);
+
+    // Default CLI value (not explicitly given) enables 64-token prefix blocks.
+    let default_flag = FlagValue {
+        name: "decode_checkpoint_tokens".to_owned(),
+        given: None,
+        default: Some("2048".to_owned()),
+    };
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(2048, Some(default_flag))),
+        Some(disk::PREFIX_BLOCK_TOKENS)
+    );
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(2048, None)),
+        Some(disk::PREFIX_BLOCK_TOKENS)
+    );
+
+    // Explicit CLI flag (even if set to 2048 or a custom value) is preserved.
+    let explicit_2048 = FlagValue {
+        name: "decode_checkpoint_tokens".to_owned(),
+        given: Some("2048".to_owned()),
+        default: Some("2048".to_owned()),
+    };
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(2048, Some(explicit_2048))),
+        Some(2048)
+    );
+    let explicit_512 = FlagValue {
+        name: "decode_checkpoint_tokens".to_owned(),
+        given: Some("512".to_owned()),
+        default: Some("2048".to_owned()),
+    };
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(512, Some(explicit_512))),
+        Some(512)
+    );
+}
+
+#[test]
+fn dashboard_decode_checkpoint_default_shows_prefix_block_size_when_omitted() {
+    use dashboard::contract::{SettingSource, SettingValue};
+    use dashboard::settings::FlagValue;
+
+    let row = |given: Option<&str>| {
+        let flags = [FlagValue {
+            name: "decode_checkpoint_tokens".to_owned(),
+            given: given.map(str::to_owned),
+            default: Some("2048".to_owned()),
+        }];
+        let mut listing = dashboard::settings::build(&flags, &[]);
+        apply_decode_checkpoint_default(&mut listing);
+        listing
+            .into_iter()
+            .find(|s| s.name == "decode_checkpoint_tokens")
+            .expect("decode_checkpoint_tokens")
+    };
+
+    let omitted = row(None);
+    let expected = Some(SettingValue::Int(disk::PREFIX_BLOCK_TOKENS as u64));
+    assert_eq!(omitted.default, expected);
+    assert_eq!(omitted.flag_value, None);
+    assert_eq!(omitted.value, expected);
+    assert_eq!(omitted.source, SettingSource::Default);
+
+    let explicit = row(Some("512"));
+    assert_eq!(explicit.default, expected);
+    assert_eq!(explicit.flag_value, Some(SettingValue::Int(512)));
+    assert_eq!(explicit.value, Some(SettingValue::Int(512)));
+    assert_eq!(explicit.source, SettingSource::Flag);
 }

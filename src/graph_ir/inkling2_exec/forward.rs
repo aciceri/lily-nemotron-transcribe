@@ -403,7 +403,7 @@ impl Inkling2GraphExec {
         let runs: Vec<ExecRun<'_>> = states
             .iter()
             .enumerate()
-            .map(|(i, st)| ExecRun { state: &**st, offset: i, len: 1 })
+            .map(|(i, st)| ExecRun { state: st, offset: i, len: 1 })
             .collect();
         let exec_layout = ExecLayout { runs, total_len: n, sessions: true };
         let pass =
@@ -478,6 +478,17 @@ impl Inkling2GraphExec {
             self.dspark.as_ref().map_or(&[], |d| d.cfg.target_layers.as_slice());
 
         let gated = self.expert_cache.is_some();
+        // Keep deferred reads inside a single borrowed pass. An owned
+        // encoder can split at visit boundaries. Scratch from another
+        // load may lack disjoint views, so fall back for the whole pass.
+        let defer_routes = rows == 1
+            && !fp.is_owned()
+            && self.decode_delays.len() == self.schedule.len()
+            && route_views_match(
+                &sc.decode_routes,
+                self.schedule.len(),
+                self.cfg.n_expert_used,
+            );
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
             let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];
@@ -2320,13 +2331,13 @@ impl Inkling2GraphExec {
                 rows,
             )?;
             cp.memory_barrier()?;
+            let (route_ids, delay) = if defer_routes {
+                (&sc.decode_routes[visit_idx], self.decode_delays[visit_idx])
+            } else {
+                (&sc.exp_ids, 0)
+            };
             if fused_router_bucket {
-                let gx_down =
-                    if matches!(layer.down_exps.ty, GgmlType::Nvfp4 | GgmlType::Q8_0) {
-                        h.div_ceil(32)
-                    } else {
-                        h.div_ceil(64)
-                    };
+                let gx_down = ik::down_m4_groups(layer.down_exps.ty, h);
                 ik::router_bucket_ex(
                     ctx,
                     cp,
@@ -2350,7 +2361,7 @@ impl Inkling2GraphExec {
                     cp,
                     &sc.router_logits,
                     layer.exp_probs_b.as_ref(),
-                    &sc.exp_ids,
+                    route_ids,
                     &sc.exp_w,
                     rows,
                     self.cfg.n_expert,
@@ -2362,10 +2373,12 @@ impl Inkling2GraphExec {
                     && layer.slot_of.is_some()
                 {
                     let link = cache.link();
-                    let seq = link.enqueue(ip, &sc.exp_ids, rows_k);
+                    let seq = link.enqueue_after(ip, route_ids, rows_k, delay);
                     cp.on_abandon(link.canceller(seq));
-                    cp.signal_event(&link.routed, seq)?;
-                    cp.wait_event(&link.ready, seq)?;
+                    if delay == 0 {
+                        cp.signal_event(&link.routed, seq)?;
+                        cp.wait_event(&link.ready, seq)?;
+                    }
                 }
             }
 
@@ -2406,7 +2419,7 @@ impl Inkling2GraphExec {
                         ik::moe_remap_slots_scales(
                             ctx,
                             cp,
-                            &sc.exp_ids,
+                            route_ids,
                             slot_of,
                             layer.gate_up_scale.as_ref(),
                             layer.down_scale.as_ref(),

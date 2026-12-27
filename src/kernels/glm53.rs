@@ -953,12 +953,12 @@ pub fn repack_q4_k_nax_tile_cpu(
                             crate::gguf::q4_k_scale_min(j, &raw[b + 4..b + 16]);
                         de[c] = f16(raw, b) * f32::from(sc);
                         me[c] = f16(raw, b + 2) * f32::from(mn);
-                        for h in 0..2usize {
+                        for (h, packed) in word.iter_mut().enumerate() {
                             let l0 = lane_row + h * 16;
                             let n_lo = (raw[b + qoff + l0] >> shift) & 15;
                             let n_hi = (raw[b + qoff + l0 + 1] >> shift) & 15;
-                            word[h] |= u32::from(n_lo) << ((c >> 1) * 8 + (c & 1) * 4);
-                            word[h] |=
+                            *packed |= u32::from(n_lo) << ((c >> 1) * 8 + (c & 1) * 4);
+                            *packed |=
                                 u32::from(n_hi) << (16 + (c >> 1) * 8 + (c & 1) * 4);
                         }
                     }
@@ -2004,6 +2004,18 @@ fn gemv_cmat_quant_sets(
     m: usize,
     l: GemvLayout,
 ) -> Result<()> {
+    check_cmat_quant_sets(ctx, ty, sets, x, m, l)?;
+    gemv_cmat_quant_group(ctx, pass, cmat_quant_kernel(ty)?, sets, x, m, l)
+}
+
+fn check_cmat_quant_sets(
+    ctx: &MetalContext,
+    ty: GgmlType,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
     ensure!(ctx.matrix_units(), "cmat_quant requires matrix units");
     ensure!(
         ctx.max_workgroup_invocations() >= 128,
@@ -2077,7 +2089,184 @@ fn gemv_cmat_quant_sets(
             .ok_or_else(|| anyhow::anyhow!("cmat_quant output size overflow"))?;
         ensure!(y.numel() >= min_y, "cmat_quant output of {}", y.numel());
     }
-    gemv_cmat_quant_group(ctx, pass, cmat_quant_kernel(ty)?, sets, x, m, l)
+    Ok(())
+}
+
+/// The ordinary Glimmer Q/K/V/gate group splits into a direct Q/gate
+/// dispatch and two scalar K/V dispatches of just 32 subgroups each at
+/// m = 16. Tile both scalar projections over activation pairs in one grid.
+/// Only Q and gate use the optional BF16 scratch. K and V always read x.
+/// Vulkan device setup guarantees a fixed 32-lane subgroup for each
+/// workgroup here. The 512 independent subgroups reread weights more
+/// often but avoid splitting the dot products or using extra scratch.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_tiled_q4_k_kv(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    q_gate_scratch: Option<&Tensor>,
+) -> Result<bool> {
+    let &[q, (k, ky), (v, vy), gate] = sets else { return Ok(false) };
+    let cols = q.0.cols;
+    if m != 16
+        || !g16_wide_enabled()
+        || gate.0.cols != cols
+        || gate.0.rows != q.0.rows
+        || ![q.0, gate.0]
+            .iter()
+            .all(|w| cmat_quant_path(ctx, w, x, m) == Some(CmatQuantPath::Q4KLegacy))
+        || ![k, v].iter().all(|w| {
+            w.rows == 256
+                && w.cols == cols
+                && w.ty == GgmlType::Q4K
+                && w.layout == QWeightLayout::RowMajor
+                && w.row_bytes == q.0.row_bytes
+                && w.t.binding().1.is_multiple_of(4)
+                && cmat_quant_fits_u16(w)
+        })
+    {
+        return Ok(false);
+    }
+    let layout = GemvLayout { x_group: q.0.rows, x_row_stride: cols, y_row_stride: 0 };
+    check_cmat_quant_sets(ctx, GgmlType::Q4K, sets, x, m, layout)?;
+    let kv = ctx.pipeline("g16_gemv_q4_k_kv_r2_m2", SOURCE, MslVersion::V3_1)?;
+    let wide = [q, gate];
+    let packed = match q_gate_scratch {
+        Some(s) => try_packed_q4_k_verify(ctx, pass, &wide, x, s, m)?,
+        None => false,
+    };
+    if !packed {
+        let direct = cmat_quant_kernel(GgmlType::Q4K)?;
+        gemv_cmat_quant_group(ctx, pass, direct, &wide, x, m, layout)?;
+    }
+    pass.dispatch_at(
+        &kv,
+        &[x.binding(), k.t.binding(), v.t.binding(), ky.binding(), vy.binding()],
+        &[&u32_bytes(cols)],
+        Grid::Threadgroups { groups: (256 / 8, m / 2, 2), threadgroup: (32, 1, 1) },
+    )?;
+    Ok(true)
+}
+
+/// Both Glimmer tree heads project the base weight without a LoRA pass.
+/// Leave the output barrier to the caller so the assistant can still
+/// schedule its independent hidden projection alongside these logits.
+#[cfg(target_os = "linux")]
+pub(crate) fn glimmer_tree_head(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    weight: &QWeight,
+    x: &Tensor,
+    logits: &Tensor,
+    m: usize,
+    scratch: Option<&Tensor>,
+) -> Result<()> {
+    let sets = [(weight, logits)];
+    if let Some(s) = scratch
+        && try_packed_q4_k_verify(ctx, pass, &sets, x, s, m)?
+    {
+        return Ok(());
+    }
+    GemvMode::WideVerify.sets_chunked(ctx, pass, &sets, x, m)
+}
+
+/// ContextCopy and packed linear verification bypass the tree executor,
+/// but their wide projections have exactly the same reduction. Never use
+/// the packed BF16 operand in Standard mode, where raw K-quant kernels can
+/// keep more weight precision. The caller owns LoRA and output ordering.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_glimmer_verify(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[GemvSet<'_>],
+    x: &Tensor,
+    scratch: &Tensor,
+    m: usize,
+    mode: GemvMode,
+) -> Result<bool> {
+    if mode != GemvMode::WideVerify
+        || !(GEMV_MAX_ROWS_WIDE + 1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+    {
+        return Ok(false);
+    }
+    let knobs = crate::env_tuning::knobs();
+    let packed = knobs.glimmer_pack_verify.then_some(scratch);
+    if knobs.glimmer_tile_kv && try_tiled_q4_k_kv(ctx, pass, sets, x, m, packed)? {
+        return Ok(true);
+    }
+    Ok(knobs.glimmer_pack_verify
+        && try_packed_q4_k_verify(ctx, pass, sets, x, scratch, m)?)
+}
+
+/// The linear target head shares the wide tree projection. Preserve
+/// the original direct path for Standard mode and narrow groups.
+pub(crate) fn glimmer_head(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    head: GemvSet<'_>,
+    x: &Tensor,
+    scratch: &Tensor,
+    m: usize,
+    mode: GemvMode,
+) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = scratch;
+    #[cfg(target_os = "linux")]
+    if mode == GemvMode::WideVerify
+        && (GEMV_MAX_ROWS_WIDE + 1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+    {
+        let packed = crate::env_tuning::knobs().glimmer_pack_verify.then_some(scratch);
+        return glimmer_tree_head(ctx, pass, head.0, x, head.1, m, packed);
+    }
+    mode.sets_chunked(ctx, pass, &[head], x, m)
+}
+
+/// Pack the same BF16 matrix operand once for all output tiles of a wide
+/// Glimmer verify projection. Leave narrow rows, mixed layouts and non-Q4_K
+/// weights on their existing paths, including the exact F32 scalar reduction.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_packed_q4_k_verify(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    scratch: &Tensor,
+    m: usize,
+) -> Result<bool> {
+    let Some(&(first, _)) = sets.first() else { return Ok(false) };
+    let k = first.cols;
+    if !(GEMV_MAX_ROWS_WIDE + 1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        || k > 64 * u16::MAX as usize
+        || scratch.dtype() != DType::BF16
+        || !aligned_offset(scratch, 16)
+        || scratch.numel() < 16 * k
+        || !sets.iter().all(|(w, _)| {
+            w.cols == k
+                && cmat_quant_path(ctx, w, x, m) == Some(CmatQuantPath::Q4KLegacy)
+        })
+    {
+        return Ok(false);
+    }
+    let layout = GemvLayout {
+        x_group: sets.iter().map(|(w, _)| w.rows).max().unwrap_or(1),
+        x_row_stride: k,
+        y_row_stride: 0,
+    };
+    check_cmat_quant_sets(ctx, GgmlType::Q4K, sets, x, m, layout)?;
+    let pack = ctx.pipeline("glm53_cmat_pack_a", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pack,
+        &[x.binding(), scratch.binding()],
+        &[&u32_bytes(k), &u32_bytes(m)],
+        Grid::Threadgroups { groups: (k / 64, 1, 1), threadgroup: (128, 1, 1) },
+    )?;
+    pass.level_barrier(&[scratch])?;
+    let kernel =
+        CmatKernel { name: "glm53_cmat_q4_k_bx_n16_sk4", rows_per_wg: 16, tg: 128 };
+    gemv_cmat_quant_group(ctx, pass, kernel, sets, scratch, m, layout)?;
+    Ok(true)
 }
 
 /// Direct-load cooperative-matrix `Q4_K` GEMV/small-batch GEMM for `m` in
@@ -2930,7 +3119,6 @@ pub(crate) fn cmat_quant_path(
 
 fn cmat_quant_partition<'a>(
     ctx: &MetalContext,
-    w0: &QWeight,
     sets: &[GemvSet<'a>],
     x: &Tensor,
     m: usize,
@@ -2953,6 +3141,7 @@ fn cmat_quant_partition<'a>(
     {
         return None;
     }
+    let w0 = sets.first()?.0;
     let (ty, block_vals, block_bytes, min_rows) = match w0.ty {
         GgmlType::Q4K if cmat_q4_k_dispatch_enabled() => {
             (GgmlType::Q4K, 256usize, 144usize, CMAT_Q4K_DISPATCH_MIN_ROWS)
@@ -3456,7 +3645,7 @@ fn gemv_dispatch(
     // Partitioning eligible vs ineligible weights ensures every weight runs
     // the exact same kernel and precision whether grouped or alone.
     if let Some(CmatQuantSplit { ty, eligible, rest }) =
-        cmat_quant_partition(ctx, w0, sets, x, m, l, max_rows, mode)
+        cmat_quant_partition(ctx, sets, x, m, l, max_rows, mode)
     {
         gemv_cmat_quant_sets(ctx, pass, ty, &eligible, x, m, l)?;
         if !rest.is_empty() {
@@ -4358,7 +4547,7 @@ fn gemm_any(
         w.cols
     );
     ensure!(
-        l.ldx % 4 == 0 && l.x_batch % 4 == 0,
+        l.ldx.is_multiple_of(4) && l.x_batch.is_multiple_of(4),
         "GEMM activations must be 16-byte aligned"
     );
     ensure!((l.batches - 1) * l.w_batch + n <= w.rows, "GEMM weight rows");
@@ -6075,7 +6264,8 @@ pub fn indexer_pool_update(
     // As ds4 does: a leading partial pool, which reads the tail buffers, is
     // its own dispatch before the rest, which may write them (the pass
     // orders its dispatches).
-    let lead = if pos0 % 4 == 0 { 0 } else { (4 - pos0 % 4).min(n_tokens) };
+    let lead = (4 - pos0 % 4) % 4;
+    let lead = lead.min(n_tokens);
     let mut done = 0;
     for chunk in [lead, n_tokens - lead] {
         if chunk == 0 {

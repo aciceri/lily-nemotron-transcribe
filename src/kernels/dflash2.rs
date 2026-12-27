@@ -35,6 +35,133 @@ pub const ATTN_SPLIT_CHUNKS: usize = 16;
 /// `F32x4` alignment on every chunk.
 pub const ATTN_PARTIAL_STRIDE: usize = 132;
 
+/// Number of `u32` words in one [`DFlash2AttnLaneDesc`] (16 words = 64 bytes).
+pub const ATTN_LANE_DESC_U32S: usize = 16;
+
+/// GPU-readable per-lane descriptor for batched DFlash2 QK-norm/RoPE and
+/// split-K ring-KV attention (`dflash2_qk_norm_rope_batched_bf16`,
+/// `dflash2_attn_split_batched_bf16`, `dflash2_attn_combine_batched_bf16`).
+///
+/// Exact 64-byte layout read by `src/kernels/vulkan/dflash2.comp`:
+/// - `0..2`: `k_ring` 64-bit GPU device address (`lo`, `hi`)
+/// - `2..4`: `v_ring` 64-bit GPU device address (`lo`, `hi`)
+/// - `4`: `base_pos` (token position of row 0 in this lane's draft block)
+/// - `5`: `rope_delta` (signed `i32` rotary position delta)
+/// - `6`: `ring_slots` (physical capacity of this lane's KV ring for the layer)
+/// - `7`: `window` (sliding-window key limit for the layer)
+/// - `8`: `row_offset` (starting row in stacked `q`/`k`/`v`/`attn_out`)
+/// - `9`: `row_count` (`M_lane`, active draft rows; `0` = inactive/empty lane)
+/// - `10`: `chunks` (per-lane split-K chunk count in `1..=32`, or `0` if inactive)
+/// - `11`: `partial_offset` (starting `f32` element index in shared `partial`)
+/// - `12..16`: zero padding to 64-byte cache-line stride
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable,
+)]
+pub struct DFlash2AttnLaneDesc {
+    pub k_ring_lo: u32,
+    pub k_ring_hi: u32,
+    pub v_ring_lo: u32,
+    pub v_ring_hi: u32,
+    pub base_pos: u32,
+    pub rope_delta: i32,
+    pub ring_slots: u32,
+    pub window: u32,
+    pub row_offset: u32,
+    pub row_count: u32,
+    pub chunks: u32,
+    pub partial_offset: u32,
+    pub _pad: [u32; 4],
+}
+
+const _: () =
+    assert!(std::mem::size_of::<DFlash2AttnLaneDesc>() == ATTN_LANE_DESC_U32S * 4);
+
+impl DFlash2AttnLaneDesc {
+    /// Builds an inactive (empty) lane descriptor (`row_count = 0, chunks = 0`).
+    pub const fn inactive() -> Self {
+        Self {
+            k_ring_lo: 0,
+            k_ring_hi: 0,
+            v_ring_lo: 0,
+            v_ring_hi: 0,
+            base_pos: 0,
+            rope_delta: 0,
+            ring_slots: 0,
+            window: 0,
+            row_offset: 0,
+            row_count: 0,
+            chunks: 0,
+            partial_offset: 0,
+            _pad: [0; 4],
+        }
+    }
+
+    /// Builds a validated active lane descriptor for one layer of one session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        k_ring: &Tensor,
+        v_ring: &Tensor,
+        base_pos: usize,
+        rope_delta: i64,
+        ring_slots: usize,
+        window: usize,
+        row_offset: usize,
+        row_count: usize,
+        chunks: usize,
+        partial_offset: usize,
+        nkv: usize,
+    ) -> Result<Self> {
+        if row_count == 0 {
+            return Ok(Self::inactive());
+        }
+        ensure!(
+            k_ring.dtype() == DType::BF16 && v_ring.dtype() == DType::BF16,
+            "DFlash2AttnLaneDesc expects BF16 KV rings"
+        );
+        ensure!(
+            ring_slots > 0 && ring_slots >= window,
+            "DFlash2AttnLaneDesc invalid ring_slots={ring_slots} window={window}"
+        );
+        ensure!(
+            (1..=32).contains(&chunks),
+            "DFlash2AttnLaneDesc chunks={chunks} outside 1..=32"
+        );
+        ensure!(
+            k_ring.numel() >= ring_slots * nkv * 128
+                && v_ring.numel() >= ring_slots * nkv * 128,
+            "DFlash2AttnLaneDesc KV ring too small for ring_slots={ring_slots} nkv={nkv}"
+        );
+        ensure!(
+            partial_offset.is_multiple_of(4),
+            "DFlash2AttnLaneDesc partial_offset={partial_offset} must be 16-byte aligned (multiple of 4 f32)"
+        );
+        let (k_buf, k_off) = k_ring.binding();
+        let (v_buf, v_off) = v_ring.binding();
+        let k_addr = k_buf.address() + k_off as u64;
+        let v_addr = v_buf.address() + v_off as u64;
+        ensure!(
+            k_addr.is_multiple_of(4) && v_addr.is_multiple_of(4),
+            "DFlash2AttnLaneDesc KV ring addresses must be 4-byte aligned"
+        );
+        Ok(Self {
+            k_ring_lo: k_addr as u32,
+            k_ring_hi: (k_addr >> 32) as u32,
+            v_ring_lo: v_addr as u32,
+            v_ring_hi: (v_addr >> 32) as u32,
+            base_pos: u32::try_from(base_pos)?,
+            rope_delta: Rope::delta_i32(rope_delta)?,
+            ring_slots: u32::try_from(ring_slots)?,
+            window: u32::try_from(window)?,
+            row_offset: u32::try_from(row_offset)?,
+            row_count: u32::try_from(row_count)?,
+            chunks: u32::try_from(chunks)?,
+            partial_offset: u32::try_from(partial_offset)?,
+            _pad: [0; 4],
+        })
+    }
+}
+
 /// Packs `dst_rows` rows of `src` (`BF16 [src_rows, H]`, starting at
 /// `src_row_offset`) into slice `tap_idx` of `dst` (`BF16 [dst_rows, K * H]`).
 #[allow(clippy::too_many_arguments)]
@@ -699,6 +826,170 @@ pub fn attn_bf16<'t>(
     pass.level_barrier(&[out])
 }
 
+/// Grouped in-place per-head RMSNorm (`w_bias = 0`, `head_dim = 128`) + NeoX
+/// RoPE across `num_lanes` concurrent draft blocks in one dispatch.
+///
+/// Each lane's `(base_pos, rope_delta, row_offset, row_count)` is read from
+/// `lane_descs` (`U32 [num_lanes * ATTN_LANE_DESC_U32S]`); inactive lanes
+/// (`row_count == 0`) are skipped without touching `q` or `k`.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope_batched_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k: &Tensor,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    lane_descs: &Tensor,
+    num_lanes: usize,
+    max_rows_per_lane: usize,
+    nq: usize,
+    nkv: usize,
+    eps: f32,
+    theta: f32,
+) -> Result<()> {
+    if num_lanes == 0 || max_rows_per_lane == 0 {
+        return Ok(());
+    }
+    for t in [q, k, q_norm, k_norm] {
+        ensure!(t.dtype() == DType::BF16, "qk_norm_rope_batched_bf16 expects BF16");
+    }
+    ensure!(
+        lane_descs.dtype() == DType::U32
+            && lane_descs.numel() >= num_lanes * ATTN_LANE_DESC_U32S,
+        "qk_norm_rope_batched_bf16 lane_descs too small"
+    );
+    ensure!(q_norm.numel() == 128 && k_norm.numel() == 128);
+    ensure!(nq > 0 && nkv > 0);
+    ensure!(
+        q.numel() >= max_rows_per_lane * nq * 128
+            && k.numel() >= max_rows_per_lane * nkv * 128,
+        "qk_norm_rope_batched_bf16 tensor size mismatch"
+    );
+    let p =
+        ctx.pipeline("dflash2_qk_norm_rope_batched_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &[
+            q.binding(),
+            k.binding(),
+            q_norm.binding(),
+            k_norm.binding(),
+            lane_descs.binding(),
+        ],
+        &[
+            Param::U32(nq as u32),
+            Param::U32(nkv as u32),
+            Param::F32(eps),
+            Param::F32(theta),
+        ],
+        Grid::Threadgroups {
+            groups: (nq + nkv, max_rows_per_lane, num_lanes),
+            threadgroup: (64, 1, 1),
+        },
+    )
+}
+
+/// Grouped split-K sliding-window + causal/bidirectional block GQA attention
+/// (`head_dim = 128`) across `num_lanes` concurrent sessions.
+///
+/// Launches one split dispatch across all lanes simultaneously using per-lane
+/// KV ring addresses, positions, ring capacities, windows, row slices, split
+/// counts, and disjoint `partial` offsets from `lane_descs`. Lanes with
+/// `chunks == 1` write normalized BF16 directly into `out`; when
+/// `max_chunks > 1`, a single barrier and one grouped combine dispatch reduce
+/// all `chunks > 1` lanes into `out` in their exact per-lane FP32 order.
+/// Leaves `out` ordered on return.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_batched_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_blk: &Tensor,
+    v_blk: &Tensor,
+    partial: &Tensor,
+    out: &Tensor,
+    lane_descs: &Tensor,
+    num_lanes: usize,
+    max_rows_per_lane: usize,
+    max_chunks: usize,
+    nq: usize,
+    nkv: usize,
+    is_causal: bool,
+) -> Result<()> {
+    if num_lanes == 0 || max_rows_per_lane == 0 || max_chunks == 0 {
+        return Ok(());
+    }
+    ensure!(nq > 0 && nkv > 0 && nq.is_multiple_of(nkv));
+    ensure!(
+        (1..=32).contains(&max_chunks),
+        "attn_batched_bf16 max_chunks={max_chunks} outside 1..=32"
+    );
+    for t in [q, k_blk, v_blk, out] {
+        ensure!(t.dtype() == DType::BF16, "attn_batched_bf16 expects BF16");
+    }
+    ensure!(partial.dtype() == DType::F32, "attn_batched_bf16 expects F32 partial");
+    ensure!(
+        lane_descs.dtype() == DType::U32
+            && lane_descs.numel() >= num_lanes * ATTN_LANE_DESC_U32S,
+        "attn_batched_bf16 lane_descs too small"
+    );
+    ensure!(
+        q.numel() >= max_rows_per_lane * nq * 128
+            && k_blk.numel() >= max_rows_per_lane * nkv * 128
+            && v_blk.numel() >= max_rows_per_lane * nkv * 128
+            && out.numel() >= max_rows_per_lane * nq * 128,
+        "attn_batched_bf16 tensor size mismatch"
+    );
+    if max_chunks > 1 {
+        ensure!(
+            partial.numel() >= ATTN_PARTIAL_STRIDE,
+            "attn_batched_bf16 partial buffer too small"
+        );
+    }
+
+    let scale = (128.0f32).powf(-0.5);
+    let p_split =
+        ctx.pipeline("dflash2_attn_split_batched_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p_split,
+        &[
+            q.binding(),
+            k_blk.binding(),
+            v_blk.binding(),
+            partial.binding(),
+            out.binding(),
+            lane_descs.binding(),
+        ],
+        &[
+            Param::U32(nq as u32),
+            Param::U32(nkv as u32),
+            Param::F32(scale),
+            Param::U32(u32::from(is_causal)),
+        ],
+        Grid::Threadgroups {
+            groups: (max_rows_per_lane, num_lanes * nkv, max_chunks),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    if max_chunks == 1 {
+        return pass.level_barrier(&[out]);
+    }
+    pass.level_barrier(&[partial])?;
+    let p_comb =
+        ctx.pipeline("dflash2_attn_combine_batched_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p_comb,
+        &[partial.binding(), out.binding(), lane_descs.binding()],
+        &[Param::U32(nq as u32)],
+        Grid::Threadgroups {
+            groups: (nq, max_rows_per_lane, num_lanes),
+            threadgroup: (32, 1, 1),
+        },
+    )?;
+    pass.level_barrier(&[out])
+}
+
 /// Layout of the logits tensor passed to [`topk16_f32`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopkLayout {
@@ -1067,13 +1358,78 @@ pub(crate) fn draft_gemm_sets(
     {
         return Ok(false);
     }
+    dispatch_draft_sets(ctx, pass, x, sets, m, ("dflash2_gemm_q4_k", 32, 128))
+}
+
+/// Match the serial G16 GEMV reduction when packing short requests would
+/// otherwise switch BF16 projections to a prefill GEMM. The wide kernel
+/// assigns four inputs per subgroup and reuses them for two output columns
+/// per lane. All subgroups in the workgroup read the same weight tile.
+pub(crate) fn draft_bf16_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+) -> Result<bool> {
+    use crate::kernels::qwen_gguf as qg;
+
+    let Some(&(w0, _)) = sets.first() else { return Ok(false) };
+    let k = w0.cols;
+    if !(qg::GEMV_MAX_ROWS_WIDE + 1..=qg::GEMV_MAX_ROWS_CMAT).contains(&m)
+        || sets.len() > 4
+        || w0.ty != GgmlType::Bf16
+        || !qg::use_g16_kernels(ctx)
+        || x.dtype() != DType::BF16
+        || !x.binding().1.is_multiple_of(4)
+        || !sets.iter().all(|(w, y)| {
+            w.ty == GgmlType::Bf16
+                && w.cols == k
+                && w.mlx.is_none()
+                && w.lora.is_none()
+                && w.layout == QWeightLayout::RowMajor
+                && w.t.binding().1.is_multiple_of(4)
+                && w.row_bytes.is_multiple_of(4)
+                && matches!(y.dtype(), DType::BF16 | DType::F32)
+        })
+    {
+        return Ok(false);
+    }
+    // Serial gguf_project_sets checks each projection before grouping. A
+    // large Q must not hide split-K in K or V. Once grouped, the total
+    // height selects G16 for short requests and determines the lane count.
+    let n = sets.iter().map(|(w, _)| w.rows).sum::<usize>();
+    if n < 32
+        || !sets
+            .iter()
+            .all(|(w, _)| qg::gemv_supports_part(ctx, w, x, qg::GEMV_MAX_ROWS_WIDE))
+    {
+        return Ok(false);
+    }
+    let kernel = if k >= 512 && n <= 640 {
+        ("dflash2_g16_bf16_narrow", 8, 256)
+    } else {
+        ("dflash2_g16_bf16", 8, 32 * m.div_ceil(4))
+    };
+    dispatch_draft_sets(ctx, pass, x, sets, m, kernel)
+}
+
+fn dispatch_draft_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    (name, rows_per_group, threads): (&'static str, usize, usize),
+) -> Result<bool> {
+    let k = sets[0].0.cols;
     ensure!(x.numel() >= m * k, "draft GEMM input of {}", x.numel());
     let mut bf_mask = 0u32;
     let mut groups = 0;
     for (s, (w, y)) in sets.iter().enumerate() {
         ensure!(y.numel() >= m * w.rows, "draft GEMM output of {}", y.numel());
         bf_mask |= u32::from(y.dtype() == DType::BF16) << s;
-        groups += w.rows.div_ceil(32);
+        groups += w.rows.div_ceil(rows_per_group);
     }
     let mut bindings = vec![x.binding()];
     bindings.extend((0..4).map(|s| sets.get(s).map_or(x, |(w, _)| &w.t).binding()));
@@ -1086,12 +1442,12 @@ pub(crate) fn draft_gemm_sets(
         (0..4).map(|s| Param::U32(sets.get(s).map_or(0, |(w, _)| w.rows) as u32)),
     );
     params.extend([Param::U32(m as u32), Param::U32(bf_mask)]);
-    let p = ctx.pipeline("dflash2_gemm_q4_k", SOURCE, MslVersion::V3_1)?;
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &p,
         &bindings,
         &params,
-        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (threads, 1, 1) },
     )?;
     Ok(true)
 }

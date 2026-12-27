@@ -484,6 +484,109 @@ fn fused_moe_and_grouped_m4_match_unfused() {
     assert_close(&g_out.to_f32().unwrap(), &expected, 1e-4, 1e-4);
 }
 
+/// Glimmer resumes after a 512-token chunk with local split attention. Compare
+/// the live split records as well as the gated result. A denominator mismatch
+/// can round away during the combine and reappear with different values.
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_split_tail_matches_cpu_and_single_rows() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(20261227);
+    let (rows, pos, window) = (7usize, 512usize, 2048usize);
+    let (heads, kv_heads, dim) = (32, 2, 128);
+    let width = heads * dim;
+    let slots = window + rows - 1;
+    let mut cache = || {
+        let bits: Vec<_> = f32s(&mut rng, slots * kv_heads * dim, -1.0, 1.0)
+            .into_iter()
+            .map(|v| half::f16::from_f32(v).to_bits())
+            .collect();
+        Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&bits),
+            &[slots, kv_heads * dim],
+            DType::F16,
+        )
+        .unwrap()
+    };
+    let k = cache();
+    let v = cache();
+    let q = f32s(&mut rng, rows * width, -2.0, 2.0);
+    let gate = f32s(&mut rng, rows * width, -2.0, 2.0);
+    let tq = Tensor::from_f32(&ctx, &q, &[rows, width]).unwrap();
+    let tg = Tensor::from_f32(&ctx, &gate, &[rows, width]).unwrap();
+    let partial = Tensor::zeros(
+        &ctx,
+        &[rows, heads, ATTN_SPLIT_MAX_CHUNKS, PARTIAL_WIDTH],
+        DType::F32,
+    )
+    .unwrap();
+    let out = Tensor::zeros(&ctx, &[rows, width], DType::F32).unwrap();
+    let (chunks, keys) = split_grid(pos + rows, 8 * rows);
+    let span = heads * chunks * PARTIAL_WIDTH;
+    let dispatch = |start: usize, n: usize| {
+        assert_eq!(split_grid(pos + start + n, 8 * n), (chunks, keys));
+        let input = |t: &Tensor| t.view(start * width, &[n, width]).unwrap();
+        run(&ctx, |p| {
+            glimmer_attention(
+                &ctx,
+                p,
+                &input(&tq),
+                &k,
+                &v,
+                &input(&tg),
+                &out,
+                &partial,
+                &tq,
+                n,
+                pos + start,
+                window,
+                false,
+            )
+            .unwrap();
+        });
+        let read = |t: &Tensor, size| t.view(0, &[n * size]).unwrap().to_f32().unwrap();
+        (read(&partial, span), read(&out, width))
+    };
+    let (parts, actual) = dispatch(0, rows);
+
+    // Each query sees its own causal prefix. The packed CPU reference
+    // takes an unscaled dot product and has no attention sink.
+    let scaled: Vec<_> = q.iter().map(|x| x / (dim as f32).sqrt()).collect();
+    let bounds: Vec<_> = (0..rows).flat_map(|r| [0, (pos + r + 1) as u32]).collect();
+    let mut expected = crate::cpu_ref::eg2_attention(
+        &scaled,
+        &k.to_f32().unwrap(),
+        &v.to_f32().unwrap(),
+        &bounds,
+        heads,
+        kv_heads,
+        dim,
+        0,
+    );
+    for (value, g) in expected.iter_mut().zip(gate) {
+        *value /= 1.0 + (-g).exp();
+    }
+    assert_close(&actual, &expected, 1e-5, 1e-5);
+    for r in 0..rows {
+        let (single, result) = dispatch(r, 1);
+        for (i, x) in single.iter().enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                parts[r * span + i].to_bits(),
+                "row {r} partial word {i}"
+            );
+        }
+        for (i, x) in result.iter().enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                actual[r * width + i].to_bits(),
+                "row {r} output {i}"
+            );
+        }
+    }
+}
+
 #[test]
 fn attention_split_matches_cpu_swa_and_global() {
     let ctx = ctx();
@@ -1186,8 +1289,8 @@ fn iq1_m_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
 }
 
 /// A verify row must round as decode does. A token's gate/up in an expert
-/// tile of 1, 4, 5 or 8 tokens (`moe_gu_m4`) has the same bits as that token
-/// alone through the decode kernel (`moe_gate_up_situ`) for the IQ2 and IQ1
+/// tile of 1 through 8 tokens (`moe_gu_m4`) has the same bits as that token
+/// alone through the decode kernel (`moe_gate_up_situ`) for the IQ2, IQ1 and NVFP4
 /// formats, whose tile kernels run decode's one-token order.
 #[test]
 fn iq_gate_up_tiles_match_decode_bitwise() {
@@ -1205,6 +1308,7 @@ fn iq_gate_up_tiles_match_decode_bitwise() {
         GgmlType::Iq1M,
         GgmlType::Iq2Xs,
         GgmlType::Iq2S,
+        GgmlType::Nvfp4,
     ];
     // 72 leaves the last workgroup of either kernel partly filled.
     for (ty, ff) in types.into_iter().flat_map(|ty| [(ty, 1152usize), (ty, 72)]) {
@@ -1223,7 +1327,7 @@ fn iq_gate_up_tiles_match_decode_bitwise() {
         let decode = decode.to_f32().unwrap();
         let sorted = uints(&[0, 1, 2, 3, 4, 5, 6, 7]);
         let num = uints(&[1]);
-        for count in [1usize, 4, 5, 8] {
+        for count in 1usize..=8 {
             let tile = uints(&[0, 0, count as u32, 0]);
             let out = Tensor::zeros(&ctx, &[count, ff], DType::F32).unwrap();
             run(&ctx, |p| {
@@ -2729,7 +2833,7 @@ fn mix_many_states_matches_cpu() {
     let queries = f32s(&mut rng, n_q * h, -0.5, 0.5);
     let tstates: Vec<Tensor> =
         states.iter().map(|s| Tensor::from_f32(&ctx, s, &[rows, h]).unwrap()).collect();
-    let mut ptrs = vec![0u64; 16];
+    let mut ptrs = [0u64; 16];
     for (i, t) in tstates.iter().enumerate() {
         ptrs[i] = t.buffer().address() + t.binding().1 as u64;
     }
@@ -3042,7 +3146,10 @@ fn router_bucket_indirect_matches_direct_dispatch() {
             n_exp,
             top_k,
             1.0,
-            Some((ff.div_ceil(32), h.div_ceil(32))),
+            Some((
+                GateGrid::new(q_gu_aos.ty, ff, false).groups,
+                down_m4_groups(q_dn_aos.ty, h),
+            )),
         )
         .unwrap();
         p.memory_barrier_indirect().unwrap();
@@ -3463,14 +3570,14 @@ fn dspark_fused_markov_q4_head_and_attn_mu_split_q32_match_reference() {
             let tk = Tensor::from_bytes(
                 &ctx,
                 bytemuck::cast_slice(&k_f16),
-                &[slots, nkv, hd],
+                &[slots, nkv * hd],
                 DType::F16,
             )
             .unwrap();
             let tv = Tensor::from_bytes(
                 &ctx,
                 bytemuck::cast_slice(&v_f16),
-                &[slots, nkv, hd],
+                &[slots, nkv * hd],
                 DType::F16,
             )
             .unwrap();
@@ -3690,8 +3797,8 @@ fn moe_grouped_sgemm_matches_cpu_across_tile_sizes() {
     // (sg_tile_64 + 2-pair tail). The 16x 0.5 + 16x 0.001 pattern distinguishes
     // 16-element vs 32-element FP16 widening.
     let mut x_pat = vec![0.0f32; h];
-    for c in 0..h {
-        x_pat[c] = if (c % 32) < 16 { 0.5 } else { 0.001 };
+    for (c, value) in x_pat.iter_mut().enumerate() {
+        *value = if (c % 32) < 16 { 0.5 } else { 0.001 };
     }
     let gu_sc_p = vec![1.0f32; ne];
     let dn_sc_p = vec![1.0f32; ne];
@@ -3930,7 +4037,7 @@ fn moe_sgemm_register_experts_match_cpu_and_tile64_bit_exact() {
     {
         let off = 4 * bpr * bb;
         let blk = &mut raw_ovf[off..off + bb];
-        let d = half::f16::from_f32(0.333251953125).to_bits();
+        let d = half::f16::from_f32(0.333_251_95).to_bits();
         blk[0] = (d & 0xff) as u8;
         blk[1] = (d >> 8) as u8;
         blk[2] = 0x56; // element 0 = code 2 (+1), elements 1..3 = code 1 (0)
@@ -5625,7 +5732,7 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
         experts,
         k,
         8.0,
-        Some((grid.groups, h.div_ceil(32))),
+        Some((grid.groups, down_m4_groups(ty, h))),
     )?;
     pass.memory_barrier_indirect()?;
     moe_gate_up_situ_ex(
@@ -5663,7 +5770,11 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
     let ids = ids.to_u32()?;
     assert_eq!(ids, grouped_ids.to_u32()?);
     assert_eq!(probs.to_f32()?, grouped_probs.to_f32()?);
-    assert!(serial.raw_bytes() == packed.raw_bytes(), "{ty:?}");
+    crate::cpu_ref::assert_same_bits::<4>(
+        packed.raw_bytes(),
+        serial.raw_bytes(),
+        format_args!("{ty:?} packed vs serial"),
+    );
 
     // Check the activation independently of the serial GPU path. Decode
     // only the selected experts so the test needs one matrix of scratch.
@@ -6526,8 +6637,7 @@ fn kv_prep_q8_matches_cpu_ref_and_handles_edge_cases() {
     let mut k_raw_v = vec![0.0f32; rows * c];
     let mut v_raw_v = vec![0.0f32; rows * c];
     for r in 1..rows {
-        for g in 0..(c / KV_Q8_GROUP) {
-            let sk = group_scales[g];
+        for (g, &sk) in group_scales[..c / KV_Q8_GROUP].iter().enumerate() {
             let sv = if g % 2 == 0 { 1e-3 } else { 2.0 };
             for i in 0..KV_Q8_GROUP {
                 let idx = r * c + g * KV_Q8_GROUP + i;
@@ -6612,7 +6722,8 @@ fn kv_prep_q8_matches_cpu_ref_and_handles_edge_cases() {
             for (tag, cpu_row, gpu_bytes) in
                 [("K", &k_cpu, k_bytes), ("V", &v_cpu, v_bytes)]
             {
-                let (want_q, want_s) = crate::cpu_ref::quantize_q8(cpu_row, KV_Q8_GROUP);
+                let (want_q, want_s) =
+                    crate::cpu_ref::quantize_q8(cpu_row, KV_Q8_GROUP);
                 let got_row = &gpu_bytes[r * row_b..(r + 1) * row_b];
                 for (g, &ws) in want_s.iter().enumerate() {
                     let at = c + 2 * g;
@@ -6942,8 +7053,7 @@ fn attention_sessions_q8_mix_direct_and_split_rows() {
         }
         if grouped {
             pass.memory_barrier().unwrap();
-            combine_sessions(&ctx, &pass, &scratch, &out, &gate, nh, &counts)
-                .unwrap();
+            combine_sessions(&ctx, &pass, &scratch, &out, &gate, nh, &counts).unwrap();
         }
         pass.commit_wait().unwrap();
         out.to_f32().unwrap()
@@ -7030,7 +7140,14 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
             .unwrap();
     let out1 = Tensor::zeros(&ctx, &[1, h], DType::F32).unwrap();
 
-    let gu_types = [GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq2Xxs, GgmlType::Iq1S];
+    let gu_types = [
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+        GgmlType::Nvfp4,
+    ];
     for ty in gu_types {
         let gu = tiled(&mut rng, ty, h, n_exp * 2 * ff);
         let call_bytes = (k_exp * 2 * ff * gu.row_bytes) as f64;
@@ -7223,13 +7340,7 @@ fn make_q8_0_weight(
 
 /// CPU Splash INT8 dot product matching `inkling2_gemm_i8.comp`: accumulates
 /// `sx[g] * (d[g] * sum_j(q_x * q_w))` per 32-element group in F32.
-fn cpu_i8_q8_0_dot(
-    qx: &[i8],
-    sx: &[f32],
-    qw: &[i8],
-    dw: &[f32],
-    k: usize,
-) -> f32 {
+fn cpu_i8_q8_0_dot(qx: &[i8], sx: &[f32], qw: &[i8], dw: &[f32], k: usize) -> f32 {
     let groups = k / 32;
     let mut acc = 0.0f32;
     for g in 0..groups {
@@ -7626,7 +7737,8 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
 
         // PR #280 guard: slotted layers with per-expert scales must be rejected.
         if let Some(sa) = slot_arg {
-            let dummy_sc = Tensor::from_f32(&ctx, &vec![1.0; c.n_exp], &[c.n_exp]).unwrap();
+            let dummy_sc =
+                Tensor::from_f32(&ctx, &vec![1.0; c.n_exp], &[c.n_exp]).unwrap();
             assert!(!moe_grouped_mu_i8_supported(
                 &ctx,
                 &gu_w,
@@ -7674,4 +7786,45 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
             pass.commit_wait().unwrap();
         }
     }
+}
+
+#[test]
+fn deferred_remap_keeps_raw_ids_for_validation() -> Result<()> {
+    let ctx = ctx();
+    let ids = [2u32, 0, 1, u32::MAX];
+    let slots = [8u32, 3, 1];
+    let gu = [0.25, 0.5, 2.0];
+    let dn = [1.5, 3.5, 0.5];
+    let n = ids.len();
+    let storage = Tensor::zeros(&ctx, &[2 * n], DType::U32)?;
+    let view = storage.view(n, &[n])?;
+    view.write_bytes(bytemuck::cast_slice(&ids))?;
+    let table =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slots), &[3], DType::U32)?;
+    let gu_scale = Tensor::from_f32(&ctx, &gu, &[3])?;
+    let dn_scale = Tensor::from_f32(&ctx, &dn, &[3])?;
+    let out = Tensor::zeros(&ctx, &[n], DType::U32)?;
+    let out_gu = Tensor::zeros(&ctx, &[n], DType::F32)?;
+    let out_dn = Tensor::zeros(&ctx, &[n], DType::F32)?;
+    let pass = ctx.begin()?;
+    moe_remap_slots_scales(
+        &ctx,
+        &pass,
+        &view,
+        &table,
+        Some(&gu_scale),
+        Some(&dn_scale),
+        &out,
+        &out_gu,
+        &out_dn,
+        n,
+    )?;
+    pass.commit_wait()?;
+    let indices = ids.map(|e| if e == u32::MAX { 0 } else { e as usize });
+    assert_eq!(out.to_u32()?, indices.map(|e| slots[e]));
+    assert_eq!(out_gu.to_f32()?, indices.map(|e| gu[e]));
+    assert_eq!(out_dn.to_f32()?, indices.map(|e| dn[e]));
+    assert_eq!(view.to_u32()?, ids);
+    assert_eq!(storage.view(0, &[n])?.to_u32()?, vec![0; n]);
+    Ok(())
 }

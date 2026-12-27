@@ -225,6 +225,25 @@ pub(crate) fn auto_gguf_memory_limit(
     // Unconstrained serving needs weights + ~2 GB scratch + 5.4 GB cache floor
     // plus headroom (~8 GiB above the weight file).
     const UNCONSTRAINED_OVERHEAD: u64 = 8 * (1 << 30);
+    let budget = gguf_memory_ceiling(
+        physical_memory,
+        available_memory,
+        working_set,
+        aurora_gpu_budget,
+        simulated_memory,
+    )?;
+    (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
+}
+
+/// Optional offload programs share the same headroom even when the base
+/// checkpoint fits without a global memory limit.
+pub(crate) fn gguf_memory_ceiling(
+    physical_memory: Option<u64>,
+    available_memory: Option<u64>,
+    working_set: u64,
+    aurora_gpu_budget: Option<u64>,
+    simulated_memory: bool,
+) -> Option<u64> {
     // Keep 1.5 GB below Vulkan's recommended working set and below live
     // MemAvailable for the compositor, OS, and NVMe page cache.
     const GPU_HEADROOM: u64 = 1_500_000_000;
@@ -246,9 +265,7 @@ pub(crate) fn auto_gguf_memory_limit(
         .then_some(aurora_gpu_budget)
         .flatten()
         .map(|c| c.saturating_sub(AURORA_HEADROOM));
-    let budget =
-        [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()?;
-    (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
+    [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()
 }
 
 /// Headroom kept below the Linux Vulkan GPU heap size (`recommended_working_set`)
@@ -314,6 +331,38 @@ pub struct SessionContext {
     pub checkpoints: usize,
     /// The format of the session's K/V caches.
     pub kv_format: crate::kernels::attention::KvFormat,
+}
+
+impl super::LoadOptions {
+    /// An environment override changes both the live K/V allocation and
+    /// the expert planner's session reserve. Keep tools without a reserve
+    /// and explicit programmatic reservations unchanged when unset.
+    pub(crate) fn resolve_session_kv(
+        &self,
+        override_format: Option<KvFormat>,
+    ) -> (KvFormat, Option<SessionContext>) {
+        let Some(kv_format) = override_format else {
+            return (self.kv_format, self.session_context);
+        };
+        let session = self.session_context.map(|s| SessionContext { kv_format, ..s });
+        (kv_format, session)
+    }
+
+    /// GGUF keeps decode snapshots when streaming experts. Size the slab
+    /// and ANE headroom for the server's configured count. Callers without
+    /// one retain their own preliminary estimate. Native affine checkpoints
+    /// have a separate, fixed prompt-only reservation.
+    pub(crate) fn resolve_gguf_session(
+        &self,
+        override_format: Option<KvFormat>,
+    ) -> (KvFormat, Option<SessionContext>) {
+        let (format, session) = self.resolve_session_kv(override_format);
+        let session = session.map(|s| SessionContext {
+            checkpoints: self.session_checkpoints.unwrap_or(s.checkpoints),
+            ..s
+        });
+        (format, session)
+    }
 }
 
 /// The derived budget never goes below this with bf16 K/V caches (two full
@@ -543,9 +592,9 @@ impl SessionFit {
         #[cfg(target_os = "linux")]
         let limit =
             cap_limit_to_working_set(limit, ctx.recommended_working_set() as u64);
-        let checkpoints = options.session_checkpoints.unwrap_or(
-            CHECKPOINTS_PER_SESSION + DECODE_CHECKPOINTS_PER_SESSION,
-        );
+        let checkpoints = options
+            .session_checkpoints
+            .unwrap_or(CHECKPOINTS_PER_SESSION + DECODE_CHECKPOINTS_PER_SESSION);
         let before = ctx.current_allocated();
         anyhow::ensure!(
             (before as u64) < limit,

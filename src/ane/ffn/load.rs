@@ -4,7 +4,7 @@
 use anyhow::{Result, anyhow, ensure};
 
 use super::calibration::{
-    SplitPolicy, default_token_split_ane_share, parse_gpu_split_env,
+    SplitPolicy, default_token_split_ane_share, gpu_split_policy_from_env,
 };
 use super::{
     AneLinear, AneQuant, AneSharedSurfacePair, estimate_gated_ffn_resident_bytes_for,
@@ -92,12 +92,7 @@ impl PrefillSetup {
             !ctx.matrix_units() && dmabuf_sync,
             default_quant,
         )?;
-        let gpu_split_env = std::env::var("LILY_ANE_GPU_SPLIT").ok();
-        let ffn_split_env = std::env::var("LILY_ANE_FFN_SPLIT").ok();
-        let split_policy = match parse_gpu_split_env(
-            gpu_split_env.as_deref(),
-            ffn_split_env.as_deref(),
-        ) {
+        let split_policy = match gpu_split_policy_from_env() {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("{model} ane: {e:#}; keeping auto ANE+GPU split");
@@ -260,6 +255,15 @@ pub(crate) struct LoadBudget {
 }
 
 impl LoadBudget {
+    pub(super) fn new(cap: Option<u64>) -> Self {
+        Self { cap, ..Default::default() }
+    }
+
+    /// The dense loader tracks its own Vulkan/non-Vulkan breakdown.
+    pub(super) fn reserve(&mut self, resident: u64) -> bool {
+        self.charge(0, 0, 0, resident)
+    }
+
     /// Bound temporary dequantization and compiler buffers to one layer
     /// whenever a memory cap applies. This lets each batch use the actual
     /// reservations of all previous layers for its first projection check.
@@ -309,7 +313,7 @@ impl<'a> ProgramLoader<'a> {
         Self {
             ctx,
             setup,
-            budget: LoadBudget { cap: setup.max_ane_bytes, ..Default::default() },
+            budget: LoadBudget::new(setup.max_ane_bytes),
             stopped: false,
         }
     }

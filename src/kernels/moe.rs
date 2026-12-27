@@ -214,14 +214,9 @@ fn router_threadgroup(e: usize, renorm: bool) -> usize {
 }
 
 #[cfg(target_os = "linux")]
+#[inline]
 fn moe_m1_i8_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_QWEN4_MOE_M1_I8").ok().as_deref(),
-            Some("0") | Some("false") | Some("no")
-        )
-    })
+    crate::env_tuning::knobs().qwen4_moe_m1_i8
 }
 
 /// Subgroups per workgroup for `moe_gather_gemv_q{4,8}_gate_up_i8`
@@ -229,17 +224,11 @@ fn moe_m1_i8_enabled() -> bool {
 /// Ultra for activation L1 reuse across 8 output rows/WG, and `1` otherwise).
 #[cfg(target_os = "linux")]
 fn moe_gu_sg(ctx: &MetalContext) -> usize {
-    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let env =
-        *ENV.get_or_init(|| match std::env::var("LILY_MOE_GU_SG").ok().as_deref() {
-            Some("1") => Some(1),
-            Some("2") => Some(2),
-            Some("4") => Some(4),
-            Some("8") => Some(8),
-            _ => None,
-        });
     let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
-    env.unwrap_or_else(|| if ctx.is_m5_ultra() { 4 } else { 1 }).min(max_sg)
+    crate::env_tuning::knobs()
+        .moe_gu_sg
+        .unwrap_or_else(|| if ctx.is_m5_ultra() { 4 } else { 1 })
+        .min(max_sg)
 }
 
 /// Output rows per workgroup for `moe_gather_gemv_q{4,8}_down_combine_i8` and
@@ -248,16 +237,9 @@ fn moe_gu_sg(ctx: &MetalContext) -> usize {
 /// 1.6-wave tail at H=2048, and `16` otherwise).
 #[cfg(target_os = "linux")]
 fn moe_down_rows(ctx: &MetalContext) -> usize {
-    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        match std::env::var("LILY_MOE_DOWN_ROWS").ok().as_deref() {
-            Some("4") => Some(4),
-            Some("8") => Some(8),
-            Some("16") => Some(16),
-            _ => None,
-        }
-    });
-    env.unwrap_or_else(|| if ctx.is_m5_ultra() { 8 } else { VULKAN_DOWN_ROWS })
+    crate::env_tuning::knobs()
+        .moe_down_rows
+        .unwrap_or_else(|| if ctx.is_m5_ultra() { 8 } else { VULKAN_DOWN_ROWS })
 }
 
 /// Fused Q4 (or Q8 on Linux) gate/up gather GEMV with SwiGLU output.
@@ -850,6 +832,13 @@ pub fn moe_smallm_down_combine_hc_inject_supported(
     shape_ok && quant_ok
 }
 
+/// The four pairs of scale shuffles cover exactly eight full rows. The
+/// final subgroup writes all eight columns of each of four streams.
+#[cfg(target_os = "linux")]
+fn q8_down_512_shape(k: usize, gs: usize, h: usize, top_k: usize, g: usize) -> bool {
+    (k, gs, top_k, g) == (512, 64, 8, 4) && h.is_multiple_of(VULKAN_SMALLM_DOWN_ROWS)
+}
+
 /// Fused small-M MoE down projection + combine + gated shared add +
 /// `hc_inject_bf16` epilogue, bit-identical to [`moe_smallm_down_combine`]
 /// followed by `hc_inject_bf16`.
@@ -921,6 +910,11 @@ pub fn moe_smallm_down_combine_hc_inject(
     let inv_g = 1.0f32 / g as f32;
     let name = match (w.bits, large_stack(w), ctx.shader_int8(), k_in <= 512) {
         (8, true, true, true) => "moe_smallm_q8_down_combine_hc_inject_large_k512_i8",
+        (8, false, true, true)
+            if q8_down_512_shape(k_in, w.group_size, h, top_k, g) =>
+        {
+            "moe_smallm_q8_down_combine_hc_inject_k512_g64_i8"
+        }
         (8, false, true, true) => "moe_smallm_q8_down_combine_hc_inject_k512_i8",
         (8, true, true, false) => "moe_smallm_q8_down_combine_hc_inject_large_i8",
         (8, false, true, false) => "moe_smallm_q8_down_combine_hc_inject_i8",
@@ -996,9 +990,27 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject_supported(
         && g.checked_mul(h).is_some()
 }
 
+/// Decode can use the eight-row verification tile with its own reduction
+/// order and F32 shared gate. Respect explicit row counts and keep the
+/// rebased 64-bit weight addressing for large stacks.
+#[cfg(target_os = "linux")]
+fn q8_decode_down_512(
+    w: &QuantWeights,
+    h: usize,
+    slots: usize,
+    g: usize,
+    shared: bool,
+    rows: Option<usize>,
+) -> bool {
+    shared
+        && rows.is_none_or(|r| r == VULKAN_SMALLM_DOWN_ROWS)
+        && q8_down_512_shape(w.in_features(), w.group_size, h, slots, g)
+        && !large_stack(w)
+}
+
 /// Fused single-token decode Q8 MoE down + combine + gated shared add +
-/// `hc_inject_bf16` epilogue (`moe_gather_gemv_q8_down_combine_hc_inject_i8`),
-/// bit-identical to `moe_gather_gemv_down_combine` followed by `hc_inject_bf16`.
+/// `hc_inject_bf16` epilogue, bit-identical to `moe_gather_gemv_down_combine`
+/// followed by `hc_inject_bf16`.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gather_gemv_q8_down_combine_hc_inject(
@@ -1063,13 +1075,23 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject(
     let s_u32 = u32::try_from(slots).context("slots exceeds u32")?;
     let has_shared_u32 = u32::from(shared.is_some());
     let g_u32 = u32::try_from(g).context("g exceeds u32")?;
-    let down_rows = moe_down_rows(ctx);
+    let (name, down_rows) = if q8_decode_down_512(
+        w,
+        h,
+        slots,
+        g,
+        shared.is_some(),
+        crate::env_tuning::knobs().moe_down_rows,
+    ) {
+        (
+            "moe_gather_gemv_q8_down_combine_hc_inject_k512_g64_i8",
+            VULKAN_SMALLM_DOWN_ROWS,
+        )
+    } else {
+        ("moe_gather_gemv_q8_down_combine_hc_inject_i8", moe_down_rows(ctx))
+    };
     let down_rows_u32 = u32::try_from(down_rows).context("down_rows exceeds u32")?;
-    let pipeline = ctx.pipeline(
-        "moe_gather_gemv_q8_down_combine_hc_inject_i8",
-        SOURCE,
-        MslVersion::V3_1,
-    )?;
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -1681,27 +1703,9 @@ pub const MOE_SORTED_NAX_DEFAULT_MIN_M: usize = 17;
 pub const MOE_SORTED_NAX_DEFAULT_MAX_M: usize = 64;
 
 #[cfg(target_os = "linux")]
+#[inline]
 fn moe_sorted_nax_bounds() -> Option<(usize, usize)> {
-    static BOUNDS: std::sync::OnceLock<Option<(usize, usize)>> =
-        std::sync::OnceLock::new();
-    *BOUNDS.get_or_init(|| {
-        if matches!(
-            std::env::var("LILY_MOE_SORTED_NAX").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        ) {
-            return None;
-        }
-        let min_m = std::env::var("LILY_MOE_SORTED_NAX_MIN_M")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(MOE_SORTED_NAX_DEFAULT_MIN_M)
-            .max(1);
-        let max_m = std::env::var("LILY_MOE_SORTED_NAX_MAX_M")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(MOE_SORTED_NAX_DEFAULT_MAX_M);
-        (min_m <= max_m).then_some((min_m, max_m))
-    })
+    crate::env_tuning::knobs().moe_sorted_nax_bounds()
 }
 
 /// Default maximum rows/expert routed to the coalesced `uvec4` Q8 fast path
@@ -1721,17 +1725,8 @@ pub const MOE_SORTED_INDIRECT_WORDS: usize = 12;
 /// fastest on 80-core M5 Ultra for register occupancy across sparse tiles).
 #[cfg(target_os = "linux")]
 fn moe_sorted_nax_sg(ctx: &MetalContext) -> usize {
-    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        match std::env::var("LILY_MOE_SORTED_NAX_SG").ok().as_deref() {
-            Some("1") => Some(1),
-            Some("2") => Some(2),
-            Some("4") => Some(4),
-            _ => None,
-        }
-    });
     let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
-    env.unwrap_or(1).min(max_sg)
+    crate::env_tuning::knobs().moe_sorted_nax_sg.unwrap_or(1).min(max_sg)
 }
 
 /// Active `small_max_rows` threshold (`0..=4`) for the two-bucket sorted MoE
@@ -1746,13 +1741,7 @@ pub fn moe_sorted_small_max_rows(
     if gate_bits != 8 || down_bits != 8 || !ctx.shader_int8() {
         return 0;
     }
-    static ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| {
-        std::env::var("LILY_MOE_SORTED_SMALL_MAX")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(MOE_SORTED_UVEC4_MAX_ROWS, |n| n.min(MOE_SORTED_UVEC4_MAX_ROWS))
-    })
+    crate::env_tuning::knobs().moe_sorted_small_max
 }
 
 /// Tight upper bound on compact `T = 16` tiles emitted by

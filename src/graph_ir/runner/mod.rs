@@ -5,7 +5,7 @@
 //! KV caches and reusable scratch buffers on [`MetalContext`], and dispatches
 //! Lily's native Vulkan (Borealis) kernels.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,13 +53,12 @@ pub(crate) const PREFILL_CHUNK_LIMITED: usize = 512;
 const PREFILL_CHUNK_MAX: usize = 4096;
 
 /// Chooses the per-graph prefill chunk size from device capabilities, memory
-/// policy, optional `LILY_PREFILL_CHUNK` override, model `max_pos`, and any
-/// active Linux ANE chunk cap.
+/// policy, optional `LILY_PREFILL_CHUNK` override and model `max_pos`.
+/// A successful ANE load can subsequently reduce it to the program width.
 fn choose_prefill_chunk(
     ctx: &MetalContext,
     max_pos: usize,
     constrained_memory: bool,
-    ane_chunk_m: Option<usize>,
 ) -> usize {
     let default_cap = if ctx.matrix_units() && !constrained_memory {
         PREFILL_CHUNK
@@ -71,11 +70,7 @@ fn choose_prefill_chunk(
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&c| c > 0)
         .map_or(default_cap, |c| c.clamp(MAX_BATCH_ROWS, PREFILL_CHUNK_MAX));
-    let mut cap = max_pos.max(1).min(requested);
-    if let Some(cm) = ane_chunk_m {
-        cap = cap.min(cm.max(1));
-    }
-    cap.max(1)
+    max_pos.max(1).min(requested)
 }
 
 /// Maximum chained neural MTP drafts per step (`--mtp-drafts` up to 7,
@@ -171,7 +166,7 @@ pub(crate) fn plan_draft_limits(
     (draft_depth, verify_max_drafts)
 }
 
-/// Optional loader flags for [`LoadedGraph::load_gguf_with_options`].
+/// Optional loader flags for [`LoadedGraph::load_validated_gguf_with_options`].
 #[derive(Clone, Debug)]
 pub(crate) struct GraphLoadOptions {
     /// Path to a DFlash / DFlash2 draft checkpoint directory, if requested.
@@ -184,6 +179,9 @@ pub(crate) struct GraphLoadOptions {
     pub(crate) memory_limit: Option<u64>,
     /// Maximum checkpoints per session used when fitting `--memory-limit-gb`.
     pub(crate) session_checkpoints: Option<usize>,
+    /// Context to reserve before admitting optional dense ANE programs.
+    #[cfg(target_os = "linux")]
+    pub(crate) session_max_seq: Option<usize>,
     /// How cached GDN states are stored in session snapshots (`Exact` or `Int8`).
     pub(crate) cached_states: crate::kernels::state_codec::CachedStates,
     /// Maximum speculative draft count requested (`--mtp-drafts`).
@@ -206,6 +204,8 @@ impl Default for GraphLoadOptions {
             draft_depth: 0,
             memory_limit: None,
             session_checkpoints: None,
+            #[cfg(target_os = "linux")]
+            session_max_seq: None,
             cached_states: crate::kernels::state_codec::CachedStates::default(),
             mtp_drafts: 0,
             source_path: None,
@@ -467,6 +467,36 @@ fn gdn_slot(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ActRows {
+    Prefill,
+    Verify,
+}
+
+impl ActRows {
+    fn capacity(self, max_m: usize) -> usize {
+        match self {
+            Self::Prefill => max_m,
+            Self::Verify => max_m.min(MAX_BATCH_ROWS),
+        }
+    }
+}
+
+type ActSlots = BTreeMap<(String, usize), ActRows>;
+
+/// MTP prompt and packed session catch-up only materialize keys and values.
+/// The remaining block runs on a draft token or a bounded verification window.
+fn add_mtp_slots(slots: &mut ActSlots, extra: Vec<(String, usize)>) {
+    for (name, width) in extra {
+        let rows = match name.as_str() {
+            "mtp_x" | "mtp_xn" | "mtp_k" | "mtp_v" => ActRows::Prefill,
+            _ => ActRows::Verify,
+        };
+        // A wired trunk may already use the same name and width at full length.
+        slots.entry((name, width)).or_insert(rows);
+    }
+}
+
 /// Pre-allocated ping-pong activation buffer pool so forward passes borrow
 /// [`ExecScratch`] immutably and no GPU kernel ever aliases a read-only input
 /// with a writable output.
@@ -476,22 +506,13 @@ pub(crate) struct ActPool {
 }
 
 impl ActPool {
-    fn new(
-        ctx: &MetalContext,
-        max_m: usize,
-        act_slots: &[(String, usize)],
-    ) -> Result<Self> {
+    fn new(ctx: &MetalContext, max_m: usize, act_slots: &ActSlots) -> Result<Self> {
         let mut slots: HashMap<String, HashMap<usize, [Tensor; 2]>> = HashMap::new();
-        for (name, width) in act_slots {
-            if *width == 0 {
-                continue;
-            }
-            let by_w = slots.entry(name.clone()).or_default();
-            if let std::collections::hash_map::Entry::Vacant(e) = by_w.entry(*width) {
-                let b0 = Tensor::zeros(ctx, &[max_m, *width], DType::BF16)?;
-                let b1 = Tensor::zeros(ctx, &[max_m, *width], DType::BF16)?;
-                e.insert([b0, b1]);
-            }
+        for ((name, width), rows) in act_slots {
+            let shape = [rows.capacity(max_m), *width];
+            let b0 = Tensor::zeros(ctx, &shape, DType::BF16)?;
+            let b1 = Tensor::zeros(ctx, &shape, DType::BF16)?;
+            slots.entry(name.clone()).or_default().insert(*width, [b0, b1]);
         }
         Ok(Self { slots })
     }
@@ -555,11 +576,11 @@ fn collect_layer_act_slots(h: usize, layer: &LoadedLayer) -> Vec<(String, usize)
     collect_act_slots_inner(h, "mtp_x", std::slice::from_ref(layer))
 }
 
-fn collect_act_slots(
-    spec: &ModelGraphSpec,
-    layers: &[LoadedLayer],
-) -> Vec<(String, usize)> {
+fn collect_act_slots(spec: &ModelGraphSpec, layers: &[LoadedLayer]) -> ActSlots {
     collect_act_slots_inner(spec.dims.hidden_size, "x", layers)
+        .into_iter()
+        .map(|slot| (slot, ActRows::Prefill))
+        .collect()
 }
 
 fn collect_act_slots_inner(
@@ -654,31 +675,31 @@ struct GdnScratchCfg {
     max_v_dim: usize,
     max_v_heads: usize,
     max_k_heads: usize,
+    max_proj_bf16: usize,
 }
 
 impl GdnScratchCfg {
-    #[allow(clippy::too_many_arguments)]
-    fn record(
-        &mut self,
-        qkv_dim: usize,
-        v_dim: usize,
-        k_heads: usize,
-        v_heads: usize,
-        head_dim: usize,
-        conv_kernel: usize,
-        tiled_key_heads: bool,
-    ) {
-        if head_dim == qwen36::GDN_DIM && conv_kernel == 4 {
-            if tiled_key_heads {
-                self.has_tiled = true;
-            } else {
-                self.has_grouped = true;
-            }
-            self.max_qkv_dim = self.max_qkv_dim.max(qkv_dim);
-            self.max_v_dim = self.max_v_dim.max(v_dim);
-            self.max_v_heads = self.max_v_heads.max(v_heads);
-            self.max_k_heads = self.max_k_heads.max(k_heads);
+    fn record(&mut self, gdn: &LoadedGdn) {
+        if gdn.head_dim != qwen36::GDN_DIM || gdn.conv_kernel != 4 {
+            return;
         }
+        if gdn.tiled_key_heads {
+            self.has_tiled = true;
+            // Only affine inputs can take the BF16 staging route in
+            // dispatch_gdn_f32_proj. Each cast releases the shared buffer.
+            for w in [&gdn.qkv, &gdn.gate, &gdn.alpha, &gdn.beta] {
+                if matches!(w, LinearWeights::Affine(_)) {
+                    self.max_proj_bf16 = self.max_proj_bf16.max(w.out_features());
+                }
+            }
+        } else {
+            self.has_grouped = true;
+        }
+        let qkv_dim = (2 * gdn.k_heads + gdn.v_heads) * gdn.head_dim;
+        self.max_qkv_dim = self.max_qkv_dim.max(qkv_dim);
+        self.max_v_dim = self.max_v_dim.max(gdn.v_heads * gdn.head_dim);
+        self.max_v_heads = self.max_v_heads.max(gdn.v_heads);
+        self.max_k_heads = self.max_k_heads.max(gdn.k_heads);
     }
 }
 
@@ -745,6 +766,14 @@ struct GdnTiledScratch {
     /// Optional staging for `qwen36::gdn` chunked WY matrix-unit prefill.
     gchunk: Option<[Tensor; 5]>,
     gchunk_max_m: usize,
+    /// Precomputed `(decay, beta)` or `(log_decay, beta)` gate pairs for
+    /// hoisted `qwen36::gdn_with_prep` (`[max_m_pad * max_v_heads * 2]` F32).
+    gates_f32: Tensor,
+    /// Optional 5-tensor staging for non-NAX M8 32-row two-pass chunked GDN
+    /// prefill (`qwen36_gdn_wy_m8` + `qwen36_gdn_scan_m8`), gated by hardware
+    /// capability (`qwen36::gdn_m8_chunk_supported`).
+    m8_chunk: Option<[Tensor; 5]>,
+    m8_max_m: usize,
 }
 
 struct GdnGroupedScratch {
@@ -780,6 +809,26 @@ impl GdnScratch {
             } else {
                 (None, 0)
             };
+            let (m8_chunk, m8_max_m) = if max_m >= qwen36::GDN_M8_CHUNK_MIN_ROWS
+                && cfg.max_k_heads > 0
+                && cfg.max_v_heads > 0
+                && qwen36::gdn_m8_chunk_supported(ctx)
+            {
+                let shapes = qwen36::gdn_m8_chunk_shapes(
+                    max_m,
+                    cfg.max_k_heads,
+                    cfg.max_v_heads,
+                );
+                let t = |i: usize| Tensor::zeros(ctx, &[shapes[i].0], shapes[i].1);
+                (Some([t(0)?, t(1)?, t(2)?, t(3)?, t(4)?]), max_m)
+            } else {
+                (None, 0)
+            };
+            let gates_rows = if m8_chunk.is_some() {
+                max_m.next_multiple_of(qwen36::GDN_M8_CHUNK)
+            } else {
+                max_m
+            };
             Some(GdnTiledScratch {
                 qkv_f32: Tensor::zeros(ctx, &[max_m * cfg.max_qkv_dim], DType::F32)?,
                 gate_f32: Tensor::zeros(ctx, &[max_m * cfg.max_v_dim], DType::F32)?,
@@ -790,14 +839,18 @@ impl GdnScratch {
                 y_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_v_dim], DType::BF16)?,
                 proj_bf16: Tensor::zeros(
                     ctx,
-                    &[
-                        max_m,
-                        cfg.max_qkv_dim.max(cfg.max_v_dim).max(cfg.max_v_heads).max(1),
-                    ],
+                    &[(max_m * cfg.max_proj_bf16).max(1)],
                     DType::BF16,
                 )?,
                 gchunk,
                 gchunk_max_m,
+                gates_f32: Tensor::zeros(
+                    ctx,
+                    &[gates_rows * cfg.max_v_heads.max(1) * 2],
+                    DType::F32,
+                )?,
+                m8_chunk,
+                m8_max_m,
             })
         } else {
             None
@@ -1717,7 +1770,7 @@ pub(crate) struct LoadedGraph {
     prefill_chunk: usize,
     /// Precomputed `(slot_name, width)` activation slots allocated once in
     /// [`ExecScratch::new`].
-    act_slots: Vec<(String, usize)>,
+    act_slots: ActSlots,
     gdn_scratch_cfg: Option<GdnScratchCfg>,
     moe_scratch_cfg: Option<MoeScratchCfg>,
     dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
@@ -2274,6 +2327,11 @@ impl GraphRunner {
         Ok(Self { ctx, graph, max_seq, state, exec, logits_buf })
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn dequant_scratch_bytes(&self) -> usize {
+        self.exec.dequant_scratch.byte_len()
+    }
+
     /// The loaded [`ModelGraphSpec`].
     pub fn spec(&self) -> &ModelGraphSpec {
         &self.graph.spec
@@ -2287,6 +2345,11 @@ impl GraphRunner {
     /// Number of recurrent Gated DeltaNet states allocated by this runner.
     pub fn gdn_layer_count(&self) -> usize {
         self.graph.gdn_shapes.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tiled_proj_scratch_elems(&self) -> Option<usize> {
+        Some(self.exec.gdn.as_ref()?.tiled.as_ref()?.proj_bf16.numel())
     }
 
     /// Configured KV-cache capacity.
@@ -2396,3 +2459,7 @@ fn top_k_probs(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     pairs.truncate(k);
     pairs
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/runner_slots.rs"]
+mod slots_tests;
