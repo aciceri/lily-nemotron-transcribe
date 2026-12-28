@@ -2081,24 +2081,53 @@ fn resolve_experts_begin<'a>(
     moe_w: &'a MoeWeights,
     indices: &Tensor,
     count: usize,
-) -> Result<Option<(&'a crate::metal::SharedEvent, u64)>> {
+) -> Result<Option<PendingExperts<'a>>> {
     if let Some((link, layer)) = &moe_w.cache {
+        // A pass of milliseconds stays one command buffer: the cache thread
+        // answers it while it runs. Prefill passes can wait too long for that.
+        if pass.is_short()
+            && let Some(seq) =
+                link.encode_direct_request(pass, *layer, indices, count)?
+        {
+            return Ok(Some(PendingExperts {
+                ready: &link.ready,
+                seq,
+                direct: Some(link),
+            }));
+        }
         let seq = link.enqueue(*layer, indices, count);
         pass.on_abandon(link.canceller(seq));
         pass.signal_event(&link.routed, seq)?;
-        return Ok(Some((&link.ready, seq)));
+        return Ok(Some(PendingExperts { ready: &link.ready, seq, direct: None }));
     }
     Ok(None)
+}
+
+/// A resolution [`resolve_experts_begin`] started.
+#[derive(Clone, Copy)]
+struct PendingExperts<'a> {
+    ready: &'a crate::metal::SharedEvent,
+    /// `ready` at this value: every routed expert is loaded.
+    seq: u64,
+    /// The cache that answers the running pass, instead of raising `ready`
+    /// for the next command buffer.
+    direct: Option<&'a crate::experts::expert_cache::ExpertCacheLink>,
 }
 
 /// Waits for a [`resolve_experts_begin`] resolution to complete on the GPU and
 /// marks it as the pass's polling milestone.
 fn resolve_experts_wait(
     pass: &ComputePass<'_>,
-    pending: Option<(&crate::metal::SharedEvent, u64)>,
+    pending: Option<PendingExperts<'_>>,
 ) -> Result<()> {
-    if let Some((ready, seq)) = pending {
-        pass.wait_event(ready, seq)?;
+    if let Some(PendingExperts { ready, seq, direct }) = pending {
+        match direct {
+            Some(link) => {
+                link.encode_direct_wait(pass, seq)?;
+                pass.level_barrier(&[])?;
+            }
+            None => pass.wait_event(ready, seq)?,
+        }
         // The last cached layer's resolution leaves only that layer's
         // experts and the pass's tail to run: a polled wait for the pass
         // blocks until then and polls only that tail, instead of keeping a

@@ -1202,7 +1202,9 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
         (0..n).map(|_| (next_u32() as f32 / u32::MAX as f32 - 0.5) * 0.5).collect()
     };
 
-    for m in [1usize, 3, 8] {
+    let mut directs = 0usize;
+    // Single rows again after the sweep evicted what they route to.
+    for m in [1usize, 3, 8, 1] {
         let pairs = m * used;
         let x = Tensor::from_f32_as_bf16(&ctx, &rand_f32(m * hidden), &[m * hidden])
             .unwrap();
@@ -1236,9 +1238,21 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
             let out_cch = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
 
             let pass = ctx.begin().unwrap();
-            let seq = link.enqueue(layer, &tsel, pairs);
-            pass.signal_event(&link.routed, seq).unwrap();
-            pass.wait_event(&link.ready, seq).unwrap();
+            // Single rows as decode sends them, answered inside the pass.
+            let direct = (m == 1)
+                .then(|| {
+                    link.encode_direct_request(&pass, layer, &tsel, pairs).unwrap()
+                })
+                .flatten();
+            if let Some(seq) = direct {
+                directs += 1;
+                link.encode_direct_wait(&pass, seq).unwrap();
+                pass.memory_barrier().unwrap();
+            } else {
+                let seq = link.enqueue(layer, &tsel, pairs);
+                pass.signal_event(&link.routed, seq).unwrap();
+                pass.wait_event(&link.ready, seq).unwrap();
+            }
             if m == 1 {
                 moe_k::moe_remap_slots(&ctx, &pass, &tsel, &table, &slots_buf, pairs)
                     .unwrap();
@@ -1377,6 +1391,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
     }
     let stats = link.stats();
     assert!(stats.lookups > 0 && stats.misses > 0, "expected disk reloads: {stats:?}");
+    assert!(directs > 0, "no request was answered inside its pass");
     drop(cache);
 
     // Budget below the minimum 1-layer-per-bucket slab must fail rather than

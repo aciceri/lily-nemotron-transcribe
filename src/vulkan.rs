@@ -2187,11 +2187,18 @@ impl SharedEvent {
     }
 }
 
+/// A check every completed pass goes through before its results are used
+/// ([`MetalContext::watch`]): a message means the pass computed garbage
+/// without the driver noticing.
+pub type PassCheck = Arc<CheckFn>;
+type CheckFn = dyn Fn() -> Option<String> + Send + Sync;
+
 /// First GPU error, context-wide.
 #[derive(Default)]
 struct Fault {
     message: Mutex<Option<String>>,
     set: AtomicBool,
+    checks: Mutex<Vec<std::sync::Weak<CheckFn>>>,
 }
 
 impl Fault {
@@ -2206,7 +2213,20 @@ impl Fault {
         self.set.load(Ordering::Acquire)
     }
 
+    fn watch(&self, check: &PassCheck) {
+        let mut checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+        checks.retain(|c| c.strong_count() > 0);
+        checks.push(Arc::downgrade(check));
+    }
+
     fn check(&self) -> Result<()> {
+        let failed = {
+            let checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+            checks.iter().find_map(|c| c.upgrade().and_then(|c| c()))
+        };
+        if let Some(message) = failed {
+            self.record(message);
+        }
         if !self.is_set() {
             return Ok(());
         }
@@ -3931,6 +3951,12 @@ impl MetalContext {
         self.fault.message()
     }
 
+    /// Asks `check` whenever a pass completes, for as long as the caller
+    /// keeps it.
+    pub fn watch(&self, check: &PassCheck) {
+        self.fault.watch(check);
+    }
+
     /// Records a fault as if the GPU had reported `message`.
     pub fn inject_fault(&self, message: &str) {
         self.fault.record(message.to_owned());
@@ -4540,6 +4566,11 @@ impl<'a> ComputePass<'a> {
         self.short.set(true);
     }
 
+    /// Whether [`Self::set_short`] was called.
+    pub fn is_short(&self) -> bool {
+        self.short.get()
+    }
+
     /// Names the pass in the per-kernel profile ([`profile`]).
     pub fn set_label(&self, label: &'static str) {
         self.label.set(label);
@@ -5049,6 +5080,31 @@ impl<'a> ComputePass<'a> {
                         .set((driver + recording.elapsed().as_nanos() as u64, whole));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Makes all prior dispatches' writes visible to the host while the
+    /// command buffer still runs.
+    pub fn host_read_barrier(&self) -> Result<()> {
+        let open = self.open.borrow();
+        if let Some(seg) = open.as_ref() {
+            let barriers = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            // SAFETY: the command buffer is recording.
+            unsafe {
+                self.ctx.dev.device.cmd_pipeline_barrier(
+                    seg.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST
+                        | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &barriers,
+                    &[],
+                    &[],
+                )
+            };
         }
         Ok(())
     }

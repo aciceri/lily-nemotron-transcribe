@@ -24,3 +24,46 @@ void main() {
     }
 }
 #endif
+
+// The host round trip of a cached decode layer inside one command buffer
+// (src/experts/expert_cache.rs, `DirectLane`).
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer LaneU32 { uint v[]; };
+
+// Hands the routed ids of request `seq` to the cache thread. Nothing orders
+// the words' way to memory, so each carries the request's tag above its id and
+// the thread takes them once all do. An id past 16 bits comes from a corrupt pass and stays invalid.
+#ifdef KERNEL_expert_cache_post
+void main() {
+    LaneU32 post = LaneU32(arg(0));
+    uint tag = arg_u32(2), n = arg_u32(3);
+    for (uint i = 0; i < n; i++) {
+        atomicStore(post.v[i], (tag << 16) | min(U32(arg(1)).v[i], 0xffffu), gl_ScopeDevice,
+                    gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    }
+}
+#endif
+
+// Waits until the cache thread has answered request `seq`. A shader that
+// loads one word again and again gets its own cached copy, volatile or not
+// (measured 2026-12-28), so the thread writes the answer to `lines` cache
+// lines and each look loads the next one, which no cache holds yet. The
+// pause between looks grows by a sixteenth, so a look comes at most about a
+// sixteenth of the wait late and the last one after more than a second.
+// Giving up is recorded in `failed` and ends every later wait at once.
+#ifdef KERNEL_expert_cache_await
+void main() {
+    LaneU32 answer = LaneU32(arg(0)), failed = LaneU32(arg(1));
+    uint seq = arg_u32(2), lines = arg_u32(3), pause = 4u;
+    for (uint i = 0; i < lines; i++) {
+        uint seen = atomicLoad(answer.v[32u * i], gl_ScopeDevice,
+                               gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        if (int(seen - seq) >= 0) return;
+        for (uint j = 0; j < pause; j++) {
+            if (atomicLoad(failed.v[0], gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                           gl_SemanticsAcquire) != 0u) return;
+        }
+        pause += max(pause / 16u, 1u);
+    }
+    failed.v[0] = seq;
+}
+#endif
