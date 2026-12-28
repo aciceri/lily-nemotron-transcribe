@@ -865,6 +865,9 @@ pub(crate) struct Qwen4ExpGraphExec {
     kv_format: KvFormat,
     cached_states: CachedStates,
     prefill_chunk: usize,
+    /// Prompt tokens a layer-major prefill takes together, 0 without one. The
+    /// loader sets it where its memory plan has room for the streams.
+    layer_group: usize,
     prefill_upfront: bool,
     context_cap: usize,
     planned_memory: Option<u64>,
@@ -1091,8 +1094,12 @@ impl Qwen4ExpGraphExec {
 
     /// The size of a layer-major prefill's groups, when this model uses them.
     fn layer_group_rows(&self) -> Option<usize> {
-        let rows = layer_group_rows();
-        (self.expert_cache.is_some() && rows > self.prefill_chunk).then_some(rows)
+        #[cfg(target_os = "linux")]
+        if self.ane_prefill.is_some() {
+            return None;
+        }
+        (self.expert_cache.is_some() && self.layer_group > self.prefill_chunk)
+            .then_some(self.layer_group)
     }
 
     /// How many prompt tokens to feed at once when callers would feed

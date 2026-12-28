@@ -33,10 +33,18 @@ fn layer_major_prefill_matches_chunk_major_bit_exact() {
     group.rows = 2 * chunk;
 
     let mut group = Some(group);
-    for len in [2 * chunk, 3 * chunk, 4 * chunk + chunk / 2 + 3] {
+    // Short last chunks inside a group take other kernels than full ones.
+    for len in [
+        chunk + 5,
+        chunk + 12,
+        chunk + 300,
+        2 * chunk,
+        3 * chunk,
+        4 * chunk + chunk / 2 + 3,
+    ] {
         let tokens: Vec<u32> =
             (0..len as u32).map(|i| 1000 + i.wrapping_mul(7919) % 50_000).collect();
-        let mut run = |scratch: &mut Qwen4ExpGraphBatchScratch| {
+        let run = |scratch: &mut Qwen4ExpGraphBatchScratch| {
             let mut state = exec.new_state(&ctx, len + 8).expect("state");
             let first = exec
                 .prefill(&ctx, &mut state, scratch, &tokens, true)

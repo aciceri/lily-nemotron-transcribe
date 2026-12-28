@@ -107,12 +107,15 @@ Environment and CLI controls:
    of up to 8192 tokens: every chunk of the group passes a layer before the
    first enters the next, so a layer's experts are read once per group
    instead of once per chunk. The chunks and their order within a layer stay
-   the same, and so does the output. The group's residual streams take
-   128 MiB, which come out of the expert slots, and a cancelled request stops
-   between groups. Images, looped layers, all-position logits and ANE prefill
-   keep the chunk order. The chunk stays at 512 rows. A larger
-   `LILY_PREFILL_CHUNK` makes room for its scratch and prefills faster, but
-   it can round differently.
+   the same, and so does the output. The group's residual streams (128 MiB
+   for Qwen4-35B-A3B) come out of the expert slots. A model that fits without
+   streaming, or a limit without room for them, keeps the chunk order, as do
+   images, looped layers, all-position logits, ANE prefill, safetensors
+   checkpoints and prompts prefilled between other requests' decode steps.
+   A cancelled request stops between groups, not between chunks. The reserve
+   leaves the chunk the size the memory limit allows. Setting a larger
+   `LILY_PREFILL_CHUNK` also reserves its scratch and prefills faster, but it
+   can round differently.
 3. **Scan-resistant eviction:** prefill sweeps evict prefill-loaded slots MRU
    (falling back to LRU among decode-hot slots) so sequential layer scans and
    looped models recycle a rolling window instead of thrashing the hot
