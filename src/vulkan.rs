@@ -2187,6 +2187,17 @@ impl SharedEvent {
     }
 }
 
+/// Records a fault of the context from another thread, for a host error that
+/// leaves a pass already running with wrong inputs.
+#[derive(Clone)]
+pub struct FaultReporter(Arc<Fault>);
+
+impl FaultReporter {
+    pub fn report(&self, message: String) {
+        self.0.record(message);
+    }
+}
+
 /// First GPU error, context-wide.
 #[derive(Default)]
 struct Fault {
@@ -3931,6 +3942,11 @@ impl MetalContext {
         self.fault.message()
     }
 
+    /// See [`FaultReporter`].
+    pub fn fault_reporter(&self) -> FaultReporter {
+        FaultReporter(self.fault.clone())
+    }
+
     /// Records a fault as if the GPU had reported `message`.
     pub fn inject_fault(&self, message: &str) {
         self.fault.record(message.to_owned());
@@ -4540,6 +4556,11 @@ impl<'a> ComputePass<'a> {
         self.short.set(true);
     }
 
+    /// Whether [`Self::set_short`] was called.
+    pub fn is_short(&self) -> bool {
+        self.short.get()
+    }
+
     /// Names the pass in the per-kernel profile ([`profile`]).
     pub fn set_label(&self, label: &'static str) {
         self.label.set(label);
@@ -5049,6 +5070,31 @@ impl<'a> ComputePass<'a> {
                         .set((driver + recording.elapsed().as_nanos() as u64, whole));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Makes all prior dispatches' writes visible to the host while the
+    /// command buffer still runs.
+    pub fn host_read_barrier(&self) -> Result<()> {
+        let open = self.open.borrow();
+        if let Some(seg) = open.as_ref() {
+            let barriers = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            // SAFETY: the command buffer is recording.
+            unsafe {
+                self.ctx.dev.device.cmd_pipeline_barrier(
+                    seg.cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST
+                        | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &barriers,
+                    &[],
+                    &[],
+                )
+            };
         }
         Ok(())
     }

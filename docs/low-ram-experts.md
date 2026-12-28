@@ -68,6 +68,8 @@ Environment and CLI controls:
   `500`; `0` disables decay).
 - `LILY_EXPERT_ADAPT=0`: record live counts without promoting LRU slots into
   pinned roles.
+- `LILY_EXPERT_DIRECT=0`: end the command buffer at every cached GGUF decode
+  layer instead of answering the running pass (for A/B measurements).
 
 ## Architecture (`src/experts/`)
 
@@ -85,6 +87,14 @@ Environment and CLI controls:
    routed expert IDs, resolves hits and misses through `SlotPolicy`, updates
    slot tables, and signals `ready`. Prefill passes submit layer by layer so
    long cold sweeps never hit the kernel GPU job timeout.
+
+   A GGUF decode or verify pass does not end its command buffer at each
+   layer. It posts the routed ids to shared memory, tagged with the request's
+   sequence number, and a small kernel looks for the answer before the
+   experts run (`DirectLane`). The GPU then waits for the read itself, so an
+   answer later than 600 ms faults the context instead of letting the kernel
+   run into the job timeout. The next layer still never starts before the
+   service thread has answered, and the output is bit-identical.
 3. **Scan-resistant eviction:** prefill sweeps evict prefill-loaded slots MRU
    (falling back to LRU among decode-hot slots) so sequential layer scans and
    looped models recycle a rolling window instead of thrashing the hot

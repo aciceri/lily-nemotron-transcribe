@@ -2,6 +2,9 @@
 //! requests a never-committed pass enqueued (`QueuedRequests`); of the
 //! read pool's dispatch (`run_claimed`); and of the GPU warmer (`Warmer`).
 
+use crate::kernels::elementwise::copy_words;
+use crate::metal::MetalContext;
+use crate::tensor::{DType, Tensor};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -44,6 +47,7 @@ fn enqueue(service: &Service, seqs: impl IntoIterator<Item = u64>) {
             ids: 0,
             count: 10,
             pos: None,
+            direct: false,
         });
     }
 }
@@ -1105,4 +1109,97 @@ fn overlapping_states_kv_accounting_preserves_surviving_state_on_drop() {
     svc.stop.store(true, Ordering::Release);
     svc.wake.notify_all();
     worker.join().expect("worker join");
+}
+
+/// Layers of one command buffer that each hand ids to the host and wait for
+/// its answer: the host gets the ids of that layer, and plain loads after the
+/// wait see the bytes it wrote just before answering, over ones the GPU had
+/// read a layer earlier.
+#[test]
+fn direct_lane_orders_host_writes_inside_a_command_buffer() {
+    const ROUNDS: usize = 40;
+    const N: usize = 4096;
+    let ctx = MetalContext::new().expect("context");
+    let Some(lane) = super::DirectLane::new(&ctx).expect("lane") else { return };
+    let host = lane.host();
+    let ids = Tensor::zeros(&ctx, &[8], DType::U32).expect("ids");
+    let data = Tensor::zeros(&ctx, &[N], DType::U32).expect("data");
+    let out = Tensor::zeros(&ctx, &[ROUNDS, N], DType::U32).expect("out");
+    let sources: Vec<Tensor> = (0..ROUNDS as u32)
+        .map(|r| {
+            let ids: Vec<u32> = (0..8).map(|i| r * 8 + i).collect();
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[8], DType::U32)
+                .expect("source")
+        })
+        .collect();
+    // Answers that come at once, within the first looks, and after many.
+    for (trip, delay_us) in [0u64, 20, 400].into_iter().enumerate() {
+        let first = (trip * ROUNDS) as u64 + 1;
+        let pass = ctx.begin_concurrent().expect("pass");
+        pass.set_short();
+        for (r, source) in sources.iter().enumerate() {
+            let seq = first + r as u64;
+            copy_words(&ctx, &pass, source, &ids).expect("ids");
+            pass.level_barrier(&[&ids]).expect("barrier");
+            lane.encode_post(&pass, seq, (&ids, 5)).expect("post");
+            lane.encode_wait(&pass, seq).expect("wait");
+            pass.level_barrier(&[]).expect("barrier");
+            copy_words(&ctx, &pass, &data, &out.view(r * N, &[N]).expect("row"))
+                .expect("read");
+            pass.level_barrier(&[&out]).expect("barrier");
+        }
+        let (host, bytes) = (host.clone(), data.contents_ptr() as usize);
+        let served = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let mut ids = Vec::new();
+            for r in 0..ROUNDS as u32 {
+                let seq = first + u64::from(r);
+                while !host.take(seq, &mut ids, 5) {
+                    assert!(began.elapsed().as_secs() < 5, "request {seq} not posted");
+                    std::hint::spin_loop();
+                }
+                assert_eq!(ids, (r * 8..r * 8 + 5).collect::<Vec<_>>());
+                std::thread::sleep(std::time::Duration::from_micros(delay_us));
+                for i in 0..N {
+                    // SAFETY: `data` outlives the thread, joined below, and
+                    // the GPU waits.
+                    unsafe { (bytes as *mut u32).add(i).write_volatile(seq as u32) };
+                }
+                host.signal(seq);
+            }
+        });
+        pass.commit_wait().expect("pass");
+        served.join().expect("host");
+        assert!(!lane.host().gave_up(), "the pass gave up waiting");
+        for (r, row) in out.to_u32().expect("out").chunks(N).enumerate() {
+            let want = first as u32 + r as u32;
+            assert!(row.iter().all(|&v| v == want), "stale bytes in round {r}");
+        }
+    }
+}
+
+/// A request nobody answers ends the wait, is recorded, and lets every later
+/// wait of the pass through.
+#[test]
+fn direct_lane_wait_is_bounded() {
+    let ctx = MetalContext::new().expect("context");
+    let Some(lane) = super::DirectLane::new(&ctx).expect("lane") else { return };
+    let (buffer, base) = lane.words.binding();
+    let pass = ctx.begin_concurrent().expect("pass");
+    for seq in 1..=40u64 {
+        // A few looks, not the second or so of a real wait.
+        pass.dispatch_at(
+            &lane.wait,
+            &[
+                (buffer, base + super::LaneHost::answer(seq)),
+                (buffer, base + super::LANE_FAILED),
+            ],
+            &[&(seq as u32).to_ne_bytes(), &24u32.to_ne_bytes()],
+            super::DirectLane::ONE,
+        )
+        .expect("wait");
+        pass.level_barrier(&[]).expect("barrier");
+    }
+    pass.commit_wait().expect("pass");
+    assert!(lane.host().gave_up());
 }

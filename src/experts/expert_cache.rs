@@ -57,7 +57,9 @@ use crate::config::QuantizationConfig;
 use crate::engine::LoadOptions;
 use crate::engine::memory::IdleMemoryPool;
 use crate::kernels::qwen_gguf::QWeight;
-use crate::metal::{MetalContext, SharedEvent};
+use crate::metal::{
+    ComputePass, FaultReporter, Grid, Kernel, MetalContext, MslVersion, SharedEvent,
+};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
@@ -456,6 +458,135 @@ struct Request {
     /// The position of the pass's first row, for a decode or verify pass
     /// ([`ExpertCacheLink::set_position`]); `None` for prefill.
     pos: Option<usize>,
+    /// The pass posts to the [`DirectLane`] and polls it for the answer,
+    /// instead of signalling `routed` and waiting for `ready`.
+    direct: bool,
+}
+
+/// Cache lines an answer is written to, one per look of the waiting kernel.
+const LANE_LINES: usize = 184;
+/// Bytes from one answer line to the next (the GPU's cache line).
+const LANE_LINE_BYTES: usize = 128;
+/// Answers in the ring: more than the layers of the passes in flight.
+const LANE_ANSWERS: usize = 256;
+/// Ids a request can post.
+const LANE_IDS: usize = 256;
+/// Offset of the word in which the waiting kernel records that it gave up.
+const LANE_FAILED: usize = LANE_IDS * 4;
+/// Bytes before the answers: the posted ids and the failed word.
+const LANE_HEAD_BYTES: usize = LANE_FAILED + LANE_LINE_BYTES;
+/// An answer later than this faults the context. The kernel looks for longer
+/// than a second, so it has not given up on any answer before then.
+const LANE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// The words through which a running pass asks the cache thread for a layer's
+/// experts and learns that they are loaded. Ending the command buffer at each
+/// layer, waiting for its completion and submitting the next one costs about
+/// 110 us per layer, 4.4 ms of a 22 ms token; this costs a few microseconds
+/// (2026-12-28, M5 Pro). The order of events is the same: the GPU does not
+/// pass the layer before the thread has answered.
+struct DirectLane {
+    words: Tensor,
+    post: Kernel,
+    wait: Kernel,
+    fault: FaultReporter,
+}
+
+/// [`DirectLane`] as the cache thread sees it.
+#[derive(Clone)]
+struct LaneHost {
+    words: usize,
+    fault: FaultReporter,
+}
+
+impl DirectLane {
+    /// `None` when turned off (`LILY_EXPERT_DIRECT=0`), and under the
+    /// per-kernel profile, which submits every dispatch alone.
+    fn new(ctx: &MetalContext) -> Result<Option<Self>> {
+        if std::env::var("LILY_EXPERT_DIRECT").as_deref() == Ok("0") || ctx.profiling()
+        {
+            return Ok(None);
+        }
+        let bytes = LANE_HEAD_BYTES + LANE_ANSWERS * LANE_LINES * LANE_LINE_BYTES;
+        Ok(Some(Self {
+            words: Tensor::zeros(ctx, &[bytes / 4], DType::U32)?,
+            post: ctx.pipeline("expert_cache_post", WARM_SRC, MslVersion::V3_1)?,
+            wait: ctx.pipeline("expert_cache_await", WARM_SRC, MslVersion::V3_1)?,
+            fault: ctx.fault_reporter(),
+        }))
+    }
+
+    fn host(&self) -> LaneHost {
+        LaneHost {
+            words: self.words.contents_ptr() as usize,
+            fault: self.fault.clone(),
+        }
+    }
+
+    const ONE: Grid = Grid::Threads { grid: (1, 1, 1), threadgroup: (1, 1, 1) };
+
+    fn encode_post(
+        &self,
+        pass: &ComputePass<'_>,
+        seq: u64,
+        (ids, count): (&Tensor, usize),
+    ) -> Result<()> {
+        pass.dispatch_at(
+            &self.post,
+            &[self.words.binding(), ids.binding()],
+            &[&(seq as u32).to_ne_bytes(), &(count as u32).to_ne_bytes()],
+            Self::ONE,
+        )?;
+        pass.host_read_barrier()
+    }
+
+    fn encode_wait(&self, pass: &ComputePass<'_>, seq: u64) -> Result<()> {
+        let (buffer, base) = self.words.binding();
+        pass.dispatch_at(
+            &self.wait,
+            &[(buffer, base + LaneHost::answer(seq)), (buffer, base + LANE_FAILED)],
+            &[&(seq as u32).to_ne_bytes(), &(LANE_LINES as u32).to_ne_bytes()],
+            Self::ONE,
+        )
+    }
+}
+
+impl LaneHost {
+    fn answer(seq: u64) -> usize {
+        LANE_HEAD_BYTES + (seq as usize % LANE_ANSWERS) * LANE_LINES * LANE_LINE_BYTES
+    }
+
+    fn word(&self, offset: usize) -> &AtomicU32 {
+        // SAFETY: an aligned word of the lane's buffer, which the cache keeps
+        // until the thread has been joined; the GPU accesses it atomically.
+        unsafe { &*((self.words + offset) as *const AtomicU32) }
+    }
+
+    /// Takes the `count` ids of request `seq`; false while a word of them has
+    /// not arrived.
+    fn take(&self, seq: u64, ids: &mut Vec<u32>, count: usize) -> bool {
+        ids.clear();
+        for i in 0..count {
+            let word = self.word(i * 4).load(Ordering::Acquire);
+            if word >> 16 != seq as u32 & 0xffff {
+                return false;
+            }
+            ids.push(word & 0xffff);
+        }
+        true
+    }
+
+    fn signal(&self, seq: u64) {
+        let base = Self::answer(seq);
+        for line in 0..LANE_LINES {
+            self.word(base + line * LANE_LINE_BYTES)
+                .store(seq as u32, Ordering::Release);
+        }
+    }
+
+    fn gave_up(&self) -> bool {
+        self.word(LANE_FAILED).load(Ordering::Acquire) != 0
+    }
 }
 
 struct Service {
@@ -734,6 +865,8 @@ pub struct ExpertCacheLink {
     service: Arc<Service>,
     /// What [`Self::set_position`] set.
     position: Cell<Option<usize>>,
+    /// `None` when the service thread does not answer there.
+    lane: Option<DirectLane>,
 }
 
 impl ExpertCacheLink {
@@ -753,6 +886,37 @@ impl ExpertCacheLink {
         self.enqueue_after(layer, ids, count, 0)
     }
 
+    /// [`Self::enqueue`] for a pass that goes on in the same command buffer:
+    /// encodes the request, whose ids an earlier level wrote, and returns its
+    /// sequence number for [`Self::encode_direct_wait`]. `None` when this
+    /// cache answers only through the events.
+    pub(crate) fn encode_direct_request(
+        &self,
+        pass: &ComputePass<'_>,
+        layer: usize,
+        ids: &Tensor,
+        count: usize,
+    ) -> Result<Option<u64>> {
+        let Some(lane) = self.lane.as_ref().filter(|_| count <= LANE_IDS) else {
+            return Ok(None);
+        };
+        let seq = self.push(layer, ids, count, 0, true);
+        pass.on_abandon(self.canceller(seq));
+        lane.encode_post(pass, seq, (ids, count))?;
+        Ok(Some(seq))
+    }
+
+    /// Holds the pass until request `seq` is answered; a level barrier must
+    /// follow before anything reads the experts.
+    pub(crate) fn encode_direct_wait(
+        &self,
+        pass: &ComputePass<'_>,
+        seq: u64,
+    ) -> Result<()> {
+        let lane = self.lane.as_ref().context("the expert cache has no direct lane")?;
+        lane.encode_wait(pass, seq)
+    }
+
     /// Delays the signal by `later` visits in this pass. The caller must
     /// keep these IDs separate until that wait and defer only fully pinned
     /// GGUF buckets. Each visit still registers its own cancellation hook.
@@ -763,6 +927,17 @@ impl ExpertCacheLink {
         count: usize,
         later: usize,
     ) -> u64 {
+        self.push(layer, ids, count, later, false)
+    }
+
+    fn push(
+        &self,
+        layer: usize,
+        ids: &Tensor,
+        count: usize,
+        later: usize,
+        direct: bool,
+    ) -> u64 {
         let seq = self.next_seq.get() + 1;
         self.next_seq.set(seq);
         let request = Request {
@@ -772,6 +947,7 @@ impl ExpertCacheLink {
             ids: ids.contents_ptr() as usize,
             count,
             pos: self.position.get(),
+            direct,
         };
         self.service
             .requests
@@ -1029,8 +1205,11 @@ impl<'a> ExpertCacheBuilder<'a> {
     }
 }
 
-fn new_link(ctx: &MetalContext) -> Result<Rc<ExpertCacheLink>> {
+/// `direct` for a cache whose service thread answers in the [`DirectLane`].
+fn new_link(ctx: &MetalContext, direct: bool) -> Result<Rc<ExpertCacheLink>> {
+    let lane = if direct { DirectLane::new(ctx)? } else { None };
     Ok(Rc::new(ExpertCacheLink {
+        lane,
         routed: ctx.new_shared_event()?,
         ready: ctx.new_watched_event()?,
         next_seq: Cell::new(0),
@@ -1100,7 +1279,7 @@ impl ExpertCache {
             })
         };
         let slot_of = alloc_slot_tables(ctx, layers, experts)?;
-        let link = new_link(ctx)?;
+        let link = new_link(ctx, false)?;
         Ok(Self {
             slab: CacheSlab::Affine(Box::new(AffineSlab {
                 gate: stack(n_slots * inter, hidden)?,
@@ -1167,7 +1346,7 @@ impl ExpertCache {
             total_slots += n_slots;
         }
         let slot_of = alloc_slot_tables(ctx, store.layers(), store.experts())?;
-        let link = new_link(ctx)?;
+        let link = new_link(ctx, true)?;
         Ok(Self {
             slab: CacheSlab::Gguf {
                 buckets,
@@ -1757,6 +1936,7 @@ impl ExpertCache {
         let layer_bucket = layer_bucket.clone();
         let service = self.link.service.clone();
         let (routed, ready) = (self.link.routed.clone(), self.link.ready.clone());
+        let lane = self.link.lane.as_ref().map(DirectLane::host);
         self.usage_out = usage_out.clone();
         self.worker =
             Some(std::thread::Builder::new().name("expert-cache".into()).spawn(
@@ -1775,6 +1955,7 @@ impl ExpertCache {
                         routed,
                         ready,
                         service,
+                        lane,
                     );
                     merge_gguf_usage(&runtimes, total_layers, experts)
                 },
@@ -3164,6 +3345,7 @@ fn serve_gguf(
     routed: SharedEvent,
     ready: SharedEvent,
     service: Arc<Service>,
+    lane: Option<LaneHost>,
 ) {
     let mut ids: Vec<u32> = Vec::new();
     let mut res = Resolution::default();
@@ -3232,7 +3414,12 @@ fn serve_gguf(
         let decode = request.count <= DECODE_IDS;
         let mut spins = 0u32;
         let mut cancelled = false;
-        while routed.signaled_value() < request.signal_seq {
+        let direct = lane.as_ref().filter(|_| request.direct);
+        let mut reached = || match direct {
+            Some(lane) => lane.take(request.seq, &mut ids, request.count),
+            None => routed.signaled_value() >= request.signal_seq,
+        };
+        while !reached() {
             spins += 1;
             if spins.is_multiple_of(4096) {
                 if service.stop.load(Ordering::Acquire) {
@@ -3253,12 +3440,14 @@ fn serve_gguf(
         }
         let seen = trace.as_ref().map_or(0, MissTrace::now);
         let seen_at = std::time::Instant::now();
-        // SAFETY: the pass wrote `count` ids at `ids` before signalling.
-        let routed_ids = unsafe {
-            core::slice::from_raw_parts(request.ids as *const u32, request.count)
-        };
-        ids.clear();
-        ids.extend_from_slice(routed_ids);
+        if direct.is_none() {
+            // SAFETY: the pass wrote `count` ids at `ids` before signalling.
+            let routed_ids = unsafe {
+                core::slice::from_raw_parts(request.ids as *const u32, request.count)
+            };
+            ids.clear();
+            ids.extend_from_slice(routed_ids);
+        }
         ids.sort_unstable();
         ids.dedup();
         service.lookups.fetch_add(ids.len() as u64, Ordering::Relaxed);
@@ -3334,6 +3523,16 @@ fn serve_gguf(
         let loaded = trace.as_ref().map_or(0, MissTrace::now);
         if waits && let Some(w) = warmer.as_ref() {
             w.release();
+        }
+        if let Some(lane) = direct {
+            lane.signal(request.seq);
+            if lane.gave_up() || seen_at.elapsed() > LANE_PATIENCE {
+                lane.fault.report(format!(
+                    "expert cache: loading layer {} took {:.0} ms, longer than a running pass can wait",
+                    request.layer,
+                    seen_at.elapsed().as_secs_f64() * 1e3
+                ));
+            }
         }
         if request.seq == request.signal_seq {
             ready.signal(request.seq);
