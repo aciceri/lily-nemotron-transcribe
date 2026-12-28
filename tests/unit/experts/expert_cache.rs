@@ -33,6 +33,7 @@ fn service() -> Arc<Service> {
         stale: AtomicU64::new(0),
         released: AtomicU64::new(0),
         skipped: AtomicU64::new(0),
+        lane_rests_to: AtomicU64::new(0),
         prefetch: Mutex::new(Default::default()),
     })
 }
@@ -1178,8 +1179,8 @@ fn direct_lane_orders_host_writes_inside_a_command_buffer() {
     }
 }
 
-/// A request nobody answers ends the wait, is recorded, and lets every later
-/// wait of the pass through.
+/// A request nobody answers ends the wait and lets every later wait of the
+/// pass through, and the pass reports an error instead of results.
 #[test]
 fn direct_lane_wait_is_bounded() {
     let ctx = MetalContext::new().expect("context");
@@ -1200,6 +1201,37 @@ fn direct_lane_wait_is_bounded() {
         .expect("wait");
         pass.level_barrier(&[]).expect("barrier");
     }
-    pass.commit_wait().expect("pass");
+    let Err(error) = pass.commit_wait() else {
+        panic!("the pass ran without its experts")
+    };
+    assert!(format!("{error:#}").contains("expert read"), "{error:#}");
     assert!(lane.host().gave_up());
+}
+
+/// Ids left from an earlier request never pass for a later one's, and a word
+/// never written passes for none.
+#[test]
+fn direct_lane_takes_each_post_once() {
+    let ctx = MetalContext::new().expect("context");
+    let Some(lane) = super::DirectLane::new(&ctx).expect("lane") else { return };
+    let host = lane.host();
+    let mut got = Vec::new();
+    for seq in [0u64, 0xffff, 0x1_0000] {
+        assert!(!host.take(seq, &mut got, 4), "unwritten words taken for {seq}");
+    }
+    let ids = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[3u32, 0, 9, 7]),
+        &[4],
+        DType::U32,
+    )
+    .expect("ids");
+    let pass = ctx.begin_concurrent().expect("pass");
+    lane.encode_post(&pass, 5, (&ids, 4)).expect("post");
+    pass.commit_wait().expect("pass");
+    assert!(!host.take(6, &mut got, 4));
+    assert!(host.take(5, &mut got, 4));
+    assert_eq!(got, [3, 0, 9, 7]);
+    // The same tag, a full round later.
+    assert!(!host.take(5 + 0xffff, &mut got, 4));
 }

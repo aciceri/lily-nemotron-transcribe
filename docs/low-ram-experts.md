@@ -91,10 +91,14 @@ Environment and CLI controls:
    A GGUF decode or verify pass does not end its command buffer at each
    layer. It posts the routed ids to shared memory, tagged with the request's
    sequence number, and a small kernel looks for the answer before the
-   experts run (`DirectLane`). The GPU then waits for the read itself, so an
-   answer later than 600 ms faults the context instead of letting the kernel
-   run into the job timeout. The next layer still never starts before the
-   service thread has answered, and the output is bit-identical.
+   experts run (`DirectLane`). The next layer still never starts before the
+   service thread has answered, and the output is bit-identical. The GPU
+   waits for the read itself, inside one job of about two seconds. After a
+   read of more than 20 ms the next 4096 requests therefore go through the
+   events again. A read that stalls for more than about a second ends the
+   wait: the pass reports an error, its results are refused, and the model
+   has to be reloaded, where the events would have waited up to 30 s. Passes
+   that route more than 256 ids always use the events.
 3. **Scan-resistant eviction:** prefill sweeps evict prefill-loaded slots MRU
    (falling back to LRU among decode-hot slots) so sequential layer scans and
    looped models recycle a rolling window instead of thrashing the hot

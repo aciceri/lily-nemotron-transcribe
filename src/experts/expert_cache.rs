@@ -58,7 +58,7 @@ use crate::engine::LoadOptions;
 use crate::engine::memory::IdleMemoryPool;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::metal::{
-    ComputePass, FaultReporter, Grid, Kernel, MetalContext, MslVersion, SharedEvent,
+    ComputePass, Grid, Kernel, MetalContext, MslVersion, PassCheck, SharedEvent,
 };
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
@@ -475,9 +475,13 @@ const LANE_IDS: usize = 256;
 const LANE_FAILED: usize = LANE_IDS * 4;
 /// Bytes before the answers: the posted ids and the failed word.
 const LANE_HEAD_BYTES: usize = LANE_FAILED + LANE_LINE_BYTES;
-/// An answer later than this faults the context. The kernel looks for longer
-/// than a second, so it has not given up on any answer before then.
-const LANE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(600);
+/// An answer slower than this sends the next [`LANE_REST`] requests through
+/// the events. The driver gives a job about two seconds and a direct pass is
+/// one job, so its layers' waits add up, where the events end the job at each
+/// layer.
+const LANE_SLOW: std::time::Duration = std::time::Duration::from_millis(20);
+/// About a hundred tokens of a 40-layer model.
+const LANE_REST: u64 = 4096;
 
 /// The words through which a running pass asks the cache thread for a layer's
 /// experts and learns that they are loaded. Ending the command buffer at each
@@ -486,17 +490,19 @@ const LANE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(600)
 /// (2026-12-28, M5 Pro). The order of events is the same: the GPU does not
 /// pass the layer before the thread has answered.
 struct DirectLane {
+    /// Faults the context when the kernel gave up on an answer: the pass ran
+    /// on without its experts, so no result of it may be used. It reads `words`
+    /// through a pointer, so it is declared, and dropped, before them.
+    _check: PassCheck,
     words: Tensor,
     post: Kernel,
     wait: Kernel,
-    fault: FaultReporter,
 }
 
 /// [`DirectLane`] as the cache thread sees it.
 #[derive(Clone)]
 struct LaneHost {
     words: usize,
-    fault: FaultReporter,
 }
 
 impl DirectLane {
@@ -508,19 +514,24 @@ impl DirectLane {
             return Ok(None);
         }
         let bytes = LANE_HEAD_BYTES + LANE_ANSWERS * LANE_LINES * LANE_LINE_BYTES;
+        let words = Tensor::zeros(ctx, &[bytes / 4], DType::U32)?;
+        let host = LaneHost { words: words.contents_ptr() as usize };
+        let check: PassCheck = Arc::new(move || {
+            host.gave_up().then(|| {
+                "an expert read took longer than a running pass can wait".to_owned()
+            })
+        });
+        ctx.watch(&check);
         Ok(Some(Self {
-            words: Tensor::zeros(ctx, &[bytes / 4], DType::U32)?,
+            words,
             post: ctx.pipeline("expert_cache_post", WARM_SRC, MslVersion::V3_1)?,
             wait: ctx.pipeline("expert_cache_await", WARM_SRC, MslVersion::V3_1)?,
-            fault: ctx.fault_reporter(),
+            _check: check,
         }))
     }
 
     fn host(&self) -> LaneHost {
-        LaneHost {
-            words: self.words.contents_ptr() as usize,
-            fault: self.fault.clone(),
-        }
+        LaneHost { words: self.words.contents_ptr() as usize }
     }
 
     const ONE: Grid = Grid::Threads { grid: (1, 1, 1), threadgroup: (1, 1, 1) };
@@ -534,7 +545,7 @@ impl DirectLane {
         pass.dispatch_at(
             &self.post,
             &[self.words.binding(), ids.binding()],
-            &[&(seq as u32).to_ne_bytes(), &(count as u32).to_ne_bytes()],
+            &[&LaneHost::tag(seq).to_ne_bytes(), &(count as u32).to_ne_bytes()],
             Self::ONE,
         )?;
         pass.host_read_barrier()
@@ -562,16 +573,25 @@ impl LaneHost {
         unsafe { &*((self.words + offset) as *const AtomicU32) }
     }
 
+    /// What marks request `seq`'s ids. Never 0, which marks a taken word.
+    fn tag(seq: u64) -> u32 {
+        (seq % 0xffff) as u32 + 1
+    }
+
     /// Takes the `count` ids of request `seq`; false while a word of them has
-    /// not arrived.
+    /// not arrived. Taken words are cleared, so none is left to match when the
+    /// tags come round again; the pass posts no more before its answer.
     fn take(&self, seq: u64, ids: &mut Vec<u32>, count: usize) -> bool {
         ids.clear();
         for i in 0..count {
             let word = self.word(i * 4).load(Ordering::Acquire);
-            if word >> 16 != seq as u32 & 0xffff {
+            if word >> 16 != Self::tag(seq) {
                 return false;
             }
             ids.push(word & 0xffff);
+        }
+        for i in 0..count {
+            self.word(i * 4).store(0, Ordering::Relaxed);
         }
         true
     }
@@ -624,6 +644,8 @@ struct Service {
     /// Requests skipped because their pass was dropped (`QueuedRequests`),
     /// counted at the thread, so the ones the queue purge did not catch.
     skipped: AtomicU64,
+    /// Requests up to this one go through the events ([`LANE_SLOW`]).
+    lane_rests_to: AtomicU64,
     /// What the prefetch from a prediction file did, if one is served.
     prefetch: Mutex<PrefetchCounts>,
 }
@@ -897,7 +919,10 @@ impl ExpertCacheLink {
         ids: &Tensor,
         count: usize,
     ) -> Result<Option<u64>> {
-        let Some(lane) = self.lane.as_ref().filter(|_| count <= LANE_IDS) else {
+        let resting =
+            self.next_seq.get() < self.service.lane_rests_to.load(Ordering::Relaxed);
+        let Some(lane) = self.lane.as_ref().filter(|_| count <= LANE_IDS && !resting)
+        else {
             return Ok(None);
         };
         let seq = self.push(layer, ids, count, 0, true);
@@ -1233,6 +1258,7 @@ fn new_link(ctx: &MetalContext, direct: bool) -> Result<Rc<ExpertCacheLink>> {
             stale: AtomicU64::new(0),
             released: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
+            lane_rests_to: AtomicU64::new(0),
             prefetch: Mutex::new(PrefetchCounts::default()),
         }),
     }))
@@ -3425,7 +3451,11 @@ fn serve_gguf(
                 if service.stop.load(Ordering::Acquire) {
                     return;
                 }
-                if service.is_cancelled(request.seq) {
+                // A pass that gave up overwrote its ids and never posts these
+                // again; its results are refused ([`DirectLane`]).
+                if service.is_cancelled(request.seq)
+                    || direct.is_some_and(LaneHost::gave_up)
+                {
                     cancelled = true;
                     break;
                 }
@@ -3526,12 +3556,8 @@ fn serve_gguf(
         }
         if let Some(lane) = direct {
             lane.signal(request.seq);
-            if lane.gave_up() || seen_at.elapsed() > LANE_PATIENCE {
-                lane.fault.report(format!(
-                    "expert cache: loading layer {} took {:.0} ms, longer than a running pass can wait",
-                    request.layer,
-                    seen_at.elapsed().as_secs_f64() * 1e3
-                ));
+            if seen_at.elapsed() > LANE_SLOW {
+                service.lane_rests_to.store(request.seq + LANE_REST, Ordering::Relaxed);
             }
         }
         if request.seq == request.signal_seq {

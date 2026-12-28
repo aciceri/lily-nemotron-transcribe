@@ -2187,22 +2187,18 @@ impl SharedEvent {
     }
 }
 
-/// Records a fault of the context from another thread, for a host error that
-/// leaves a pass already running with wrong inputs.
-#[derive(Clone)]
-pub struct FaultReporter(Arc<Fault>);
-
-impl FaultReporter {
-    pub fn report(&self, message: String) {
-        self.0.record(message);
-    }
-}
+/// A check every completed pass goes through before its results are used
+/// ([`MetalContext::watch`]): a message means the pass computed garbage
+/// without the driver noticing.
+pub type PassCheck = Arc<CheckFn>;
+type CheckFn = dyn Fn() -> Option<String> + Send + Sync;
 
 /// First GPU error, context-wide.
 #[derive(Default)]
 struct Fault {
     message: Mutex<Option<String>>,
     set: AtomicBool,
+    checks: Mutex<Vec<std::sync::Weak<CheckFn>>>,
 }
 
 impl Fault {
@@ -2217,7 +2213,20 @@ impl Fault {
         self.set.load(Ordering::Acquire)
     }
 
+    fn watch(&self, check: &PassCheck) {
+        let mut checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+        checks.retain(|c| c.strong_count() > 0);
+        checks.push(Arc::downgrade(check));
+    }
+
     fn check(&self) -> Result<()> {
+        let failed = {
+            let checks = self.checks.lock().unwrap_or_else(|e| e.into_inner());
+            checks.iter().find_map(|c| c.upgrade().and_then(|c| c()))
+        };
+        if let Some(message) = failed {
+            self.record(message);
+        }
         if !self.is_set() {
             return Ok(());
         }
@@ -3942,9 +3951,10 @@ impl MetalContext {
         self.fault.message()
     }
 
-    /// See [`FaultReporter`].
-    pub fn fault_reporter(&self) -> FaultReporter {
-        FaultReporter(self.fault.clone())
+    /// Asks `check` whenever a pass completes, for as long as the caller
+    /// keeps it.
+    pub fn watch(&self, check: &PassCheck) {
+        self.fault.watch(check);
     }
 
     /// Records a fault as if the GPU had reported `message`.
