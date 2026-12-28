@@ -70,6 +70,9 @@ Environment and CLI controls:
   pinned roles.
 - `LILY_EXPERT_DIRECT=0`: end the command buffer at every cached GGUF decode
   layer instead of answering the running pass (for A/B measurements).
+- `LILY_PREFILL_LAYER_GROUP=<tokens>`: prompt tokens a Qwen4 prefill takes
+  through the layers together (default `8192`, `0` runs each chunk through
+  all layers first).
 
 ## Architecture (`src/experts/`)
 
@@ -99,6 +102,17 @@ Environment and CLI controls:
    wait: the pass reports an error, its results are refused, and the model
    has to be reloaded, where the events would have waited up to 30 s. Passes
    that route more than 256 ids always use the events.
+
+   A Qwen4 text prompt longer than one chunk runs layer by layer over groups
+   of up to 8192 tokens: every chunk of the group passes a layer before the
+   first enters the next, so a layer's experts are read once per group
+   instead of once per chunk. The chunks and their order within a layer stay
+   the same, and so does the output. The group's residual streams take
+   128 MiB, which come out of the expert slots, and a cancelled request stops
+   between groups. Images, looped layers, all-position logits and ANE prefill
+   keep the chunk order. The chunk stays at 512 rows. A larger
+   `LILY_PREFILL_CHUNK` makes room for its scratch and prefills faster, but
+   it can round differently.
 3. **Scan-resistant eviction:** prefill sweeps evict prefill-loaded slots MRU
    (falling back to LRU among decode-hot slots) so sequential layer scans and
    looped models recycle a rolling window instead of thrashing the hot

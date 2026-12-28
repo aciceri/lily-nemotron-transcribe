@@ -2181,7 +2181,19 @@ impl Qwen4ExpGraphExec {
         let loop_kv_format = session_context.map_or(kv_format, |s| s.kv_format);
         let loop_sidecar_reserve =
             loop_sidecar_budget_bytes(&cfg, loop_core, 512, loop_kv_format);
+        // A layer-major prefill, which only a cached model runs: its streams,
+        // and the scratch of a chunk above the 512 rows the fixed reserve
+        // covers. Without it the fit below would halve the chunk to 512.
+        let layer_group = match effective_limit {
+            Some(_) if layer_group_rows() > 0 => {
+                let streams = layer_group_rows() * cfg.hc_width() * DType::BF16.size();
+                let rows = layer_group_chunk().saturating_sub(512);
+                (streams + rows * LAYER_GROUP_ROW_BYTES * cfg.hidden_size / 2048) as u64
+            }
+            _ => 0,
+        };
         let base_scratch_reserve = gguf_scratch_reserve(&cfg, ctx.matrix_units())
+            .saturating_add(layer_group)
             .saturating_add(loop_sidecar_reserve);
         let base_resident_bytes = gguf_resident_bytes(
             gguf,

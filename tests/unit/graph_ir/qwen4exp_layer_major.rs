@@ -1,0 +1,58 @@
+//! A layer-major prefill against the chunk-major one it replaces, on a real
+//! checkpoint whose experts stream from the SSD.
+
+use super::*;
+
+/// Prompts of one group, of one group and a chunk, and of several groups with
+/// a short last chunk give the logits of the chunk-major prefill bit for bit,
+/// and leave a session that continues the same way.
+#[test]
+#[ignore = "requires LILY_QWEN4_GGUF pointing to a Qwen4-35B-A3B GGUF"]
+fn layer_major_prefill_matches_chunk_major_bit_exact() {
+    let path = std::path::PathBuf::from(
+        std::env::var("LILY_QWEN4_GGUF").expect("LILY_QWEN4_GGUF"),
+    );
+    crate::instance::acquire().expect("one model at a time");
+    let ctx = MetalContext::new().expect("GPU context");
+    let gguf = Gguf::open(&path).expect("checkpoint");
+    let spec = crate::graph_ir::engine::GraphModel::gguf_preset_spec(&gguf)
+        .expect("preset")
+        .expect("a Qwen4 GGUF");
+    let options = crate::engine::LoadOptions {
+        memory_limit: Some(10 << 30),
+        vision: crate::engine::VisionMode::Off,
+        ..Default::default()
+    };
+    let exec =
+        Qwen4ExpGraphExec::load_gguf_for_options(&ctx, &gguf, &spec, 4096, &options)
+            .expect("model");
+    assert!(exec.expert_cache.is_some(), "the experts must stream");
+    let chunk = exec.prefill_chunk;
+    let mut scratch = exec.new_batch_scratch(&ctx, 4096).expect("scratch");
+    let mut group = scratch.scratch.layer_group.take().expect("layer-major scratch");
+    group.rows = 2 * chunk;
+
+    let mut group = Some(group);
+    for len in [2 * chunk, 3 * chunk, 4 * chunk + chunk / 2 + 3] {
+        let tokens: Vec<u32> =
+            (0..len as u32).map(|i| 1000 + i.wrapping_mul(7919) % 50_000).collect();
+        let mut run = |scratch: &mut Qwen4ExpGraphBatchScratch| {
+            let mut state = exec.new_state(&ctx, len + 8).expect("state");
+            let first = exec
+                .prefill(&ctx, &mut state, scratch, &tokens, true)
+                .expect("prefill")
+                .expect("logits");
+            assert_eq!(state.pos, len);
+            let next = exec
+                .prefill(&ctx, &mut state, scratch, &[11, 12, 13], true)
+                .expect("continue")
+                .expect("logits");
+            [first, next].map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+        };
+        let chunk_major = run(&mut scratch);
+        scratch.scratch.layer_group = group.take();
+        let layer_major = run(&mut scratch);
+        group = scratch.scratch.layer_group.take();
+        assert!(chunk_major == layer_major, "{len} tokens in chunks of {chunk}");
+    }
+}

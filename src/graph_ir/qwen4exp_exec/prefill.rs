@@ -4,8 +4,9 @@
 use anyhow::Context as _;
 
 #[cfg(target_os = "linux")]
-use super::state::PrefillPipelineScratch;
+use super::forward::LayerSpan;
 use super::state::PrefillScratch;
+use super::state::{LayerGroupScratch, PrefillPipelineScratch};
 use super::*;
 
 impl Qwen4ExpGraphExec {
@@ -1705,6 +1706,192 @@ impl Qwen4ExpGraphExec {
             .map(|(_, out)| out)
     }
 
+    /// Prefills `tokens`, several chunks, one layer at a time: every chunk
+    /// passes a layer before the first enters the next. With experts
+    /// streamed from the SSD a layer's experts are then read once for the
+    /// whole group, not again for each chunk that comes back to the layer
+    /// after the cache has moved on. Each chunk's streams wait in
+    /// [`LayerGroupScratch`]; everything else is the chunk's as before, in
+    /// the same order per layer, so the result is the same.
+    ///
+    /// The layers up to the n-gram embedding run chunk by chunk, as the host
+    /// stages its rows, and so does what follows the last layer. `after` is
+    /// the number of prompt tokens the caller still feeds.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_layer_major(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        core: &UnifiedScratch,
+        cap: &PrefillScratch,
+        group: &LayerGroupScratch,
+        tokens: &[u32],
+        after: usize,
+        want: Logits,
+        draw: Option<Draw<'_>>,
+    ) -> Result<()> {
+        struct Chunk<'t> {
+            tokens: &'t [u32],
+            pos: usize,
+            conv_slot: usize,
+            hyper: Tensor,
+            aux: Option<Tensor>,
+            tail: usize,
+        }
+        let wide = self.cfg.hc_width();
+        let window = self.dflash2.as_ref().map_or(0, |df| df.config.sliding_window);
+        let (mut off, mut aux_rows) = (0usize, 0usize);
+        let mut chunks = Vec::new();
+        for (ci, part) in tokens.chunks(self.prefill_chunk).enumerate() {
+            let left = tokens.len() - off - part.len() + after;
+            let tail = window.saturating_sub(left).min(part.len());
+            let aux = match &group.aux {
+                Some(t) if tail > 0 => {
+                    let w = t.shape()[1];
+                    let rows = t.view(aux_rows * w, &[tail, w])?;
+                    aux_rows += tail;
+                    Some(rows)
+                }
+                _ => None,
+            };
+            chunks.push(Chunk {
+                tokens: part,
+                pos: state.pos + off,
+                conv_slot: (state.conv_slot + ci) % 2,
+                hyper: group.hyper.view(off * wide, &[part.len(), wide])?,
+                aux,
+                tail,
+            });
+            off += part.len();
+        }
+        let mode = |c: &Chunk<'_>| BatchMode::Prefill {
+            logits: Logits::None,
+            draw: None,
+            vision: None,
+            dflash2_tail: c.tail,
+        };
+        let layers = self.layers.len();
+        let ple = self.layers.iter().rposition(|l| l.ple.is_some());
+        let staged = ple.map_or(1, |l| l + 1);
+
+        for c in &chunks {
+            let mut ps = cap.chunk(c.tokens)?;
+            ps.hyper = c.hyper.clone();
+            if let (Some(w), Some(p), Some(pst)) = (
+                ple.and_then(|l| self.layers[l].ple.as_deref()),
+                &ps.ple,
+                &mut state.ple,
+            ) {
+                self.stage_ngram(w, p, c.tokens, pst.hist)?;
+                pst.hist = NgramHasher::advance(pst.hist, c.tokens);
+            }
+            let pass = begin_batched(ctx, ps.m)?;
+            let span = LayerSpan {
+                layers: 0..staged,
+                pos: c.pos,
+                conv_slot: c.conv_slot,
+                prologue: true,
+                epilogue: false,
+                aux: c.aux.as_ref(),
+            };
+            self.encode_batch_span(
+                ctx,
+                &pass,
+                state,
+                s,
+                core,
+                &ps,
+                mode(c),
+                None,
+                &span,
+            )?;
+            s.sync.signal_done(&pass)?;
+            let pending = pass.end()?.commit()?;
+            #[cfg(target_os = "linux")]
+            {
+                state.deferred_gdn = None;
+            }
+            pending.wait_polled()?;
+        }
+
+        let views = chunks
+            .iter()
+            .map(|c| {
+                let mut ps = cap.rows(c.tokens.len())?;
+                ps.hyper = c.hyper.clone();
+                Ok(ps)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut running = None;
+        for layer in staged..layers {
+            let pass = begin_batched(ctx, self.prefill_chunk)?;
+            for (c, ps) in chunks.iter().zip(&views) {
+                let span = LayerSpan {
+                    layers: layer..layer + 1,
+                    pos: c.pos,
+                    conv_slot: c.conv_slot,
+                    prologue: false,
+                    epilogue: false,
+                    aux: c.aux.as_ref(),
+                };
+                self.encode_batch_span(
+                    ctx,
+                    &pass,
+                    state,
+                    s,
+                    core,
+                    ps,
+                    mode(c),
+                    None,
+                    &span,
+                )?;
+                // The next chunk reads this one's state and reuses its
+                // scratch.
+                pass.level_barrier(&[&ps.hyper])?;
+            }
+            s.sync.signal_done(&pass)?;
+            // The next layer is encoded while this one runs.
+            let previous = running.replace(pass.end()?.commit()?);
+            if let Some(p) = previous {
+                p.wait_polled()?;
+            }
+        }
+        if let Some(p) = running {
+            p.wait_polled()?;
+        }
+
+        for (ci, c) in chunks.iter().enumerate() {
+            let last = ci + 1 == chunks.len();
+            if !last && self.mtp.is_none() && c.tail == 0 {
+                continue;
+            }
+            let mut ps = cap.chunk(c.tokens)?;
+            ps.hyper = c.hyper.clone();
+            let pass = begin_batched(ctx, ps.m)?;
+            let span = LayerSpan {
+                layers: layers..layers,
+                pos: c.pos,
+                conv_slot: c.conv_slot,
+                prologue: false,
+                epilogue: true,
+                aux: c.aux.as_ref(),
+            };
+            let mode = BatchMode::Prefill {
+                logits: if last { want } else { Logits::None },
+                draw: if last { draw } else { None },
+                vision: None,
+                dflash2_tail: c.tail,
+            };
+            self.encode_batch_span(ctx, &pass, state, s, core, &ps, mode, None, &span)?;
+            s.sync.signal_done(&pass)?;
+            pass.end()?.commit()?.wait_polled()?;
+        }
+        state.pos += tokens.len();
+        state.conv_slot = (state.conv_slot + chunks.len()) % 2;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prefill_chunks(
         &self,
@@ -1902,6 +2089,38 @@ impl Qwen4ExpGraphExec {
         let buffer = |k: usize| if ahead { k % 2 } else { 0 };
         let mut staged_ahead = false;
         let mut remaining = tokens.len();
+        let mut tokens = tokens;
+        if let Some(group) = &s.layer_group
+            && !looped
+            && !use_ane_any
+            && vision.is_none()
+            && want != Logits::All
+        {
+            while tokens.len() > self.prefill_chunk {
+                if stop.is_some_and(|f| f()) {
+                    return Ok((fed, all_logits));
+                }
+                let (now, later) = tokens.split_at(tokens.len().min(group.rows));
+                remaining -= now.len();
+                let last = remaining == 0;
+                self.prefill_layer_major(
+                    ctx,
+                    state,
+                    s,
+                    core,
+                    cap,
+                    group,
+                    now,
+                    // A cancelled prefill may end here, and leaves the
+                    // drafter a full window.
+                    if stop.is_some() { 0 } else { remaining },
+                    if last { want } else { Logits::None },
+                    if last { draw } else { None },
+                )?;
+                fed += now.len();
+                tokens = later;
+            }
+        }
         let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_chunk).collect();
 
         for (ci, &chunk) in chunks.iter().enumerate() {

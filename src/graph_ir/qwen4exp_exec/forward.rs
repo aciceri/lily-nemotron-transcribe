@@ -59,6 +59,22 @@ fn affine_i8_producer_target<'w>(
     }
 }
 
+/// The part of a batched pass to encode
+/// ([`Qwen4ExpGraphExec::encode_batch_span`]).
+pub(super) struct LayerSpan<'a> {
+    pub(super) layers: std::ops::Range<usize>,
+    /// Position of the batch's first row.
+    pub(super) pos: usize,
+    /// The convolution window the batch reads; it writes the other one.
+    pub(super) conv_slot: usize,
+    /// Embeds the rows first.
+    pub(super) prologue: bool,
+    /// Runs what follows the last layer: logits, draft heads.
+    pub(super) epilogue: bool,
+    /// Where the DFlash2 taps of the batch go, instead of the shared buffer.
+    pub(super) aux: Option<&'a Tensor>,
+}
+
 impl Qwen4ExpGraphExec {
     // --- n-gram staging / gather -------------------------------------------
 
@@ -3323,20 +3339,58 @@ impl Qwen4ExpGraphExec {
         mode: BatchMode<'_>,
         tree_commit: Option<(usize, usize)>,
     ) -> Result<EncodedPass<'a>> {
-        let m = ps.m;
-        let pass = begin_batched(ctx, m)?;
-        ensure!(state.pos + m <= state.capacity, "sequence full ({})", state.capacity);
-        let cfg = &self.cfg;
-        let (h, g) = (cfg.hidden_size, cfg.hc_count);
-        let pos = state.pos;
+        let pass = begin_batched(ctx, ps.m)?;
         #[cfg(target_os = "linux")]
         let conv_slot =
             if tree_commit.is_some() { 1 - state.conv_slot } else { state.conv_slot };
         #[cfg(not(target_os = "linux"))]
-        let conv_slot = {
-            let _ = tree_commit;
-            state.conv_slot
+        let conv_slot = state.conv_slot;
+        let span = LayerSpan {
+            layers: 0..self.layers.len(),
+            pos: state.pos,
+            conv_slot,
+            prologue: true,
+            epilogue: true,
+            aux: None,
         };
+        self.encode_batch_span(
+            ctx,
+            &pass,
+            state,
+            s,
+            core,
+            ps,
+            mode,
+            tree_commit,
+            &span,
+        )?;
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    /// Encodes the part of a batched pass `span` names. A whole pass is one
+    /// span; a layer-major prefill encodes each layer over every chunk of the
+    /// prompt before the next layer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_batch_span(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        core: &UnifiedScratch,
+        ps: &PrefillScratch,
+        mode: BatchMode<'_>,
+        tree_commit: Option<(usize, usize)>,
+        span: &LayerSpan<'_>,
+    ) -> Result<()> {
+        let m = ps.m;
+        let (pos, conv_slot) = (span.pos, span.conv_slot);
+        ensure!(pos + m <= state.capacity, "sequence full ({})", state.capacity);
+        let cfg = &self.cfg;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        #[cfg(not(target_os = "linux"))]
+        let _ = tree_commit;
         let verify = matches!(mode, BatchMode::Verify { .. });
         pass.set_label(if verify { "verify" } else { "qwen4exp graph prefill" });
         self.set_cache_position(verify.then_some(pos));
@@ -3372,9 +3426,7 @@ impl Qwen4ExpGraphExec {
                             "deferred GDN state pending without deferred scratch"
                         )
                     })?;
-                self.encode_deferred_gdn_commit(
-                    ctx, &pass, state, sp, def.m, def.keep,
-                )?;
+                self.encode_deferred_gdn_commit(ctx, pass, state, sp, def.m, def.keep)?;
                 flushed = true;
             }
             if let Some((commit_slot, keep_len)) = tree_commit {
@@ -3385,7 +3437,7 @@ impl Qwen4ExpGraphExec {
                 })?;
                 self.encode_prepared_tree_deferred_commit(
                     ctx,
-                    &pass,
+                    pass,
                     ts,
                     commit_slot,
                     keep_len,
@@ -3405,19 +3457,21 @@ impl Qwen4ExpGraphExec {
             None => Rope::Delta(state.rope_delta),
         };
 
-        if self.embed_paged.is_none() {
-            embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
-        }
-        if let Some(v) = vision {
-            let overrides = row_overrides(v.images, pos, m, h)?;
-            if !overrides.is_empty() {
-                pass.level_barrier(&[&ps.x])?;
-                override_rows(ctx, &pass, &ps.x, &overrides, h)?;
+        if span.prologue {
+            if self.embed_paged.is_none() {
+                embed_rows(ctx, pass, &self.embed_tokens, &ps.ids, &ps.x)?;
             }
+            if let Some(v) = vision {
+                let overrides = row_overrides(v.images, pos, m, h)?;
+                if !overrides.is_empty() {
+                    pass.level_barrier(&[&ps.x])?;
+                    override_rows(ctx, pass, &ps.x, &overrides, h)?;
+                }
+            }
+            pass.level_barrier(&[&ps.x])?;
+            hc_broadcast_bf16(ctx, pass, &ps.x, &ps.hyper, h, g)?;
+            pass.level_barrier(&[&ps.hyper])?;
         }
-        pass.level_barrier(&[&ps.x])?;
-        hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
-        pass.level_barrier(&[&ps.hyper])?;
 
         let mut gdn_index = 0usize;
         let mut gdn_idx_of = Vec::with_capacity(self.layers.len());
@@ -3446,7 +3500,11 @@ impl Qwen4ExpGraphExec {
             (Some(_), Some(dsc), BatchMode::Prefill { dflash2_tail, .. })
                 if dflash2_tail > 0 =>
             {
-                Some((&dsc.aux_prefill, m - dflash2_tail, dflash2_tail))
+                Some((
+                    span.aux.unwrap_or(&dsc.aux_prefill),
+                    m - dflash2_tail,
+                    dflash2_tail,
+                ))
             }
             _ => None,
         };
@@ -3565,7 +3623,7 @@ impl Qwen4ExpGraphExec {
                 if pending_inject {
                     hc_inject_bf16(
                         ctx,
-                        &pass,
+                        pass,
                         &ps.hyper,
                         &ps.branch_out,
                         &ps.hc.inj,
@@ -3577,7 +3635,7 @@ impl Qwen4ExpGraphExec {
                 }
                 self.ple_batched(
                     ctx,
-                    &pass,
+                    pass,
                     w,
                     p,
                     &pst.conv_windows[conv_slot],
@@ -3592,7 +3650,7 @@ impl Qwen4ExpGraphExec {
             let prev = if pending_inject { Some(&ps.branch_out) } else { None };
             self.hc_read_rows_with_inject(
                 ctx,
-                &pass,
+                pass,
                 &layer.attn_hc,
                 &ps.hyper,
                 &ps.hc,
@@ -3607,7 +3665,7 @@ impl Qwen4ExpGraphExec {
             {
                 pack_aux_bf16(
                     ctx,
-                    &pass,
+                    pass,
                     &ps.hc.mixed,
                     dst_aux,
                     h,
@@ -3627,7 +3685,7 @@ impl Qwen4ExpGraphExec {
                 (MixerW::Gdn(w), LayerState::Gdn { state: gs, conv_windows }) => self
                     .gdn_prefill_branch(
                     ctx,
-                    &pass,
+                    pass,
                     w,
                     ps,
                     &s.dequant,
@@ -3642,7 +3700,7 @@ impl Qwen4ExpGraphExec {
                     LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
                 ) => self.attn_batched_theta(
                     ctx,
-                    &pass,
+                    pass,
                     w,
                     &s.dequant,
                     ps,
@@ -3661,7 +3719,7 @@ impl Qwen4ExpGraphExec {
                 pass.level_barrier(&[&ps.hyper])?;
                 self.hc_read_rows_with_inject(
                     ctx,
-                    &pass,
+                    pass,
                     &layer.mlp_hc,
                     &ps.hyper,
                     &ps.hc,
@@ -3674,7 +3732,7 @@ impl Qwen4ExpGraphExec {
                 pass.level_barrier(&[&ps.branch_out])?;
                 self.hc_read_rows_with_inject(
                     ctx,
-                    &pass,
+                    pass,
                     &layer.mlp_hc,
                     &ps.hyper,
                     &ps.hc,
@@ -3692,7 +3750,7 @@ impl Qwen4ExpGraphExec {
             });
             let moe_injected = prefill_moe(
                 ctx,
-                &pass,
+                pass,
                 &moe_dims(cfg),
                 &layer.ffn,
                 &PrefillMoeIo {
@@ -3717,7 +3775,7 @@ impl Qwen4ExpGraphExec {
                 if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
                     pack_aux_hc_mean_bf16(
                         ctx,
-                        &pass,
+                        pass,
                         &ps.hyper,
                         dst_aux,
                         h,
@@ -3739,7 +3797,7 @@ impl Qwen4ExpGraphExec {
                 if !defer {
                     hc_inject_bf16(
                         ctx,
-                        &pass,
+                        pass,
                         &ps.hyper,
                         &ps.branch_out,
                         &ps.hc.inj,
@@ -3750,7 +3808,7 @@ impl Qwen4ExpGraphExec {
                     if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
                         pack_aux_hc_mean_bf16(
                             ctx,
-                            &pass,
+                            pass,
                             &ps.hyper,
                             dst_aux,
                             h,
@@ -3780,19 +3838,19 @@ impl Qwen4ExpGraphExec {
                 pending_inject =
                     run_batch_layer(lid, gdn_i, true, pending_inject, lid + 1 < cs)?;
             }
-            copy_words(ctx, &pass, &ps.hyper, &lp.anchor_h)?;
+            copy_words(ctx, pass, &ps.hyper, &lp.anchor_h)?;
             pass.level_barrier(&[&lp.anchor_h, &ps.hyper])?;
-            sidecar.snapshot_pre_prefill(ctx, &pass, &state.layers, lp)?;
+            sidecar.snapshot_pre_prefill(ctx, pass, &state.layers, lp)?;
 
             for (off, &gdn_i) in gdn_idx_of[cs..ce].iter().enumerate() {
                 let lid = cs + off;
                 pending_inject =
                     run_batch_layer(lid, gdn_i, true, pending_inject, lid + 1 < ce)?;
             }
-            sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
+            sidecar.barrier_core_state(pass, &state.layers, 1 - conv_slot, true)?;
             sidecar.snapshot_p1_prefill(
                 ctx,
-                &pass,
+                pass,
                 &state.layers,
                 conv_slot,
                 pos,
@@ -3800,10 +3858,10 @@ impl Qwen4ExpGraphExec {
                 ratio,
                 lp,
             )?;
-            copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+            copy_words(ctx, pass, &ps.hyper, &lp.s_prev)?;
             if sidecar.adaptive {
-                copy_words(ctx, &pass, &ps.hyper, &lp.out_h)?;
-                loop_hc_syndrome(ctx, &pass, &ps.hyper, &lp.syn1, m, h, g)?;
+                copy_words(ctx, pass, &ps.hyper, &lp.out_h)?;
+                loop_hc_syndrome(ctx, pass, &ps.hyper, &lp.syn1, m, h, g)?;
                 pass.level_barrier(&[&lp.s_prev, &lp.out_h, &lp.syn1, &ps.hyper])?;
             } else {
                 pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
@@ -3812,10 +3870,10 @@ impl Qwen4ExpGraphExec {
             let extra = sidecar.num_passes - 1;
             let work = lp.work_bufs();
             for pass_idx in 0..extra {
-                sidecar.restore_pre_prefill(ctx, &pass, &state.layers, lp)?;
+                sidecar.restore_pre_prefill(ctx, pass, &state.layers, lp)?;
                 sidecar.apply_entry(
                     ctx,
-                    &pass,
+                    pass,
                     pass_idx,
                     &lp.anchor_h,
                     &lp.s_prev,
@@ -3827,7 +3885,7 @@ impl Qwen4ExpGraphExec {
                 for lid in cs..ce {
                     if sidecar.has_mixer(lid) {
                         sidecar.apply_mixer(
-                            ctx, &pass, pass_idx, lid, &ps.hyper, &lp.s_prev, &work, m,
+                            ctx, pass, pass_idx, lid, &ps.hyper, &lp.s_prev, &work, m,
                             true,
                         )?;
                     }
@@ -3835,19 +3893,14 @@ impl Qwen4ExpGraphExec {
                     pending_inject =
                         run_batch_layer(lid, None, false, pending_inject, allow_defer)?;
                 }
-                sidecar.barrier_core_state(
-                    &pass,
-                    &state.layers,
-                    1 - conv_slot,
-                    true,
-                )?;
+                sidecar.barrier_core_state(pass, &state.layers, 1 - conv_slot, true)?;
                 if sidecar.adaptive {
                     if pass_idx == 0 {
-                        copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
-                        loop_hc_syndrome(ctx, &pass, &ps.hyper, &lp.syn2, m, h, g)?;
+                        copy_words(ctx, pass, &ps.hyper, &lp.s_prev)?;
+                        loop_hc_syndrome(ctx, pass, &ps.hyper, &lp.syn2, m, h, g)?;
                         loop_select_rows(
                             ctx,
-                            &pass,
+                            pass,
                             &lp.out_h,
                             &ps.hyper,
                             &lp.syn1,
@@ -3864,7 +3917,7 @@ impl Qwen4ExpGraphExec {
                     } else {
                         loop_select_rows(
                             ctx,
-                            &pass,
+                            pass,
                             &ps.hyper,
                             &lp.out_h,
                             &lp.syn1,
@@ -3878,13 +3931,13 @@ impl Qwen4ExpGraphExec {
                         pass.level_barrier(&[&ps.hyper, &lp.out_h])?;
                     }
                 } else if pass_idx + 1 < extra {
-                    copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+                    copy_words(ctx, pass, &ps.hyper, &lp.s_prev)?;
                     pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
                 }
             }
             sidecar.restore_p1_prefill(
                 ctx,
-                &pass,
+                pass,
                 &state.layers,
                 conv_slot,
                 pos,
@@ -3904,15 +3957,18 @@ impl Qwen4ExpGraphExec {
                 )?;
             }
         } else {
-            for (lid, &gdn_i) in gdn_idx_of[..num_layers].iter().enumerate() {
+            for lid in span.layers.clone() {
                 pending_inject = run_batch_layer(
                     lid,
-                    gdn_i,
+                    gdn_idx_of[lid],
                     true,
                     pending_inject,
-                    lid + 1 < num_layers,
+                    lid + 1 < span.layers.end,
                 )?;
             }
+        }
+        if !span.epilogue {
+            return Ok(());
         }
 
         match mode {
@@ -3920,7 +3976,7 @@ impl Qwen4ExpGraphExec {
                 if pending_inject {
                     hc_inject_bf16(
                         ctx,
-                        &pass,
+                        pass,
                         &ps.hyper,
                         &ps.branch_out,
                         &ps.hc.inj,
@@ -3930,16 +3986,16 @@ impl Qwen4ExpGraphExec {
                     pass.level_barrier(&[&ps.hyper])?;
                 }
                 if logits == Logits::Last || draw.is_some() {
-                    gather_row_bf16(ctx, &pass, &ps.hyper, &s.hyper, m - 1)?;
+                    gather_row_bf16(ctx, pass, &ps.hyper, &s.hyper, m - 1)?;
                     pass.level_barrier(&[&s.hyper])?;
-                    self.hc_read_decode_after(ctx, &pass, &self.final_mixer, s, false)?;
-                    linear_gemv(ctx, &pass, &self.lm_head, &s.hc.mixed, &core.logits)?;
+                    self.hc_read_decode_after(ctx, pass, &self.final_mixer, s, false)?;
+                    linear_gemv(ctx, pass, &self.lm_head, &s.hc.mixed, &core.logits)?;
                     pass.level_barrier(&[&core.logits])?;
                     if let Some(draw) = draw {
                         let out = core.next_token.view(0, &[1])?;
                         sample_f32(
                             ctx,
-                            &pass,
+                            pass,
                             &core.logits,
                             &core.sampler,
                             draw.params,
@@ -3951,20 +4007,21 @@ impl Qwen4ExpGraphExec {
                 }
                 if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
                     let images = vision.map_or(&[][..], |v| v.images);
-                    self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
+                    self.mtp_catch_up(ctx, pass, mtp, mst, pos, s, ps, rope, images)?;
                 }
                 if dflash2_tail > 0
                     && let (Some(df), Some(dst), Some(dsc)) =
                         (&self.dflash2, &state.dflash2, &s.dflash2)
                 {
                     let tail = dflash2_tail.min(df.config.sliding_window).min(m);
-                    pass.level_barrier(&[&dsc.aux_prefill, &s.dequant])?;
+                    let aux = span.aux.unwrap_or(&dsc.aux_prefill);
+                    pass.level_barrier(&[aux, &s.dequant])?;
                     df.materialize_ctx(
                         ctx,
-                        &pass,
+                        pass,
                         dst,
                         dsc,
-                        &dsc.aux_prefill,
+                        aux,
                         tail,
                         Arg::Const(tail),
                         pos + m - tail,
@@ -3979,7 +4036,7 @@ impl Qwen4ExpGraphExec {
                 })?;
                 self.hc_read_rows_with_inject(
                     ctx,
-                    &pass,
+                    pass,
                     &self.final_mixer,
                     &ps.hyper,
                     &ps.hc,
@@ -4028,7 +4085,7 @@ impl Qwen4ExpGraphExec {
                     let logits = prefix_rows(&sp.logits, m)?;
                     project_mat(
                         ctx,
-                        &pass,
+                        pass,
                         &ps.hc.mixed,
                         &self.lm_head,
                         &logits,
@@ -4046,7 +4103,7 @@ impl Qwen4ExpGraphExec {
                         use_spec: true,
                         barriers: VerifyBarriers::AfterEachLevel,
                     }
-                    .encode(ctx, &pass, |j| sp.dists.slot(j))?;
+                    .encode(ctx, pass, |j| sp.dists.slot(j))?;
                 } else {
                     ensure!(
                         !crate::kernels::sample::samples(params),
@@ -4060,7 +4117,7 @@ impl Qwen4ExpGraphExec {
                         let draws_sl = sp.verify_tokens.view(r0, &[rc])?;
                         project_mat(
                             ctx,
-                            &pass,
+                            pass,
                             &x_sl,
                             &self.lm_head,
                             &logits,
@@ -4078,7 +4135,7 @@ impl Qwen4ExpGraphExec {
                             use_spec: false,
                             barriers: VerifyBarriers::AfterEachLevel,
                         }
-                        .encode(ctx, &pass, |j| sp.dists.slot(j))?;
+                        .encode(ctx, pass, |j| sp.dists.slot(j))?;
                         if r0 + rc < m {
                             pass.level_barrier(&[&sp.logits])?;
                         }
@@ -4086,8 +4143,7 @@ impl Qwen4ExpGraphExec {
                 }
             }
         }
-        s.sync.signal_done(&pass)?;
-        pass.end()
+        Ok(())
     }
 
     /// Projects every row of `ps.hyper` into vocab-sized F32 logits in chunks

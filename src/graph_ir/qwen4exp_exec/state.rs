@@ -1794,8 +1794,20 @@ impl PrefillScratch {
     }
 }
 
+/// What the chunks of a layer-major prefill keep between layers
+/// ([`Qwen4ExpGraphExec::prefill_layer_major`]).
+pub(super) struct LayerGroupScratch {
+    /// Prompt tokens per group.
+    pub(super) rows: usize,
+    /// The residual streams, `[rows, streams * hidden]`.
+    pub(super) hyper: Tensor,
+    /// The DFlash2 taps of the group's last window.
+    pub(super) aux: Option<Tensor>,
+}
+
 /// Reusable per-step decode and prefill intermediates for [`Qwen4ExpGraphExec`].
 pub(crate) struct Qwen4ExpGraphScratch {
+    pub(super) layer_group: Option<LayerGroupScratch>,
     pub(crate) sync: StepSync,
     pub(super) embed_row: Option<Tensor>,
     pub(super) x: Tensor,
@@ -1967,7 +1979,20 @@ impl Qwen4ExpGraphScratch {
                 .map(|sc| LoopDecodeScratch::new(ctx, cfg, sc, exec.kv_format))
                 .transpose()?,
             vision_positions: None,
+            layer_group: None,
         };
+        if let Some(rows) = exec.layer_group_rows() {
+            let aux = exec.dflash2.as_ref().map(|df| {
+                let c = &df.config;
+                let taps = c.target_layer_ids.len() * cfg.hidden_size;
+                Tensor::zeros(ctx, &[c.sliding_window.min(rows), taps], DType::BF16)
+            });
+            scratch.layer_group = Some(LayerGroupScratch {
+                rows,
+                hyper: Tensor::zeros(ctx, &[rows, cfg.hc_width()], DType::BF16)?,
+                aux: aux.transpose()?,
+            });
+        }
         if exec.prefill_upfront {
             scratch.ensure_prefill(ctx, exec, exec.prefill_chunk)?;
         }

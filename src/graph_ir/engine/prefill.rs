@@ -65,7 +65,10 @@ impl GraphModel {
         state.ensure_capacity(ctx, state.pos() + tokens.len())?;
         macro_rules! prefill_standalone {
             ($exec:expr, $st:expr, $b:expr, $sc:expr) => {
-                prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
+                prefill_standalone!($exec, $st, $b, $sc, self.prefill_chunk)
+            };
+            ($exec:expr, $st:expr, $b:expr, $sc:expr, $chunk:expr) => {
+                prefill::chunks(tokens, $chunk, stop, |part, last| {
                     let need_logits = last && draw.is_some();
                     $exec.prefill(ctx, $st, $sc, part, need_logits)?;
                     if last && let Some(d) = draw {
@@ -296,7 +299,12 @@ impl GraphModel {
                 GraphBackend::Qwen4Exp(exec),
                 GraphStateInner::Qwen4Exp(st),
                 GraphScratchInner::Qwen4Exp(b),
-            ) => prefill_standalone!(exec, st, b, b),
+            ) => {
+                // A layer-major group is one unit of work: cut into chunks
+                // here, it would reload every layer's experts per chunk.
+                let rows = exec.prefill_group(self.prefill_chunk);
+                prefill_standalone!(exec, st, b, b, rows)
+            }
             (
                 GraphBackend::Inkling2(exec),
                 GraphStateInner::Inkling2(st),
