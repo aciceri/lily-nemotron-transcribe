@@ -1301,10 +1301,18 @@ fn gguf_expert_cache_matches_resident(
                 DType::U32,
             )
             .unwrap();
-            // Single rows as decode sends them, answered inside the pass.
+            // Single rows as decode sends them, answered inside the pass with
+            // the next layer's predictions packed in the same direct post.
             let direct = (m == 1)
                 .then(|| {
-                    link.encode_direct_request(&pass, layer, &tsel, pairs).unwrap()
+                    link.encode_direct_request(
+                        &pass,
+                        layer,
+                        &tsel,
+                        pairs,
+                        Some((next, &tguess, 6)),
+                    )
+                    .unwrap()
                 })
                 .flatten();
             if split {

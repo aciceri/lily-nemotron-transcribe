@@ -878,3 +878,21 @@ fn routed_picks_hold_for_the_next_request_only() {
     assert_eq!((c.tokens, c.issued, c.cancelled), (1, 4, 3));
     finish(pf);
 }
+
+/// Cross-bucket cancellation drops queued picks in another bucket when the next
+/// request lands elsewhere, freeing their slots while leaving in-flight reads alone.
+#[test]
+fn cross_bucket_cancel_all_queued_drops_stale_picks() {
+    let (launch, log) = recording();
+    let mut pf = Prefetcher::routed(1, LAYERS, EXPERTS, launch);
+    let mut policy = policy();
+    let mut set = |_l: usize, _e: usize, _s: u32| {};
+    pf.issue_routed(1, &[11, 12, 13], 2, &mut policy, (11, 10), &mut set);
+    assert_eq!(started(&log), vec![(1, 11)]);
+    assert_eq!(queued(&pf), vec![(1, 12), (1, 13)]);
+    pf.cancel_all_queued(&mut policy);
+    assert_eq!(queued(&pf), vec![]);
+    assert!(policy.slot_of(1, 12).is_none() && policy.slot_of(1, 13).is_none());
+    assert!(pf.is_outstanding(1, 11));
+    finish(pf);
+}

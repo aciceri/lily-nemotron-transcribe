@@ -2144,7 +2144,8 @@ fn resolve_experts_begin<'a>(
     // event handshake.
     if !split
         && pass.is_short()
-        && let Some(seq) = link.encode_direct_request(pass, *layer, indices, count)?
+        && let Some(seq) =
+            link.encode_direct_request(pass, *layer, indices, count, ahead)?
     {
         return Ok(Some(PendingExperts {
             ready: &link.ready,
@@ -2578,11 +2579,18 @@ fn gguf_decode_moe(
         sets.push((next, &ms.ahead.logits));
     }
     linear_gemv_sets(ctx, pass, io.x, &sets)?;
-    pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
     if moe_w.ahead.is_some() {
+        pass.level_barrier(&[
+            &ms.router_logits,
+            io.mlp_gu,
+            &ms.shared_gate,
+            &ms.ahead.logits,
+        ])?;
         // Same level as the router's own selection.
         let AheadScratch { logits, ids, scores } = &ms.ahead;
         moe::moe_router_topk_rows(ctx, pass, logits, ids, scores, false)?;
+    } else {
+        pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
     }
     if let Some(sh_down) = fused_sh_down {
         router_select_decode(
@@ -2605,7 +2613,11 @@ fn gguf_decode_moe(
                 1,
             )?;
         }
-        pass.level_barrier(&[&ms.indices, &ms.scores])?;
+        if moe_w.ahead.is_some() {
+            pass.level_barrier(&[&ms.indices, &ms.scores, &ms.ahead.ids])?;
+        } else {
+            pass.level_barrier(&[&ms.indices, &ms.scores])?;
+        }
     } else {
         if !moe::moe_router_topk_silu_fused(
             ctx,
@@ -2628,7 +2640,11 @@ fn gguf_decode_moe(
             )?;
             silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
         }
-        pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        if moe_w.ahead.is_some() {
+            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act, &ms.ahead.ids])?;
+        } else {
+            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        }
     }
     let (gate_w, up_w, down_w) = (
         expert_part(&moe_w.expert_gate)?,
@@ -2990,11 +3006,22 @@ fn gguf_prefill_moe(
     let ahead = moe_w.ahead.as_ref().filter(|_| m <= AHEAD_MAX_ROWS);
     if let Some((next, _)) = ahead {
         router_project_rows(ctx, pass, next, io.x, &ms.ahead.logits, io.dequant)?;
-    }
-    pass.level_barrier(&[&ms.router_logits, io.mlp_gate, io.mlp_up, &ms.shared_gate])?;
-    if ahead.is_some() {
+        pass.level_barrier(&[
+            &ms.router_logits,
+            io.mlp_gate,
+            io.mlp_up,
+            &ms.shared_gate,
+            &ms.ahead.logits,
+        ])?;
         let AheadScratch { logits, ids, scores } = &ms.ahead;
         moe::moe_router_topk_rows(ctx, pass, logits, ids, scores, false)?;
+    } else {
+        pass.level_barrier(&[
+            &ms.router_logits,
+            io.mlp_gate,
+            io.mlp_up,
+            &ms.shared_gate,
+        ])?;
     }
     let ahead_ids = ahead.map(|_| &ms.ahead.ids);
     #[cfg(target_os = "linux")]
@@ -3171,7 +3198,11 @@ fn gguf_prefill_moe(
             pass.level_barrier(&[&ms.indices, &ms.scores, &ms.shared_out])?;
             shared_out_ready = true;
         } else {
-            pass.level_barrier(&[&ms.indices, &ms.scores])?;
+            if let Some(a_ids) = ahead_ids {
+                pass.level_barrier(&[&ms.indices, &ms.scores, a_ids])?;
+            } else {
+                pass.level_barrier(&[&ms.indices, &ms.scores])?;
+            }
             let pending_experts = resolve_experts_begin(
                 pass,
                 moe_w,
@@ -3214,7 +3245,11 @@ fn gguf_prefill_moe(
             )?;
             silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
         }
-        pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        if let Some(a_ids) = ahead_ids {
+            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act, a_ids])?;
+        } else {
+            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        }
         let pending_experts = if moe_w.slot_of.is_some() {
             resolve_experts_begin(pass, moe_w, &ms.indices, m * k, split, ahead_ids)?
         } else {

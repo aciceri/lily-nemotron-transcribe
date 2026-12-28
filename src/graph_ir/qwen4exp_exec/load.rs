@@ -2716,15 +2716,17 @@ impl Qwen4ExpGraphExec {
             let ffn = loader.ffn(&b, &names, cached_trunk.then_some(il))?;
             layers.push(LayerW { ple, attn_hc, mixer, mlp_hc, ffn });
         }
-        if cached_trunk
+        if let Some(cache) = expert_cache.as_ref()
             && crate::experts::expert_cache::lookahead_picks(
                 cfg.num_experts_per_tok,
                 cfg.num_experts,
             ) > 0
         {
             for il in 1..layers.len() {
-                let gate = layers[il].ffn.gate.view_rows(0, cfg.num_experts)?;
-                layers[il - 1].ffn.ahead = Some((gate, il));
+                if !cache.fixed_gguf_layer(il) {
+                    let gate = layers[il].ffn.gate.view_rows(0, cfg.num_experts)?;
+                    layers[il - 1].ffn.ahead = Some((gate, il));
+                }
             }
         }
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]

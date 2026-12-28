@@ -562,6 +562,25 @@ impl Prefetcher {
         self.counts.tokens += u64::from(decode && first);
     }
 
+    /// Drops every still-queued routed prediction in this bucket (used when a
+    /// request arrives for another bucket and invalidates cross-bucket picks).
+    pub(crate) fn cancel_all_queued(&mut self, policy: &mut SlotPolicy) {
+        self.cancel_queued(policy, |_| true);
+    }
+
+    /// Cancels queued reads for `layer` that `ids` (sorted, distinct) does not
+    /// route to, freeing their slots before `lookup_for` runs.
+    pub(crate) fn cancel_unrouted_queued(
+        &mut self,
+        layer: usize,
+        ids: &[u32],
+        policy: &mut SlotPolicy,
+    ) {
+        self.cancel_queued(policy, |r| {
+            r.layer == layer && ids.binary_search(&r.expert).is_err()
+        });
+    }
+
     /// Reads those of `picks` (best first, repeats allowed) that `target`
     /// does not hold, as [`Self::resolved`] reads a plane's.
     pub(crate) fn issue_routed(
@@ -837,7 +856,7 @@ impl Prefetcher {
     /// A lookup took the slot of `expert` of `layer`: if a prefetch of it is
     /// queued it is cancelled, if one is in flight it is waited for, so the
     /// slot's new owner is not overwritten.
-    fn release(&mut self, layer: usize, expert: usize) {
+    pub(crate) fn release(&mut self, layer: usize, expert: usize) {
         let flag = &mut self.outstanding[layer * self.experts + expert];
         if !std::mem::take(flag) {
             return;

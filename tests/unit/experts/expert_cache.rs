@@ -1144,7 +1144,7 @@ fn direct_lane_orders_host_writes_inside_a_command_buffer() {
             let seq = first + r as u64;
             copy_words(&ctx, &pass, source, &ids).expect("ids");
             pass.level_barrier(&[&ids]).expect("barrier");
-            lane.encode_post(&pass, seq, (&ids, 5)).expect("post");
+            lane.encode_post(&pass, seq, (&ids, 5), None).expect("post");
             lane.encode_wait(&pass, seq).expect("wait");
             pass.level_barrier(&[]).expect("barrier");
             copy_words(&ctx, &pass, &data, &out.view(r * N, &[N]).expect("row"))
@@ -1229,11 +1229,104 @@ fn direct_lane_takes_each_post_once() {
     )
     .expect("ids");
     let pass = ctx.begin_concurrent().expect("pass");
-    lane.encode_post(&pass, 5, (&ids, 4)).expect("post");
+    lane.encode_post(&pass, 5, (&ids, 4), None).expect("post");
     pass.commit_wait().expect("pass");
     assert!(!host.take(6, &mut got, 4));
     assert!(host.take(5, &mut got, 4));
     assert_eq!(got, [3, 0, 9, 7]);
     // The same tag, a full round later.
     assert!(!host.take(5 + 0xffff, &mut got, 4));
+}
+
+/// Lookahead ids posted alongside routed ids arrive under the same tagged
+/// release/acquire handshake and out-of-range ids are filtered out.
+#[test]
+fn direct_lane_posts_ahead_ids_with_routed_ids() {
+    let ctx = MetalContext::new().expect("context");
+    let Some(lane) = super::DirectLane::new(&ctx).expect("lane") else { return };
+    let host = lane.host();
+    let ids = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[3u32, 0, 9, 7]),
+        &[4],
+        DType::U32,
+    )
+    .expect("ids");
+    let ahead = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[2u32, 15, u32::MAX, 4]),
+        &[4],
+        DType::U32,
+    )
+    .expect("ahead");
+    let pass = ctx.begin_concurrent().expect("pass");
+    lane.encode_post(&pass, 9, (&ids, 4), Some((&ahead, 4))).expect("post");
+    pass.commit_wait().expect("pass");
+    let (mut got, mut got_ahead) = (Vec::new(), Vec::new());
+    assert!(host.take_with_ahead(9, &mut got, 4, &mut got_ahead, 4, 16));
+    assert_eq!(got, [3, 0, 9, 7]);
+    assert_eq!(got_ahead, [2, 15, 4]);
+    assert!(!host.take_with_ahead(9, &mut got, 4, &mut got_ahead, 4, 16));
+}
+
+/// If a decode pass (`m = 1`) reserves lookahead slots stamped `seq + 1` and
+/// the next pass (`seq + 1`) routes more distinct experts than `keep_free`,
+/// `look_up` reclaims unrouted reservations instead of returning `Err` (`Lookup::Full`).
+#[test]
+fn look_up_reclaims_lookahead_reservation_when_pass_grows() {
+    use crate::experts::expert_prefetch::{Prefetcher, Read, Reads};
+    use crate::experts::expert_store::{LiveUsage, SlotPolicy, UsageRanking};
+
+    let (layers, experts, n_slots) = (2usize, 16usize, 6usize);
+    let ranking = UsageRanking::uniform(layers, experts);
+    let mut policy =
+        SlotPolicy::new(n_slots, layers, experts, &ranking, 1.0).expect("policy");
+    let mut usage = LiveUsage::new(&ranking, n_slots, 2);
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let gate_rx = std::sync::Arc::new(std::sync::Mutex::new(gate_rx));
+    let launch: crate::experts::expert_prefetch::Launch =
+        Box::new(move |reads: &std::sync::Arc<Reads>, read: Read, _lane: usize| {
+            let reads = reads.clone();
+            let gate_rx = gate_rx.clone();
+            std::thread::spawn(move || {
+                let _ = gate_rx.lock().unwrap().recv();
+                reads.landed(read, std::time::Duration::ZERO);
+            });
+        });
+    let mut pf = Prefetcher::routed(1, layers, experts, launch);
+    let mut set = |_l: usize, _e: usize, _s: u32| {};
+
+    // Request seq=10 (`m=1`, 2 routed experts) reserves 4 lookahead experts
+    // for layer 1 stamped seq=11, leaving 2 free slots. One launches in flight
+    // (blocked on `gate_tx`) and three stay queued.
+    let mut res = super::Resolution::default();
+    super::look_up(
+        &mut policy,
+        &mut usage,
+        Some(&mut pf),
+        (0, 10, true),
+        &[0, 1],
+        &mut res,
+        &mut set,
+    )
+    .expect("layer 0");
+    pf.issue_routed(1, &[10, 11, 12, 13], 2, &mut policy, (11, 10), &mut set);
+
+    // Unblock the single in-flight read as soon as `release` waits for it.
+    let _ = gate_tx.send(());
+
+    // Next request seq=11 grows to 6 distinct experts on layer 1 (all 6 slots),
+    // none of which match the 4 predictions. Reclaiming both cancelled-empty
+    // and in-flight/landed reservations stamped 11 must succeed without Lookup::Full.
+    let missed = super::look_up(
+        &mut policy,
+        &mut usage,
+        Some(&mut pf),
+        (1, 11, true),
+        &[0, 1, 2, 3, 4, 5],
+        &mut res,
+        &mut set,
+    )
+    .expect("larger pass must reclaim lookahead reservations");
+    assert_eq!(missed, 6);
 }
