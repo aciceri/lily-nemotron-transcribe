@@ -2118,6 +2118,34 @@ void main() {
 }
 #endif
 
+// Second half of a grouping whose missing experts were still being read when
+// the first half ran (`moe_grouped_i8` with late experts): keeps the tiles the
+// slot table left unmapped, now with the slots their experts landed in.
+// Compacting in place is safe because a tile only ever moves down.
+//   Buffers: 0 sel u32 [pairs], 1 pairs, 2 tiles, 3 tile count,
+//            4 late_slots u32 [E]. Params: 5 experts, 6 n_slots.
+#ifdef KERNEL_qg_moe_group_late
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    const uint E = arg_u32(5);
+    const uint n_slots = arg_u32(6);
+    const uint tiles = U32(arg(3)).v[0];
+    uint kept = 0u;
+    for (uint t = 0u; t < tiles; t++) {
+        if (U32(arg(2)).v[3u * t] != 0xffffffffu) continue;
+        const uint first = U32(arg(2)).v[3u * t + 1u];
+        const uint count = U32(arg(2)).v[3u * t + 2u];
+        const uint e = min(U32(arg(0)).v[U32(arg(1)).v[first]], E - 1u);
+        const uint slot = U32(arg(4)).v[e];
+        U32(arg(2)).v[3u * kept] = slot < n_slots ? slot : 0xffffffffu;
+        U32(arg(2)).v[3u * kept + 1u] = first;
+        U32(arg(2)).v[3u * kept + 2u] = count;
+        kept++;
+    }
+    U32(arg(3)).v[0] = kept;
+}
+#endif
+
 // Small-batch deterministic expert grouper for verify batches (`n <= 64`,
 // e.g. m <= 8, top_k <= 8): uses 1 subgroup (32 threads) for n <= 32 and
 // 2 subgroups (64 threads) for 33 <= n <= 64, avoiding scanning all E experts

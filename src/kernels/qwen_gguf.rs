@@ -6024,6 +6024,16 @@ pub fn moe_grouped_mixed_down_i8_act_bytes(pairs: usize, ff: usize) -> Option<us
     moe_grouped_i8_x_bytes_for(pairs, ff, GgmlType::Q2K)
 }
 
+/// Experts still being loaded when [`moe_grouped_i8`] starts: their entries
+/// in `slot_of` are unmapped, and it runs them after the others.
+#[cfg(target_os = "linux")]
+pub struct LateExperts<'a> {
+    /// `U32 [E]`, their slots once `wait` has returned on the GPU.
+    pub slots: &'a Tensor,
+    /// Encodes the wait for the load.
+    pub wait: &'a dyn Fn(&ComputePass<'_>) -> Result<()>,
+}
+
 /// Grouped MoE prefill using 16x16x16 `SINT8 x SINT8 -> SINT32` cooperative
 /// matrices for GGUF `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `Q2_K`, and
 /// `IQ2_XXS` experts (`qwen_gguf_moe_i8.comp`): quantizes `x` once into
@@ -6051,6 +6061,7 @@ pub fn moe_grouped_i8(
     sc: &MoeGroupScratch,
     x_i8_scratch: &Tensor,
     slot_of: Option<&Tensor>,
+    late: Option<LateExperts<'_>>,
     m: usize,
     used: usize,
     experts: usize,
@@ -6167,33 +6178,6 @@ pub fn moe_grouped_i8(
         (GgmlType::Q8_0, false) => "qg_gemm_moe_gate_up_i8_q8_0",
         (other, _) => anyhow::bail!("grouped GGUF INT8 MoE unsupported gate {other:?}"),
     };
-    let gu_pipe = ctx.pipeline(gu_name, SOURCE, MslVersion::V4_0)?;
-    pass.dispatch_at(
-        &gu_pipe,
-        &[
-            x_i8,
-            gate.t.binding(),
-            sc.act.binding(),
-            sc.pairs.binding(),
-            sc.tiles.binding(),
-            sc.tile_count.binding(),
-            up.t.binding(),
-        ],
-        &[
-            &u32_bytes(ff),
-            &u32_bytes(gate.cols),
-            &u32_bytes(gate.row_bytes),
-            &u32_bytes(used),
-            &u32_bytes(m),
-            &u32_bytes(sc.capacity),
-        ],
-        Grid::Threadgroups {
-            groups: (ff / 32, max_tiles, 1),
-            threadgroup: (128, 1, 1),
-        },
-    )?;
-    pass.memory_barrier()?;
-
     let dn_name = match down.ty {
         GgmlType::Iq4Xs => "qg_gemm_moe_down_i8_iq4_xs",
         GgmlType::Q2K => "qg_gemm_moe_down_i8_q2_k",
@@ -6203,29 +6187,68 @@ pub fn moe_grouped_i8(
         GgmlType::Q8_0 => "qg_gemm_moe_down_i8_q8_0",
         other => anyhow::bail!("grouped GGUF INT8 MoE unsupported down {other:?}"),
     };
+    let gu_pipe = ctx.pipeline(gu_name, SOURCE, MslVersion::V4_0)?;
     let dn_pipe = ctx.pipeline(dn_name, SOURCE, MslVersion::V4_0)?;
-    pass.dispatch_at(
-        &dn_pipe,
-        &[
-            sc.act.binding(),
-            down.t.binding(),
-            sc.down.binding(),
-            sc.pairs.binding(),
-            sc.tiles.binding(),
-            sc.tile_count.binding(),
-        ],
-        &[
-            &u32_bytes(hidden),
-            &u32_bytes(ff),
-            &u32_bytes(down.row_bytes),
-            &u32_bytes(sc.capacity),
-        ],
-        Grid::Threadgroups {
-            groups: (hidden / 64, max_tiles, 1),
-            threadgroup: (128, 1, 1),
-        },
-    )?;
-    pass.memory_barrier()?;
+    // Both projections of every tile in `sc.tiles`. A tile without a slot
+    // writes zeros to its own pair rows only.
+    let project = || -> Result<()> {
+        pass.dispatch_at(
+            &gu_pipe,
+            &[
+                x_i8,
+                gate.t.binding(),
+                sc.act.binding(),
+                sc.pairs.binding(),
+                sc.tiles.binding(),
+                sc.tile_count.binding(),
+                up.t.binding(),
+            ],
+            &[
+                &u32_bytes(ff),
+                &u32_bytes(gate.cols),
+                &u32_bytes(gate.row_bytes),
+                &u32_bytes(used),
+                &u32_bytes(m),
+                &u32_bytes(sc.capacity),
+            ],
+            Grid::Threadgroups {
+                groups: (ff / 32, max_tiles, 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.memory_barrier()?;
+
+        pass.dispatch_at(
+            &dn_pipe,
+            &[
+                sc.act.binding(),
+                down.t.binding(),
+                sc.down.binding(),
+                sc.pairs.binding(),
+                sc.tiles.binding(),
+                sc.tile_count.binding(),
+            ],
+            &[
+                &u32_bytes(hidden),
+                &u32_bytes(ff),
+                &u32_bytes(down.row_bytes),
+                &u32_bytes(sc.capacity),
+            ],
+            Grid::Threadgroups {
+                groups: (hidden / 64, max_tiles, 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.memory_barrier()
+    };
+    project()?;
+    if let Some(late) = late {
+        (late.wait)(pass)?;
+        GroupTiles { pairs: &sc.pairs, tiles: &sc.tiles, tile_count: &sc.tile_count }
+            .dispatch_late(ctx, pass, sel, late.slots, experts, n_slots)?;
+        pass.memory_barrier()?;
+        project()?;
+    }
     moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 
