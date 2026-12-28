@@ -1175,6 +1175,7 @@ impl GgufLoader<'_> {
             expert_down,
             slot_of,
             cache,
+            ahead: None,
             shared: MlpWeights {
                 gate_proj: gate_up_proj.view_rows(0, i)?,
                 up_proj: gate_up_proj.view_rows(i, i)?,
@@ -1514,6 +1515,7 @@ fn dir_load_ffn(
         expert_down,
         slot_of,
         cache: cache_link,
+        ahead: None,
         shared,
         shared_gate,
     }))
@@ -2713,6 +2715,17 @@ impl Qwen4ExpGraphExec {
             let mlp_hc = loader.hc_with_norm(&b, "hc_ffn", &names.ffn_norm, true)?;
             let ffn = loader.ffn(&b, &names, cached_trunk.then_some(il))?;
             layers.push(LayerW { ple, attn_hc, mixer, mlp_hc, ffn });
+        }
+        if cached_trunk
+            && crate::experts::expert_cache::lookahead_picks(
+                cfg.num_experts_per_tok,
+                cfg.num_experts,
+            ) > 0
+        {
+            for il in 1..layers.len() {
+                let gate = layers[il].ffn.gate.view_rows(0, cfg.num_experts)?;
+                layers[il - 1].ffn.ahead = Some((gate, il));
+            }
         }
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut mtp =

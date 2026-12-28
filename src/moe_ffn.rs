@@ -5,6 +5,7 @@
 
 use anyhow::{Context as _, Result, ensure};
 
+use crate::experts::expert_cache::lookahead_picks;
 use crate::kernels::elementwise::{
     gather_rows_bf16, silu_mul_bf16, silu_mul_rows_bf16, split_cols_bf16,
 };
@@ -1035,7 +1036,45 @@ pub(crate) struct MoeScratch {
     pub act: Tensor,
     pub shared_out: Tensor,
     pub shared_gate: Tensor,
+    pub ahead: AheadScratch,
 }
+
+/// The next layer's predicted routing (`MoeWeights::ahead`).
+pub(crate) struct AheadScratch {
+    pub logits: Tensor,
+    pub ids: Tensor,
+    pub scores: Tensor,
+}
+
+impl AheadScratch {
+    /// `rows` predictions over logits of `dtype`. One id a row when the
+    /// lookahead is off, since a tensor cannot be empty.
+    fn new(
+        ctx: &MetalContext,
+        dims: &MoeDims,
+        rows: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        let e = dims.num_experts;
+        let picks = lookahead_picks(dims.top_k, e).max(1);
+        Ok(Self {
+            logits: Tensor::zeros(ctx, &[rows, e], dtype)?,
+            ids: Tensor::zeros(ctx, &[rows, picks], DType::U32)?,
+            scores: Tensor::zeros(ctx, &[rows, picks], DType::F32)?,
+        })
+    }
+
+    fn rows(&self, m: usize) -> Result<Self> {
+        Ok(Self {
+            logits: prefix_rows(&self.logits, m)?,
+            ids: prefix_rows(&self.ids, m)?,
+            scores: prefix_rows(&self.scores, m)?,
+        })
+    }
+}
+
+/// Rows of the largest verify pass that predicts the next layer's experts.
+const AHEAD_MAX_ROWS: usize = 8;
 
 impl MoeScratch {
     pub fn new(ctx: &MetalContext, dims: &MoeDims) -> Result<Self> {
@@ -1051,6 +1090,7 @@ impl MoeScratch {
             act: Tensor::zeros(ctx, &[k, i], DType::BF16)?,
             shared_out: Tensor::zeros(ctx, &[h], DType::BF16)?,
             shared_gate: Tensor::zeros(ctx, &[1], DType::F32)?,
+            ahead: AheadScratch::new(ctx, dims, 1, DType::F32)?,
         })
     }
 }
@@ -1100,6 +1140,8 @@ pub(crate) struct PrefillMoeScratch {
     /// `tile`/`tile_capacity` in [`Self::chunk`]; `prefill_moe` re-checks it
     /// against the fixed shipped policy (the desync guard).
     pub route: quant::MoeRoute,
+    /// For chunks of up to [`AHEAD_MAX_ROWS`].
+    pub ahead: AheadScratch,
 }
 
 /// A row-prefix view of `t` (same buffer, leading dimension shrunk to `m`).
@@ -1161,6 +1203,7 @@ impl PrefillMoeScratch {
                 None
             },
             route: quant::MoeRoute::Grouped(alloc_tile),
+            ahead: AheadScratch::new(ctx, dims, m.min(AHEAD_MAX_ROWS), bf)?,
         })
     }
 
@@ -1209,6 +1252,7 @@ impl PrefillMoeScratch {
             tile_capacity: cap,
             tile,
             route,
+            ahead: self.ahead.rows(m.min(self.ahead.ids.shape()[0]))?,
             gguf: self.gguf.clone(),
         })
     }
@@ -2073,7 +2117,8 @@ pub(crate) fn prefill_moe(
 /// With a served expert cache: starts resolving the routed ids in `indices`
 /// (`count` of them, written by the router) by enqueuing the request and
 /// signalling `routed`. Call [`resolve_experts_wait`] before any dispatch that
-/// reads the resolved expert slots; independent work (such as the shared
+/// reads the resolved expert slots. `ahead` holds the ids predicted for the
+/// next layer, if the pass wrote any. Independent work (such as the shared
 /// expert's activation and down projection) can run in between to overlap GPU
 /// execution with expert-cache lookup and SSD I/O.
 ///
@@ -2086,10 +2131,14 @@ fn resolve_experts_begin<'a>(
     indices: &Tensor,
     count: usize,
     split: bool,
+    ahead: Option<&Tensor>,
 ) -> Result<Option<PendingExperts<'a>>> {
     let Some((link, layer)) = &moe_w.cache else {
         return Ok(None);
     };
+    let ahead = ahead
+        .zip(moe_w.ahead.as_ref())
+        .map(|(ids, &(_, next))| (next, ids, ids.numel()));
     // A pass of milliseconds stays one command buffer: the cache thread
     // answers it while it runs. Prefill passes (and split requests) use the
     // event handshake.
@@ -2116,7 +2165,7 @@ fn resolve_experts_begin<'a>(
         },
         None => PendingExperts {
             ready: &link.ready,
-            seq: link.enqueue(*layer, indices, count),
+            seq: link.enqueue_ahead(*layer, indices, count, ahead),
             direct: None,
             hits_seq: None,
             late_slots: None,
@@ -2196,7 +2245,7 @@ fn resolve_experts(
     indices: &Tensor,
     count: usize,
 ) -> Result<()> {
-    let pending = resolve_experts_begin(pass, moe_w, indices, count, false)?;
+    let pending = resolve_experts_begin(pass, moe_w, indices, count, false, None)?;
     resolve_experts_wait(pass, pending)
 }
 
@@ -2520,17 +2569,21 @@ fn gguf_decode_moe(
     #[cfg(not(target_os = "linux"))]
     let fused_sh_down: Option<&qwen_gguf::QWeight> = None;
 
-    linear_gemv_sets(
-        ctx,
-        pass,
-        io.x,
-        &[
-            (&moe_w.gate, &ms.router_logits),
-            (&shared.gate_up_proj, io.mlp_gu),
-            (&moe_w.shared_gate, &ms.shared_gate),
-        ],
-    )?;
+    let mut sets = vec![
+        (&moe_w.gate, &ms.router_logits),
+        (&shared.gate_up_proj, io.mlp_gu),
+        (&moe_w.shared_gate, &ms.shared_gate),
+    ];
+    if let Some((next, _)) = &moe_w.ahead {
+        sets.push((next, &ms.ahead.logits));
+    }
+    linear_gemv_sets(ctx, pass, io.x, &sets)?;
     pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
+    if moe_w.ahead.is_some() {
+        // Same level as the router's own selection.
+        let AheadScratch { logits, ids, scores } = &ms.ahead;
+        moe::moe_router_topk_rows(ctx, pass, logits, ids, scores, false)?;
+    }
     if let Some(sh_down) = fused_sh_down {
         router_select_decode(
             ctx,
@@ -2589,7 +2642,14 @@ fn gguf_decode_moe(
             // Signal the expert cache immediately, then run the shared expert's
             // down projection on the GPU while the cache thread resolves hits
             // or streams missing experts from disk.
-            let pending = resolve_experts_begin(pass, moe_w, &ms.indices, k, false)?;
+            let pending = resolve_experts_begin(
+                pass,
+                moe_w,
+                &ms.indices,
+                k,
+                false,
+                Some(&ms.ahead.ids),
+            )?;
             if let Some(sh_down) = fused_sh_down {
                 #[cfg(target_os = "linux")]
                 qwen_gguf::gemv_q8_0_from_swiglu(
@@ -2927,7 +2987,16 @@ fn gguf_prefill_moe(
         }
         project_mat(ctx, pass, io.x, &moe_w.shared_gate, &ms.shared_gate, io.dequant)?;
     }
+    let ahead = moe_w.ahead.as_ref().filter(|_| m <= AHEAD_MAX_ROWS);
+    if let Some((next, _)) = ahead {
+        router_project_rows(ctx, pass, next, io.x, &ms.ahead.logits, io.dequant)?;
+    }
     pass.level_barrier(&[&ms.router_logits, io.mlp_gate, io.mlp_up, &ms.shared_gate])?;
+    if ahead.is_some() {
+        let AheadScratch { logits, ids, scores } = &ms.ahead;
+        moe::moe_router_topk_rows(ctx, pass, logits, ids, scores, false)?;
+    }
+    let ahead_ids = ahead.map(|_| &ms.ahead.ids);
     #[cfg(target_os = "linux")]
     let fused_router_group = verify_grouped_sc.is_some()
         && moe_w.slot_of.is_none()
@@ -3103,8 +3172,14 @@ fn gguf_prefill_moe(
             shared_out_ready = true;
         } else {
             pass.level_barrier(&[&ms.indices, &ms.scores])?;
-            let pending_experts =
-                resolve_experts_begin(pass, moe_w, &ms.indices, m * k, split)?;
+            let pending_experts = resolve_experts_begin(
+                pass,
+                moe_w,
+                &ms.indices,
+                m * k,
+                split,
+                ahead_ids,
+            )?;
             #[cfg(target_os = "linux")]
             qwen_gguf::gemv_q8_0_from_swiglu(
                 ctx,
@@ -3141,7 +3216,7 @@ fn gguf_prefill_moe(
         }
         pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
         let pending_experts = if moe_w.slot_of.is_some() {
-            resolve_experts_begin(pass, moe_w, &ms.indices, m * k, split)?
+            resolve_experts_begin(pass, moe_w, &ms.indices, m * k, split, ahead_ids)?
         } else {
             None
         };

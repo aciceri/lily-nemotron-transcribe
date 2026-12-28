@@ -54,6 +54,11 @@
 //!   queued and waits for it if it is in flight, so no two reads ever write
 //!   one slot; the replay keeps the queued read.
 //!
+//! A GGUF cache takes its picks from the passes instead
+//! ([`Prefetcher::routed`]): with each decode request comes what the next
+//! layer's router makes of this layer's input, and those experts are read
+//! while this layer computes. Slots, cancellation and publishing are the same.
+//!
 //! A slot table entry points at a prefetched slot only once the read has
 //! landed, set by the service thread before it signals a `ready`, so the GPU
 //! never reads a slot whose data is still on its way.
@@ -316,6 +321,20 @@ impl PrefetchCounts {
         }
     }
 
+    /// The counts of two prefetchers together.
+    pub fn plus(self, other: PrefetchCounts) -> PrefetchCounts {
+        PrefetchCounts {
+            tokens: self.tokens + other.tokens,
+            issued: self.issued + other.issued,
+            useful: self.useful + other.useful,
+            late: self.late + other.late,
+            cancelled: self.cancelled + other.cancelled,
+            full: self.full + other.full,
+            landed: self.landed + other.landed,
+            read_us: self.read_us + other.read_us,
+        }
+    }
+
     /// Reads issued and not cancelled: `lily-cache-replay`'s prefetch reads.
     pub fn reads(&self) -> u64 {
         self.issued.saturating_sub(self.cancelled)
@@ -466,8 +485,9 @@ impl Reads {
 /// The service thread's half: issues the planes, settles a layer's
 /// prefetches at its request, and points the tables at landed reads.
 pub(crate) struct Prefetcher {
-    plan: PrefetchReplay,
-    file: PredictionFile,
+    /// The planes read ahead by position; `None` when every pick comes from
+    /// a pass ([`Self::issue_routed`]).
+    planes: Option<(PrefetchReplay, PredictionFile)>,
     layers: usize,
     experts: usize,
     reads: Arc<Reads>,
@@ -482,9 +502,8 @@ pub(crate) struct Prefetcher {
     counts: PrefetchCounts,
     /// The tick the last reservations were stamped with, and how many.
     stamped: (u64, usize),
-    /// Scratch: the reads taken from [`ReadState::landed`], a plane's picks.
+    /// Scratch: the reads taken from [`ReadState::landed`].
     landed: Vec<Read>,
-    picks: Vec<u16>,
 }
 
 impl Prefetcher {
@@ -494,10 +513,23 @@ impl Prefetcher {
         experts: usize,
         launch: Launch,
     ) -> Self {
+        let mut pf = Self::routed(setup.depth, layers, experts, launch);
+        pf.planes = Some((setup.plan, setup.file));
+        pf
+    }
+
+    /// A prefetcher whose picks come from the passes themselves: each
+    /// request may carry the next layer's predicted ids
+    /// ([`Self::issue_routed`]).
+    pub(crate) fn routed(
+        depth: usize,
+        layers: usize,
+        experts: usize,
+        launch: Launch,
+    ) -> Self {
         Self {
-            reads: Reads::new(setup.depth, launch),
-            plan: setup.plan,
-            file: setup.file,
+            reads: Reads::new(depth, launch),
+            planes: None,
             layers,
             experts,
             outstanding: vec![false; layers * experts],
@@ -506,7 +538,6 @@ impl Prefetcher {
             counts: PrefetchCounts::default(),
             stamped: (0, 0),
             landed: Vec::new(),
-            picks: Vec::new(),
         }
     }
 
@@ -514,6 +545,35 @@ impl Prefetcher {
     /// entry is not set yet: queued, in flight, or landed and not published.
     pub(crate) fn is_outstanding(&self, layer: usize, expert: usize) -> bool {
         self.outstanding[layer * self.experts + expert]
+    }
+
+    /// Before the lookups of a request for `layer`, with picks from the
+    /// passes: a prediction only holds for the layer after the one that made
+    /// it, so what is still queued for any other layer is cancelled, and
+    /// everything is by a pass that does not decode. `first` starts a token.
+    pub(crate) fn begin_routed(
+        &mut self,
+        layer: usize,
+        decode: bool,
+        first: bool,
+        policy: &mut SlotPolicy,
+    ) {
+        self.cancel_queued(policy, |r| !decode || r.layer != layer);
+        self.counts.tokens += u64::from(decode && first);
+    }
+
+    /// Reads those of `picks` (best first, repeats allowed) that `target`
+    /// does not hold, as [`Self::resolved`] reads a plane's.
+    pub(crate) fn issue_routed(
+        &mut self,
+        target: usize,
+        picks: &[u32],
+        keep_free: usize,
+        policy: &mut SlotPolicy,
+        stamps: (u64, u64),
+        set: &mut impl FnMut(usize, usize, u32),
+    ) {
+        self.reserve_picks(target, picks, keep_free, policy, stamps, set);
     }
 
     pub(crate) fn counts(&self) -> PrefetchCounts {
@@ -551,7 +611,7 @@ impl Prefetcher {
                     read.clear();
                 }
                 self.pos = Some(p);
-                if p < self.file.positions() {
+                if self.planes.as_ref().is_some_and(|(_, f)| p < f.positions()) {
                     self.counts.tokens += 1;
                 }
                 for target in 0..self.layers {
@@ -687,14 +747,14 @@ impl Prefetcher {
         set: &mut impl FnMut(usize, usize, u32),
     ) {
         let Some(p) = self.pos else { return };
-        if !self.plan.is_cut(layer) {
+        let Some((plan, _)) = &self.planes else { return };
+        if !plan.is_cut(layer) {
             return;
         }
-        let plane = self.plan.cut_plane(layer);
+        let (plane, replace) = (plan.cut_plane(layer), plan.replace);
         for target in layer + 1..self.layers {
-            if self.plan.replace {
-                let keep = self.file.picks(plane, target, p, self.plan.top);
-                let keep: Vec<u32> = keep.iter().map(|&e| u32::from(e)).collect();
+            if replace {
+                let keep = self.plane_picks(plane, target, p);
                 self.cancel_queued(policy, |r| {
                     r.layer == target && !keep.contains(&r.expert)
                 });
@@ -710,6 +770,27 @@ impl Prefetcher {
         (plane, target, pos): (usize, usize, usize),
         keep_free: usize,
         policy: &mut SlotPolicy,
+        stamps: (u64, u64),
+        set: &mut impl FnMut(usize, usize, u32),
+    ) {
+        let picks = self.plane_picks(plane, target, pos);
+        self.reserve_picks(target, &picks, keep_free, policy, stamps, set);
+    }
+
+    fn plane_picks(&self, plane: usize, target: usize, pos: usize) -> Vec<u32> {
+        let Some((plan, file)) = &self.planes else { return Vec::new() };
+        let picks = file.picks(plane, target, pos, plan.top);
+        picks.iter().map(|&e| u32::from(e)).collect()
+    }
+
+    /// Takes a slot for each of `picks` that is not resident in `target`,
+    /// stamped `tick`, and queues its read.
+    fn reserve_picks(
+        &mut self,
+        target: usize,
+        picks: &[u32],
+        keep_free: usize,
+        policy: &mut SlotPolicy,
         (tick, busy_from): (u64, u64),
         set: &mut impl FnMut(usize, usize, u32),
     ) {
@@ -721,11 +802,8 @@ impl Prefetcher {
         // cancelled ones included, as an emptied slot keeps its stamp) leave
         // as many as it routes.
         let cap = (policy.n_slots() - policy.pinned()).saturating_sub(keep_free);
-        let mut picks = std::mem::take(&mut self.picks);
-        picks.clear();
-        picks.extend_from_slice(self.file.picks(plane, target, pos, self.plan.top));
-        for &expert in &picks {
-            let e = usize::from(expert);
+        for &expert in picks {
+            let e = expert as usize;
             if policy.slot_of(target, e).is_some() {
                 continue;
             }
@@ -743,13 +821,9 @@ impl Prefetcher {
                     }
                     self.stamped.1 += 1;
                     self.outstanding[target * self.experts + e] = true;
-                    self.issued[target].push(u32::from(expert));
+                    self.issued[target].push(expert);
                     self.counts.issued += 1;
-                    self.reads.push(Read {
-                        layer: target,
-                        expert: u32::from(expert),
-                        slot,
-                    });
+                    self.reads.push(Read { layer: target, expert, slot });
                 }
                 Lookup::Full => {
                     self.counts.full += 1;
@@ -758,7 +832,6 @@ impl Prefetcher {
                 Lookup::Hit(_) => unreachable!("reserve of a resident expert"),
             }
         }
-        self.picks = picks;
     }
 
     /// A lookup took the slot of `expert` of `layer`: if a prefetch of it is

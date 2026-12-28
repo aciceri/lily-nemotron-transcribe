@@ -50,6 +50,7 @@ fn enqueue(service: &Service, seqs: impl IntoIterator<Item = u64>) {
             count: 10,
             pos: None,
             direct: false,
+            ahead: None,
         });
     }
 }

@@ -470,7 +470,34 @@ struct Request {
     /// The pass posts to the [`DirectLane`] and polls it for the answer,
     /// instead of signalling `routed` and waiting for `ready`.
     direct: bool,
+    /// The next layer's predicted experts, written with `ids`.
+    ahead: Option<Ahead>,
 }
+
+/// What a pass predicts a later layer will route to
+/// ([`ExpertCacheLink::enqueue_ahead`]).
+#[derive(Clone, Copy)]
+struct Ahead {
+    layer: usize,
+    ids: usize,
+    count: usize,
+}
+
+/// Experts of the next layer predicted per row, for a GGUF cache's prefetch
+/// (`LILY_EXPERT_LOOKAHEAD`, 0 turns it off). As many as a row routes to by
+/// default.
+pub(crate) fn lookahead_picks(top_k: usize, experts: usize) -> usize {
+    static PICKS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    PICKS
+        .get_or_init(|| std::env::var("LILY_EXPERT_LOOKAHEAD").ok()?.parse().ok())
+        .unwrap_or(top_k)
+        .min(experts)
+        .min(crate::kernels::moe::ROUTER_MAX_K)
+}
+
+/// Lookahead reads in flight at most. A layer rarely misses more than a few
+/// experts, and the drive serves about four at once with little queueing.
+const LOOKAHEAD_DEPTH: usize = 4;
 
 /// Cache lines an answer is written to, one per look of the waiting kernel.
 const LANE_LINES: usize = 184;
@@ -616,6 +643,10 @@ impl LaneHost {
     fn gave_up(&self) -> bool {
         self.word(LANE_FAILED).load(Ordering::Acquire) != 0
     }
+=======
+    /// The next layer's predicted experts, written with `ids`.
+    ahead: Option<Ahead>,
+>>>>>>> dbe6bc1d (Expert cache: read the next layer's experts ahead in GGUF decode)
 }
 
 struct Service {
@@ -929,7 +960,26 @@ impl ExpertCacheLink {
     /// `ready` with. Sequence numbers rise in encode order, which is the
     /// queue's execution order.
     pub fn enqueue(&self, layer: usize, ids: &Tensor, count: usize) -> u64 {
-        self.enqueue_after(layer, ids, count, 0)
+        self.push(layer, (ids, count), 0, false, None)
+    }
+
+    /// [`Self::enqueue`] with the experts `(layer, ids, count)` a later layer
+    /// is predicted to route to, which the pass writes before it signals
+    /// `routed`. They are read in the background once this request is
+    /// resolved. A wrong prediction costs a slot and a read, never the output.
+    pub(crate) fn enqueue_ahead(
+        &self,
+        layer: usize,
+        ids: &Tensor,
+        count: usize,
+        ahead: Option<(usize, &Tensor, usize)>,
+    ) -> u64 {
+        let ahead = ahead.map(|(layer, ids, count)| Ahead {
+            layer,
+            ids: ids.contents_ptr() as usize,
+            count,
+        });
+        self.push(layer, (ids, count), 0, false, ahead)
     }
 
     /// [`Self::enqueue`] for a pass that goes on in the same command buffer:
@@ -949,7 +999,7 @@ impl ExpertCacheLink {
         else {
             return Ok(None);
         };
-        let seq = self.push(layer, ids, count, 0, true);
+        let seq = self.push(layer, (ids, count), 0, true, None);
         pass.on_abandon(self.canceller(seq));
         lane.encode_post(pass, seq, (ids, count))?;
         Ok(Some(seq))
@@ -976,16 +1026,16 @@ impl ExpertCacheLink {
         count: usize,
         later: usize,
     ) -> u64 {
-        self.push(layer, ids, count, later, false)
+        self.push(layer, (ids, count), later, false, None)
     }
 
     fn push(
         &self,
         layer: usize,
-        ids: &Tensor,
-        count: usize,
+        (ids, count): (&Tensor, usize),
         later: usize,
         direct: bool,
+        ahead: Option<Ahead>,
     ) -> u64 {
         let seq = self.next_seq.get() + 1;
         self.next_seq.set(seq);
@@ -998,6 +1048,7 @@ impl ExpertCacheLink {
             count,
             pos: self.position.get(),
             direct,
+            ahead,
         };
         self.push_request(request);
         seq
@@ -1028,6 +1079,7 @@ impl ExpertCacheLink {
             count,
             pos: self.position.get(),
             direct: false,
+            ahead: None,
         });
         Some(SplitRequest { hits_seq, seq, late_slots })
     }
@@ -1996,6 +2048,7 @@ impl ExpertCache {
                 initial_entries.push((b_idx, slot, bucket.layers[local_l], expert));
             }
             runtimes.push(GgufBucketRuntime {
+                prefetcher: None,
                 policy,
                 usage,
                 slab: bucket.pointers(),
@@ -2031,6 +2084,35 @@ impl ExpertCache {
             started.elapsed().as_secs_f64()
         );
         let layer_bucket = layer_bucket.clone();
+        let store = Arc::new(store);
+        if lookahead_picks(top_k, experts) > 0 {
+            // One pool per read in flight, as for the affine cache, so a
+            // demand miss never queues behind a prediction.
+            let lanes = (0..LOOKAHEAD_DEPTH)
+                .map(|lane| {
+                    Ok(Arc::new(
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(GGUF_REGIONS)
+                            .thread_name(move |i| format!("expert-ahead-{lane}-{i}"))
+                            .build()?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for rt in &mut runtimes {
+                let launch = gguf_prefetch_launch(
+                    lanes.clone(),
+                    store.clone(),
+                    rt.slab,
+                    rt.layers.clone(),
+                );
+                rt.prefetcher = Some(Prefetcher::routed(
+                    LOOKAHEAD_DEPTH,
+                    rt.layers.len(),
+                    experts,
+                    launch,
+                ));
+            }
+        }
         let service = self.link.service.clone();
         let late_table = self
             .link
@@ -2643,6 +2725,37 @@ fn prefetch_launch(
                 eprintln!(
                     "expert cache: prefetching layer {} expert {}: {e:#}",
                     read.layer, read.expert
+                );
+                std::process::abort();
+            }
+            reads.landed(read, started.elapsed());
+        });
+    })
+}
+
+/// [`prefetch_launch`] over a GGUF bucket, whose reads name its layers by
+/// their index in `layers`. Lanes may be shared between buckets.
+fn gguf_prefetch_launch(
+    lanes: Vec<Arc<rayon::ThreadPool>>,
+    store: Arc<GgufExpertStore>,
+    slab: GgufSlabPointers,
+    layers: Vec<usize>,
+) -> Launch {
+    let layers: Arc<[usize]> = layers.into();
+    Box::new(move |reads: &Arc<Reads>, read: Read, lane: usize| {
+        let pool = &lanes[lane];
+        let (inner, store) = (pool.clone(), store.clone());
+        let (layers, reads) = (layers.clone(), reads.clone());
+        pool.spawn(move || {
+            let started = std::time::Instant::now();
+            let entry = [(read.slot, read.layer, read.expert as usize)];
+            // SAFETY: as in `prefetch_launch`.
+            if let Err(e) =
+                unsafe { read_gguf_slots(&inner, &store, &slab, &layers, &entry, None) }
+            {
+                eprintln!(
+                    "expert cache: reading layer {} expert {} ahead: {e:#}",
+                    layers[read.layer], read.expert
                 );
                 std::process::abort();
             }
@@ -3334,6 +3447,8 @@ fn serve(
 }
 
 struct GgufBucketRuntime {
+    /// Reads predicted experts of the bucket's layers, by local index.
+    prefetcher: Option<Prefetcher>,
     policy: SlotPolicy,
     usage: LiveUsage,
     slab: GgufSlabPointers,
@@ -3415,6 +3530,23 @@ unsafe fn load_gguf_slots(
     entries: &[(u32, usize, usize)],
     trace: Option<(&MissTrace, u64)>,
 ) -> Result<()> {
+    // SAFETY: as documented.
+    unsafe { read_gguf_slots(pool, store, slab, bucket_layers, entries, trace) }
+}
+
+/// The reads of [`load_gguf_slots`], without publishing the slots.
+///
+/// # Safety
+///
+/// No pass reads the slots `entries` name, which are distinct.
+unsafe fn read_gguf_slots(
+    pool: &rayon::ThreadPool,
+    store: &GgufExpertStore,
+    slab: &GgufSlabPointers,
+    bucket_layers: &[usize],
+    entries: &[(u32, usize, usize)],
+    trace: Option<(&MissTrace, u64)>,
+) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -3466,6 +3598,7 @@ fn serve_gguf(
     late_table: usize,
 ) {
     let mut ids: Vec<u32> = Vec::new();
+    let mut ahead_ids: Vec<u32> = Vec::new();
     let mut res = Resolution::default();
     // `(layer, expert, slot)` of the last split request's misses, not yet in
     // the layer's table because its pass may still be reading it.
@@ -3502,6 +3635,25 @@ fn serve_gguf(
                             Some((b_idx, mgr)) => {
                                 let bucket = &mut runtimes[*b_idx];
                                 let bucket_layers = &bucket.layers;
+                                if let Some(pf) = bucket.prefetcher.as_mut() {
+                                    // SAFETY: shared-storage tables; the GPU
+                                    // is at rest.
+                                    drain_prefetcher_for_borrow(
+                                        pf,
+                                        bucket_layers.len(),
+                                        experts,
+                                        &mut bucket.policy,
+                                        &mut |ll, expert, slot| unsafe {
+                                            set_entry(
+                                                &tables,
+                                                experts,
+                                                bucket_layers[ll],
+                                                expert,
+                                                slot,
+                                            )
+                                        },
+                                    );
+                                }
                                 execute_borrow_control(
                                     ctrl.op,
                                     Some(mgr),
@@ -3573,6 +3725,7 @@ fn serve_gguf(
         unsafe { publish(&tables, late_table, experts, &mut unpublished) };
         let seen = trace.as_ref().map_or(0, MissTrace::now);
         let seen_at = std::time::Instant::now();
+        ahead_ids.clear();
         if direct.is_none() {
             // SAFETY: the pass wrote `count` ids at `ids` before signalling.
             let routed_ids = unsafe {
@@ -3580,6 +3733,14 @@ fn serve_gguf(
             };
             ids.clear();
             ids.extend_from_slice(routed_ids);
+            // Copied before `ready`: the next layer overwrites both.
+            if let Some(a) = request.ahead.filter(|_| decode) {
+                // SAFETY: the pass wrote them before signalling, as `ids`.
+                let ahead =
+                    unsafe { core::slice::from_raw_parts(a.ids as *const u32, a.count) };
+                // A router over a NaN writes ids past the experts.
+                ahead_ids.extend(ahead.iter().filter(|&&e| (e as usize) < experts));
+            }
         }
         ids.sort_unstable();
         ids.dedup();
@@ -3599,10 +3760,13 @@ fn serve_gguf(
         let mut set_bucket_table = |ll: usize, expert: usize, slot: u32| unsafe {
             set_entry(&tables, experts, bucket_layers[ll], expert, slot)
         };
+        if let Some(pf) = bucket.prefetcher.as_mut() {
+            pf.begin_routed(local_l, decode, request.layer == 0, &mut bucket.policy);
+        }
         let missed = match look_up(
             &mut bucket.policy,
             &mut bucket.usage,
-            None,
+            bucket.prefetcher.as_mut(),
             (local_l, request.seq, decode),
             &ids,
             &mut res,
@@ -3617,7 +3781,7 @@ fn serve_gguf(
                 std::process::abort();
             }
         };
-        let waits = !res.misses.is_empty();
+        let waits = !res.misses.is_empty() || !res.awaited.is_empty();
         if let Some(hits_seq) = request.hits_seq
             && waits
         {
@@ -3659,6 +3823,13 @@ fn serve_gguf(
                 }
             }
         }
+        if let Some(pf) = bucket.prefetcher.as_mut() {
+            pf.wait(&res.awaited);
+            // The GPU waits at this layer, and landed slots are written.
+            pf.publish(&bucket.policy, |ll, expert, slot| unsafe {
+                set_entry(&tables, experts, bucket.layers[ll], expert, slot)
+            });
+        }
         service.misses.fetch_add(missed as u64, Ordering::Relaxed);
         if decode {
             service.decode_misses.fetch_add(missed as u64, Ordering::Relaxed);
@@ -3694,7 +3865,7 @@ fn serve_gguf(
                 count: request.count,
                 ids: ids.len(),
                 misses: missed,
-                late: 0,
+                late: res.misses.len() - missed + res.awaited.len(),
                 popped,
                 seen,
                 resolved,
@@ -3702,12 +3873,37 @@ fn serve_gguf(
                 ready: ready_ns,
             });
         }
+        if let Some(a) = request.ahead.filter(|_| !ahead_ids.is_empty()) {
+            let (b, local) = layer_bucket[a.layer];
+            let GgufBucketRuntime { prefetcher, policy, layers, .. } = &mut runtimes[b];
+            if let Some(pf) = prefetcher.as_mut() {
+                pf.issue_routed(
+                    local,
+                    &ahead_ids,
+                    request.count,
+                    policy,
+                    (request.seq + 1, request.seq),
+                    // SAFETY: shared-storage tables; the entries cleared are
+                    // of slots no pass in flight reads (`SlotPolicy::reserve`).
+                    &mut |ll, expert, slot| unsafe {
+                        set_entry(&tables, experts, layers[ll], expert, slot)
+                    },
+                );
+            }
+            let counts = runtimes
+                .iter()
+                .filter_map(|b| b.prefetcher.as_ref())
+                .fold(PrefetchCounts::default(), |sum, pf| sum.plus(pf.counts()));
+            *service.prefetch.lock().unwrap_or_else(|e| e.into_inner()) = counts;
+        }
         served += 1;
         if adapt && served.is_multiple_of(PROMOTE_EVERY) {
             let mut swaps = 0usize;
             for b in runtimes.iter_mut() {
-                swaps +=
-                    b.usage.promote_except(&mut b.policy, request.seq, |_, _| false);
+                let pf = b.prefetcher.as_ref();
+                let pending =
+                    |l: usize, e: usize| pf.is_some_and(|pf| pf.is_outstanding(l, e));
+                swaps += b.usage.promote_except(&mut b.policy, request.seq, pending);
             }
             if swaps > 0 {
                 service.promotions.fetch_add(swaps as u64, Ordering::Relaxed);

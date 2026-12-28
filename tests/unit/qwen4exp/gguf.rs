@@ -1289,6 +1289,18 @@ fn gguf_expert_cache_matches_resident(
 
             let before = link.stats();
             let pass = ctx.begin().unwrap();
+            // The next layer, in the other bucket, predicted half right: two
+            // it routes to, two it does not, a repeat and an id no layer has.
+            let next = (layer + 1) % layers;
+            let e = |i: usize| ((next * 3 + i) % experts) as u32;
+            let guess = [e(0), e(5), e(1), e(6), e(0), u32::MAX];
+            let tguess = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&guess),
+                &[6],
+                DType::U32,
+            )
+            .unwrap();
             // Single rows as decode sends them, answered inside the pass.
             let direct = (m == 1)
                 .then(|| {
@@ -1342,7 +1354,8 @@ fn gguf_expert_cache_matches_resident(
                 link.encode_direct_wait(&pass, seq).unwrap();
                 pass.memory_barrier().unwrap();
             } else {
-                let seq = link.enqueue(layer, &tsel, pairs);
+                let seq =
+                    link.enqueue_ahead(layer, &tsel, pairs, Some((next, &tguess, 6)));
                 pass.signal_event(&link.routed, seq).unwrap();
                 pass.wait_event(&link.ready, seq).unwrap();
             }
@@ -1504,6 +1517,11 @@ fn gguf_expert_cache_matches_resident(
         "no split request had both hits and misses"
     );
     assert!(all_hits > 0 || !rows.contains(&16), "no split request hit every expert");
+    let ahead = stats.prefetch;
+    assert!(
+        ahead.useful > 0 && ahead.issued > ahead.useful,
+        "expected right and wrong predictions: {ahead:?}"
+    );
     drop(cache);
 
     // Budget below the minimum 1-layer-per-bucket slab must fail rather than
