@@ -29,15 +29,21 @@ void main() {
 // (src/experts/expert_cache.rs, `DirectLane`).
 layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer LaneU32 { uint v[]; };
 
-// Hands the routed ids of request `seq` to the cache thread. Nothing orders
-// the words' way to memory, so each carries the request's tag above its id and
-// the thread takes them once all do. An id past 16 bits comes from a corrupt pass and stays invalid.
+// Hands the routed ids of request `seq` (and optionally `n_ahead` predicted
+// ids for the next layer) to the cache thread. Nothing orders the words' way
+// to memory, so each carries the request's tag above its id and the thread
+// takes them once all do. An id past 16 bits comes from a corrupt pass and
+// stays invalid.
 #ifdef KERNEL_expert_cache_post
 void main() {
     LaneU32 post = LaneU32(arg(0));
-    uint tag = arg_u32(2), n = arg_u32(3);
+    uint tag = arg_u32(3), n = arg_u32(4), n_ahead = arg_u32(5);
     for (uint i = 0; i < n; i++) {
         atomicStore(post.v[i], (tag << 16) | min(U32(arg(1)).v[i], 0xffffu), gl_ScopeDevice,
+                    gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    }
+    for (uint i = 0; i < n_ahead; i++) {
+        atomicStore(post.v[n + i], (tag << 16) | min(U32(arg(2)).v[i], 0xffffu), gl_ScopeDevice,
                     gl_StorageSemanticsBuffer, gl_SemanticsRelease);
     }
 }

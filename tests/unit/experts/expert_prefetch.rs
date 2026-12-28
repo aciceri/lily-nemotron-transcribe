@@ -845,3 +845,54 @@ fn reads_in_flight_each_have_a_lane_of_their_own() {
     assert_eq!(lanes(&log), vec![(11, 0), (12, 1), (13, 0)], "the lane freed");
     finish(pf);
 }
+
+/// Picks a pass brings for the next layer: read into slots of their own,
+/// dropped when another layer or a prefill asks first.
+#[test]
+fn routed_picks_hold_for_the_next_request_only() {
+    let (launch, log) = recording();
+    let mut pf = Prefetcher::routed(1, LAYERS, EXPERTS, launch);
+    let mut policy = policy();
+    let mut cleared = Vec::new();
+    let mut set = |l: usize, e: usize, s: u32| cleared.push((l, e, s));
+    pf.begin_routed(0, true, true, &mut policy);
+    // A repeat takes one slot, and the depth starts one read.
+    pf.issue_routed(1, &[11, 12, 11, 13], 2, &mut policy, (11, 10), &mut set);
+    assert_eq!(started(&log), vec![(1, 11)]);
+    assert_eq!(queued(&pf), vec![(1, 12), (1, 13)]);
+    assert_eq!(pf.counts().tokens, 1);
+    // Its own layer keeps them for the lookups to settle.
+    pf.begin_routed(1, true, false, &mut policy);
+    assert_eq!(queued(&pf), vec![(1, 12), (1, 13)]);
+    // Any other layer drops what has not started and frees the slots.
+    pf.begin_routed(2, true, false, &mut policy);
+    assert_eq!(queued(&pf), vec![]);
+    assert!(policy.slot_of(1, 12).is_none() && policy.slot_of(1, 13).is_none());
+    assert!(pf.is_outstanding(1, 11), "a started read is never cancelled");
+    pf.issue_routed(3, &[14], 2, &mut policy, (13, 12), &mut set);
+    assert_eq!(queued(&pf), vec![(3, 14)]);
+    // So does a prefill, even of that layer.
+    pf.begin_routed(3, false, false, &mut policy);
+    assert_eq!(queued(&pf), vec![]);
+    let c = pf.counts();
+    assert_eq!((c.tokens, c.issued, c.cancelled), (1, 4, 3));
+    finish(pf);
+}
+
+/// Cross-bucket cancellation drops queued picks in another bucket when the next
+/// request lands elsewhere, freeing their slots while leaving in-flight reads alone.
+#[test]
+fn cross_bucket_cancel_all_queued_drops_stale_picks() {
+    let (launch, log) = recording();
+    let mut pf = Prefetcher::routed(1, LAYERS, EXPERTS, launch);
+    let mut policy = policy();
+    let mut set = |_l: usize, _e: usize, _s: u32| {};
+    pf.issue_routed(1, &[11, 12, 13], 2, &mut policy, (11, 10), &mut set);
+    assert_eq!(started(&log), vec![(1, 11)]);
+    assert_eq!(queued(&pf), vec![(1, 12), (1, 13)]);
+    pf.cancel_all_queued(&mut policy);
+    assert_eq!(queued(&pf), vec![]);
+    assert!(policy.slot_of(1, 12).is_none() && policy.slot_of(1, 13).is_none());
+    assert!(pf.is_outstanding(1, 11));
+    finish(pf);
+}

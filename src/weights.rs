@@ -245,6 +245,9 @@ pub struct MoeWeights {
     /// a pass can have misses resolved before it reads the slab.
     pub cache:
         Option<(std::rc::Rc<crate::experts::expert_cache::ExpertCacheLink>, usize)>,
+    /// With a cache that reads ahead: the next cached layer's router and
+    /// index. Run on this layer's input it predicts what that layer routes to.
+    pub ahead: Option<(LinearWeights, usize)>,
     pub shared: MlpWeights,
     /// `[1, h]`, sigmoid-gating the shared expert's output.
     pub shared_gate: LinearWeights,

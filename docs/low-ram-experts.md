@@ -75,6 +75,8 @@ Environment and CLI controls:
   all layers first).
 - `LILY_EXPERT_HITS_FIRST=0`: make prefill wait for every missing expert
   before it runs the resident ones (for A/B measurements).
+- `LILY_EXPERT_LOOKAHEAD=<N>`: experts of the next layer predicted per row and
+  read ahead in GGUF decode (default: as many as a row routes to; `0` off).
 
 ## Architecture (`src/experts/`)
 
@@ -176,6 +178,20 @@ without loading a model or touching the GPU, sweeping LRU shares, half-lives,
 and NVMe timing models calibrated by `lily-ssd-probe` (`--timed`). Use
 `lily-render-chat` to render chat conversations into token traces (keep all
 recorded traces outside the repository).
+
+### Reading the next layer's experts ahead (GGUF)
+
+A decode step, or a verify pass of up to 8 rows, also runs the next layer's
+router on the current layer's FFN input, in the dependency levels the
+layer's own router uses. The predicted ids travel with the layer's request.
+Once that request is resolved, the service thread takes LRU slots for the
+predicted experts that are not resident and reads them in the background,
+at most four at once, while the GPU runs the layer. When the next layer
+asks, a landed read is a hit, one in flight is waited for, and one that has
+not started is read with the misses or, if it was not routed to, dropped.
+A wrong prediction costs a slot and a read; the output does not depend on
+the predictions. The expert cache's closing line reports how many reads
+were useful.
 
 ### Prefetch from a prediction file
 

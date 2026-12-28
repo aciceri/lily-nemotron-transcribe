@@ -709,6 +709,56 @@ impl SlotPolicy {
         Some(slot)
     }
 
+    /// Clears `last_used` on any empty unpinned slot stamped `tick` so a
+    /// cancelled prefetch reservation can be immediately reclaimed if a larger
+    /// pass arrives on `tick`.
+    pub fn clear_empty_stamps(&mut self, tick: u64) -> bool {
+        let empty: Vec<usize> = self
+            .victims
+            .iter()
+            .take_while(|&&(class, _, _)| class == 0)
+            .map(|&key| self.slot_of_key(key))
+            .filter(|&s| self.last_used[s] == Some(tick))
+            .collect();
+        for &s in &empty {
+            self.update(s, |p| {
+                p.last_used[s] = None;
+            });
+        }
+        !empty.is_empty()
+    }
+
+    /// Returns `(layer, expert)` of an unpinned occupied slot stamped `tick`
+    /// that does not satisfy `keep`, so a lookahead reservation can be
+    /// reclaimed if a larger pass arrives on `tick` and exhausts free slots.
+    pub fn stamped_victim(
+        &self,
+        tick: u64,
+        keep: impl Fn(usize, usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        for &key in &self.victims {
+            let s = self.slot_of_key(key);
+            if self.last_used[s] == Some(tick)
+                && let Some((l, e)) = self.slice_in[s]
+                && !keep(l, e)
+            {
+                return Some((l, e));
+            }
+        }
+        None
+    }
+
+    /// Like [`Self::forget`], and also clears the slot's `last_used` stamp so
+    /// the current `tick` can immediately reuse it.
+    pub fn release_for_reuse(&mut self, layer: usize, expert: usize) -> Option<u32> {
+        let slot = self.forget(layer, expert)?;
+        let s = slot as usize;
+        self.update(s, |p| {
+            p.last_used[s] = None;
+        });
+        Some(slot)
+    }
+
     /// The slot holding `expert` of `layer`, if resident.
     pub fn slot_of(&self, layer: usize, expert: usize) -> Option<u32> {
         match self.slot_of[layer * self.experts + expert] {
