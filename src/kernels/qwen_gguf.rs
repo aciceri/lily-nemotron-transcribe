@@ -6071,6 +6071,10 @@ pub fn moe_grouped_i8(
         "grouped GGUF INT8 MoE requires 16x16x16 INT8 cooperative matrices"
     );
     ensure!(
+        late.is_none() || slot_of.is_some(),
+        "grouped GGUF INT8 MoE late experts require a slot table"
+    );
+    ensure!(
         moe_grouped_i8_kernel_supports(gate.ty, down.ty) && gate.ty == up.ty,
         "grouped GGUF INT8 MoE unsupported types gate={:?} up={:?} down={:?}",
         gate.ty,

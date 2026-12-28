@@ -2784,19 +2784,24 @@ pub fn run_claimed(
     }
 }
 
-/// Moves a finished split request's misses into their layers' slot tables.
+/// Moves a finished split request's misses into their layers' slot tables and
+/// clears their `late_table` entries so no stale slot remains across splits.
 ///
 /// # Safety
 ///
 /// As [`set_entry`], and no pass in flight reads the entries.
 unsafe fn publish(
     tables: &[usize],
+    late_table: usize,
     experts: usize,
     unpublished: &mut Vec<(usize, usize, u32)>,
 ) {
     for (layer, expert, slot) in unpublished.drain(..) {
         // SAFETY: as documented.
-        unsafe { set_entry(tables, experts, layer, expert, slot) };
+        unsafe {
+            set_entry(tables, experts, layer, expert, slot);
+            set_entry(&[late_table], experts, 0, expert, NONE);
+        }
     }
 }
 
@@ -3490,7 +3495,9 @@ fn serve_gguf(
                         drop(queue);
                         // The GPU is at rest, and the operation may evict.
                         // SAFETY: shared-storage `U32 [E]` tables.
-                        unsafe { publish(&tables, experts, &mut unpublished) };
+                        unsafe {
+                            publish(&tables, late_table, experts, &mut unpublished)
+                        };
                         let reply = match borrow_mgr.as_mut() {
                             Some((b_idx, mgr)) => {
                                 let bucket = &mut runtimes[*b_idx];
@@ -3563,7 +3570,7 @@ fn serve_gguf(
         }
         // This pass reached a later layer, so the split one has finished.
         // SAFETY: shared-storage `U32 [E]` tables.
-        unsafe { publish(&tables, experts, &mut unpublished) };
+        unsafe { publish(&tables, late_table, experts, &mut unpublished) };
         let seen = trace.as_ref().map_or(0, MissTrace::now);
         let seen_at = std::time::Instant::now();
         if direct.is_none() {

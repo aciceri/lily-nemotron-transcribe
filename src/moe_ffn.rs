@@ -3032,7 +3032,8 @@ fn gguf_prefill_moe(
         inter,
         g16_down2_unified,
     );
-    let split = route == GgufMoeRoute::GroupedI8 && hits_first_enabled();
+    let split =
+        !pass.is_short() && route == GgufMoeRoute::GroupedI8 && hits_first_enabled();
     let mut shared_out_ready = false;
     let mut late = None;
     if fused_router_group {

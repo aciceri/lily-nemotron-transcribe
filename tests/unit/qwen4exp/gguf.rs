@@ -1045,12 +1045,14 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
     // Two distinct quant buckets interleaved across layers, mirroring UD-IQ1_M.
     let even = (GgmlType::Iq2Xxs, GgmlType::Iq2Xs);
     let odd = (GgmlType::Iq1M, GgmlType::Iq2Xxs);
-    gguf_expert_cache_matches_resident("mixed", [even, odd, even, odd], &[1, 3, 8]);
+    gguf_expert_cache_matches_resident("mixed", [even, odd, even, odd], &[1, 3, 8, 1]);
 }
 
 /// A split request runs the resident experts while the service thread reads
 /// the missing ones, and must give the bytes a resident layer gives. The
-/// single rows in between read the slot tables the split requests left.
+/// single rows in between read the slot tables the split requests left, and
+/// the paired `m=16` rounds exercise both `qg_moe_group_slots_small` (`pairs=64`)
+/// and an all-hits split pass (`missed == 0`).
 #[cfg(target_os = "linux")]
 #[test]
 fn gguf_expert_cache_split_requests_match_resident_bit_exact() {
@@ -1063,7 +1065,7 @@ fn gguf_expert_cache_split_requests_match_resident_bit_exact() {
     gguf_expert_cache_matches_resident(
         "split",
         [even, odd, even, odd],
-        &[40, 1, 40, 40, 1, 67],
+        &[40, 1, 40, 40, 1, 16, 16, 67],
     );
 }
 
@@ -1233,8 +1235,10 @@ fn gguf_expert_cache_matches_resident(
     };
 
     let mut directs = 0usize;
-    // Split requests that found some experts resident and others missing.
+    // Split requests that found some experts resident and others missing, and
+    // split requests that found every expert resident.
     let mut mixed = 0usize;
+    let mut all_hits = 0usize;
     for (round, &m) in rows.iter().enumerate() {
         let pairs = m * used;
         let x = Tensor::from_f32_as_bf16(&ctx, &rand_f32(m * hidden), &[m * hidden])
@@ -1256,11 +1260,19 @@ fn gguf_expert_cache_matches_resident(
         for (layer, (rg, ru, rd)) in resident.iter().enumerate() {
             // Route every expert on m=8 (full prefill sweep), subsets on m=1,3.
             // Split requests route five that shift by round, so part of
-            // them is still resident from the round before.
+            // them is still resident from the round before; `m == 16` routes
+            // a fixed 4-expert set per layer so two back-to-back rounds fit in
+            // the 8-slot buckets and produce an all-hits split request.
             let split = m > 8;
             let sel: Vec<u32> = (0..pairs)
                 .map(|i| {
-                    let e = if split { round + layer + i % 5 } else { layer * 3 + i };
+                    let e = if m == 16 {
+                        layer + i % 4
+                    } else if split {
+                        round + layer + i % 5
+                    } else {
+                        layer * 3 + i
+                    };
                     (e % experts) as u32
                 })
                 .collect();
@@ -1470,6 +1482,9 @@ fn gguf_expert_cache_matches_resident(
             if split && missed > 0 && missed < after.lookups - before.lookups {
                 mixed += 1;
             }
+            if split && missed == 0 && after.lookups > before.lookups {
+                all_hits += 1;
+            }
             assert!(out_res.to_f32().unwrap().iter().all(|v| v.is_finite()));
             assert_eq!(
                 out_cch.raw_bytes(),
@@ -1488,6 +1503,7 @@ fn gguf_expert_cache_matches_resident(
         mixed > 0 || rows.iter().all(|&m| m <= 8),
         "no split request had both hits and misses"
     );
+    assert!(all_hits > 0 || !rows.contains(&16), "no split request hit every expert");
     drop(cache);
 
     // Budget below the minimum 1-layer-per-bucket slab must fail rather than
