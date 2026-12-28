@@ -3,10 +3,11 @@
 
 use anyhow::Context as _;
 
-#[cfg(target_os = "linux")]
 use super::forward::LayerSpan;
+use super::state::LayerGroupScratch;
+#[cfg(target_os = "linux")]
+use super::state::PrefillPipelineScratch;
 use super::state::PrefillScratch;
-use super::state::{LayerGroupScratch, PrefillPipelineScratch};
 use super::*;
 
 impl Qwen4ExpGraphExec {
@@ -1773,18 +1774,19 @@ impl Qwen4ExpGraphExec {
         };
         let layers = self.layers.len();
         let ple = self.layers.iter().rposition(|l| l.ple.is_some());
-        let staged = ple.map_or(1, |l| l + 1);
+        let staged = ple.map_or(0, |l| l + 1);
+        let mut ple_hist = state.ple.as_ref().map(|pst| pst.hist);
 
         for c in &chunks {
             let mut ps = cap.chunk(c.tokens)?;
             ps.hyper = c.hyper.clone();
-            if let (Some(w), Some(p), Some(pst)) = (
+            if let (Some(w), Some(p), Some(hist)) = (
                 ple.and_then(|l| self.layers[l].ple.as_deref()),
                 &ps.ple,
-                &mut state.ple,
+                &mut ple_hist,
             ) {
-                self.stage_ngram(w, p, c.tokens, pst.hist)?;
-                pst.hist = NgramHasher::advance(pst.hist, c.tokens);
+                self.stage_ngram(w, p, c.tokens, *hist)?;
+                *hist = NgramHasher::advance(*hist, c.tokens);
             }
             let pass = begin_batched(ctx, ps.m)?;
             let span = LayerSpan {
@@ -1889,6 +1891,9 @@ impl Qwen4ExpGraphExec {
         }
         state.pos += tokens.len();
         state.conv_slot = (state.conv_slot + chunks.len()) % 2;
+        if let (Some(pst), Some(hist)) = (&mut state.ple, ple_hist) {
+            pst.hist = hist;
+        }
         Ok(())
     }
 

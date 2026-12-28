@@ -2406,16 +2406,23 @@ impl Qwen4ExpGraphExec {
         let runs_ane = ane_budget.ane_prefill.is_some();
         #[cfg(not(target_os = "linux"))]
         let runs_ane = false;
+        let group_rows = layer_group_rows();
+        let group_chunk = layer_group_chunk();
         if let Some((store, buckets)) = &planned
             && !runs_ane
             && loop_core.is_none()
-            && layer_group_rows() > 0
+            && group_rows > group_chunk
         {
-            let streams = layer_group_rows() * cfg.hc_width() * DType::BF16.size();
-            let rows = layer_group_chunk().saturating_sub(512);
-            let bytes = (streams
-                + rows * LAYER_GROUP_ROW_BYTES * cfg.hidden_size / 2048)
-                as u64;
+            let dflash2_aux = dflash2_cfg
+                .as_ref()
+                .map(|c| (c.sliding_window, c.target_layer_ids.len()));
+            let bytes = layer_group_reserve_bytes(
+                group_rows,
+                group_chunk,
+                cfg.hc_width(),
+                cfg.hidden_size,
+                dflash2_aux,
+            );
             let reserve = ane_budget.scratch_reserve.saturating_add(bytes);
             let fits = if expert_slots.is_some() {
                 let fixed = ane_budget
@@ -2434,7 +2441,7 @@ impl Qwen4ExpGraphExec {
             };
             if fits {
                 ane_budget.scratch_reserve = reserve;
-                layer_group = layer_group_rows();
+                layer_group = group_rows;
             }
         }
 

@@ -650,8 +650,15 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
             if self.rows.is_empty() {
                 self.scheduler.clear_debt();
                 let ctx_before = session.state.pos();
-                let (board, chunk) =
-                    (engine.board.clone(), engine.model.prefill_chunk_tokens());
+                let (board, chunk) = (
+                    engine.board.clone(),
+                    match media {
+                        PrefillMedia::Qwen4(_) => constraints
+                            .map(|c| c.max_chunk)
+                            .or_else(|| engine.model.prefill_chunk_tokens()),
+                        _ => engine.model.prefill_chunk_tokens(),
+                    },
+                );
                 let started = Instant::now();
                 let ran = request::counted_prefill(
                     &board,
@@ -664,7 +671,7 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
                     .map_or(lily::engine::prefill::MIN_COST_SAMPLE_ROWS, |c| {
                         c.min_chunk
                     });
-                if ran >= min_obs {
+                if ran >= min_obs && constraints.is_none_or(|c| ran <= c.max_chunk) {
                     self.scheduler.observe_prefill(
                         ctx_before,
                         ran,

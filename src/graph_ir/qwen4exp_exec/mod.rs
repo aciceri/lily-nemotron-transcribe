@@ -266,22 +266,49 @@ const LAYER_GROUP_ROW_BYTES: usize = 344 << 10;
 
 /// The chunk a layer-major prefill makes room for at the expense of cached
 /// experts: the 512 rows the fixed reserve covers, or what
-/// `LILY_PREFILL_CHUNK` asks for. More rows per expert fill the matrix units'
-/// tiles (a 9.8K prompt at 13 GiB took 5.5 s with 512 rows, 4.4 with 2048),
-/// but they round differently, so the default keeps the output unchanged.
+/// `LILY_PREFILL_CHUNK` asks for when valid. More rows per expert fill the
+/// matrix units' tiles (a 9.8K prompt at 13 GiB took 5.5 s with 512 rows, 4.4
+/// with 2048), but they round differently, so the default keeps the output
+/// unchanged.
 fn layer_group_chunk() -> usize {
-    match std::env::var_os("LILY_PREFILL_CHUNK") {
-        Some(_) => configured_prefill_chunk(),
-        None => 512,
-    }
+    parse_prefill_chunk(std::env::var("LILY_PREFILL_CHUNK").ok().as_deref())
+        .unwrap_or(512)
+}
+
+fn parse_prefill_chunk(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| v.parse::<usize>().ok())
+        .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
 }
 
 fn configured_prefill_chunk() -> usize {
-    std::env::var("LILY_PREFILL_CHUNK")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
+    parse_prefill_chunk(std::env::var("LILY_PREFILL_CHUNK").ok().as_deref())
         .unwrap_or(PREFILL_CHUNK)
+}
+
+/// Extra scratch bytes reserved for a layer-major prefill group of `group_rows`
+/// tokens with `chunk_rows` per chunk (streams, chunk scratch above 512 rows,
+/// and DFlash2 tap rows when present).
+fn layer_group_reserve_bytes(
+    group_rows: usize,
+    chunk_rows: usize,
+    hc_width: usize,
+    hidden_size: usize,
+    dflash2_aux: Option<(usize, usize)>,
+) -> u64 {
+    let streams =
+        group_rows.saturating_mul(hc_width).saturating_mul(DType::BF16.size());
+    let aux = dflash2_aux.map_or(0, |(window, target_layers)| {
+        window
+            .min(group_rows)
+            .saturating_mul(target_layers)
+            .saturating_mul(hidden_size)
+            .saturating_mul(DType::BF16.size())
+    });
+    let extra_rows = chunk_rows.saturating_sub(512);
+    let chunk_scratch =
+        extra_rows.saturating_mul(LAYER_GROUP_ROW_BYTES).saturating_mul(hidden_size)
+            / 2048;
+    streams.saturating_add(aux).saturating_add(chunk_scratch) as u64
 }
 
 fn use_concurrent_encoder(rows: usize) -> bool {

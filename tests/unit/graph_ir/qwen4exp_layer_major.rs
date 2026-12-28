@@ -3,6 +3,26 @@
 
 use super::*;
 
+#[test]
+fn layer_group_reserve_accounts_for_streams_chunk_and_dflash2_aux() {
+    assert_eq!(parse_prefill_chunk(None), None);
+    assert_eq!(parse_prefill_chunk(Some("bogus")), None);
+    assert_eq!(parse_prefill_chunk(Some("500")), None);
+    assert_eq!(parse_prefill_chunk(Some("1024")), Some(1024));
+
+    let base = layer_group_reserve_bytes(8192, 512, 8192, 2048, None);
+    assert_eq!(base, 128 << 20);
+
+    let with_aux = layer_group_reserve_bytes(8192, 512, 8192, 2048, Some((2048, 5)));
+    assert_eq!(with_aux, (128 << 20) + (40 << 20));
+
+    let clamped_aux = layer_group_reserve_bytes(1024, 512, 8192, 2048, Some((2048, 5)));
+    assert_eq!(clamped_aux, (16 << 20) + (20 << 20));
+
+    let big_chunk = layer_group_reserve_bytes(8192, 1024, 8192, 2048, None);
+    assert_eq!(big_chunk, (128 << 20) + (512 * LAYER_GROUP_ROW_BYTES as u64));
+}
+
 /// Prompts of one group, of one group and a chunk, and of several groups with
 /// a short last chunk give the logits of the chunk-major prefill bit for bit,
 /// and leave a session that continues the same way.
