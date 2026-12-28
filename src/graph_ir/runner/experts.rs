@@ -610,6 +610,7 @@ pub(super) fn run_moe_block<'a>(
                     sc,
                     dequant_scratch,
                     None,
+                    None,
                     m,
                     k,
                     e,

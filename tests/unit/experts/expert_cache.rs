@@ -44,6 +44,7 @@ fn enqueue(service: &Service, seqs: impl IntoIterator<Item = u64>) {
         queue.push_back(Request {
             seq,
             signal_seq: seq,
+            hits_seq: None,
             layer: 0,
             ids: 0,
             count: 10,

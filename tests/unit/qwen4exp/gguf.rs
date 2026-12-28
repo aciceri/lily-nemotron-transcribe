@@ -1042,26 +1042,54 @@ fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
 /// (`m=3`, `moe_verify_grouped`), and prefill (`m=8`, `moe_grouped_sgemm`).
 #[test]
 fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
+    // Two distinct quant buckets interleaved across layers, mirroring UD-IQ1_M.
+    let even = (GgmlType::Iq2Xxs, GgmlType::Iq2Xs);
+    let odd = (GgmlType::Iq1M, GgmlType::Iq2Xxs);
+    gguf_expert_cache_matches_resident("mixed", [even, odd, even, odd], &[1, 3, 8, 1]);
+}
+
+/// A split request runs the resident experts while the service thread reads
+/// the missing ones, and must give the bytes a resident layer gives. The
+/// single rows in between read the slot tables the split requests left, and
+/// the paired `m=16` rounds exercise both `qg_moe_group_slots_small` (`pairs=64`)
+/// and an all-hits split pass (`missed == 0`).
+#[cfg(target_os = "linux")]
+#[test]
+fn gguf_expert_cache_split_requests_match_resident_bit_exact() {
+    if !MetalContext::new().expect("GPU context").matrix16_int8() {
+        return;
+    }
+    // The two expert buckets of Qwen4-35B-A3B UD-IQ4_XS.
+    let even = (GgmlType::Iq4Xs, GgmlType::Q4K);
+    let odd = (GgmlType::Q5K, GgmlType::Q5K);
+    gguf_expert_cache_matches_resident(
+        "split",
+        [even, odd, even, odd],
+        &[40, 1, 40, 40, 1, 16, 16, 67],
+    );
+}
+
+/// Runs each row count of `rows` over every layer through a cache holding
+/// half the experts and compares it with the resident weights. More than 8
+/// rows go as split requests through the INT8 kernels.
+fn gguf_expert_cache_matches_resident(
+    tag: &str,
+    layer_tys: [(GgmlType, GgmlType); 4],
+    rows: &[usize],
+) {
     use std::io::Write as _;
 
     use crate::experts::expert_cache::ExpertCache;
     use crate::experts::expert_store::{GgufExpertStore, UsageRanking};
     use crate::kernels::moe as moe_k;
     use crate::kernels::qwen_gguf::{
-        MoeGroupScratch, SharedAdd, moe_down, moe_gate_up, moe_grouped_sgemm,
-        moe_verify_grouped,
+        LateExperts, MoeGroupScratch, SharedAdd, moe_down, moe_gate_up, moe_grouped_i8,
+        moe_grouped_i8_x_bytes_for, moe_grouped_sgemm, moe_verify_grouped,
     };
 
     let ctx = MetalContext::new().expect("GPU context");
     let (layers, experts, ff, hidden, used) =
         (4usize, 8usize, 256usize, 256usize, 4usize);
-    // Two distinct quant buckets interleaved across layers, mirroring UD-IQ1_M.
-    let layer_tys = [
-        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs),
-        (GgmlType::Iq1M, GgmlType::Iq2Xxs),
-        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs),
-        (GgmlType::Iq1M, GgmlType::Iq2Xxs),
-    ];
 
     // Deterministic synthetic GGUF blocks (valid finite f16 scales).
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -1081,7 +1109,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
             // Keep f16 scales modest and finite so outputs never overflow.
             let d = half::f16::from_f32(0.05).to_le_bytes();
             match ty {
-                GgmlType::Iq2Xxs | GgmlType::Iq2Xs => {
+                GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq4Xs => {
                     blk[0] = d[0];
                     blk[1] = d[1];
                 }
@@ -1094,6 +1122,10 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
                         v = (v & 0x0fff) | (((bits >> (4 * i)) & 0xf) << 12);
                         blk[off..off + 2].copy_from_slice(&v.to_le_bytes());
                     }
+                }
+                GgmlType::Q4K | GgmlType::Q5K => {
+                    let d = half::f16::from_f32(0.002).to_le_bytes();
+                    blk[..4].copy_from_slice(&[d[0], d[1], d[0], d[1]]);
                 }
                 _ => {}
             }
@@ -1140,7 +1172,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
 
     // Write a minimal valid GGUF v3 file to a unique temp path.
     let tmp_path = std::env::temp_dir()
-        .join(format!("lily-gguf-expert-cache-test-{}.gguf", std::process::id()));
+        .join(format!("lily-gguf-expert-cache-{tag}-{}.gguf", std::process::id()));
     {
         let mut hdr = Vec::new();
         hdr.extend_from_slice(b"GGUF");
@@ -1203,8 +1235,11 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
     };
 
     let mut directs = 0usize;
-    // Single rows again after the sweep evicted what they route to.
-    for m in [1usize, 3, 8, 1] {
+    // Split requests that found some experts resident and others missing, and
+    // split requests that found every expert resident.
+    let mut mixed = 0usize;
+    let mut all_hits = 0usize;
+    for (round, &m) in rows.iter().enumerate() {
         let pairs = m * used;
         let x = Tensor::from_f32_as_bf16(&ctx, &rand_f32(m * hidden), &[m * hidden])
             .unwrap();
@@ -1224,8 +1259,23 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
 
         for (layer, (rg, ru, rd)) in resident.iter().enumerate() {
             // Route every expert on m=8 (full prefill sweep), subsets on m=1,3.
-            let sel: Vec<u32> =
-                (0..pairs).map(|i| ((layer * 3 + i) % experts) as u32).collect();
+            // Split requests route five that shift by round, so part of
+            // them is still resident from the round before; `m == 16` routes
+            // a fixed 4-expert set per layer so two back-to-back rounds fit in
+            // the 8-slot buckets and produce an all-hits split request.
+            let split = m > 8;
+            let sel: Vec<u32> = (0..pairs)
+                .map(|i| {
+                    let e = if m == 16 {
+                        layer + i % 4
+                    } else if split {
+                        round + layer + i % 5
+                    } else {
+                        layer * 3 + i
+                    };
+                    (e % experts) as u32
+                })
+                .collect();
             let tsel = Tensor::from_bytes(
                 &ctx,
                 bytemuck::cast_slice(&sel),
@@ -1237,6 +1287,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
             let out_res = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
             let out_cch = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
 
+            let before = link.stats();
             let pass = ctx.begin().unwrap();
             // Single rows as decode sends them, answered inside the pass.
             let direct = (m == 1)
@@ -1244,7 +1295,49 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
                     link.encode_direct_request(&pass, layer, &tsel, pairs).unwrap()
                 })
                 .flatten();
-            if let Some(seq) = direct {
+            if split {
+                #[cfg(target_os = "linux")]
+                {
+                    let req = link.enqueue_split(layer, &tsel, pairs).unwrap();
+                    pass.signal_event(&link.routed, req.seq).unwrap();
+                    pass.wait_event(&link.ready, req.hits_seq).unwrap();
+                    let need = moe_grouped_i8_x_bytes_for(m, hidden, rg.ty).unwrap();
+                    let x_i8 =
+                        Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+                    let wait = |p: &crate::metal::ComputePass<'_>| {
+                        p.wait_event(&link.ready, req.seq)
+                    };
+                    let late = LateExperts { slots: req.late_slots, wait: &wait };
+                    for (g, u, d, out, table, late) in [
+                        (&cg, &cu, &cd, &out_cch, Some(&table), Some(late)),
+                        (rg, ru, rd, &out_res, None, None),
+                    ] {
+                        moe_grouped_i8(
+                            &ctx,
+                            &pass,
+                            g,
+                            u,
+                            d,
+                            ff,
+                            hidden,
+                            &x,
+                            &tsel,
+                            &scores,
+                            SharedAdd { out: &sh, gate: &sg },
+                            out,
+                            &sc,
+                            &x_i8,
+                            table,
+                            late,
+                            m,
+                            used,
+                            experts,
+                        )
+                        .unwrap();
+                        pass.memory_barrier().unwrap();
+                    }
+                }
+            } else if let Some(seq) = direct {
                 directs += 1;
                 link.encode_direct_wait(&pass, seq).unwrap();
                 pass.memory_barrier().unwrap();
@@ -1253,7 +1346,9 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
                 pass.signal_event(&link.routed, seq).unwrap();
                 pass.wait_event(&link.ready, seq).unwrap();
             }
-            if m == 1 {
+            if split {
+                // Encoded above.
+            } else if m == 1 {
                 moe_k::moe_remap_slots(&ctx, &pass, &tsel, &table, &slots_buf, pairs)
                     .unwrap();
                 pass.memory_barrier().unwrap();
@@ -1382,16 +1477,33 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
                 .unwrap();
             }
             pass.commit().unwrap().wait().unwrap();
+            let after = link.stats();
+            let missed = after.misses - before.misses;
+            if split && missed > 0 && missed < after.lookups - before.lookups {
+                mixed += 1;
+            }
+            if split && missed == 0 && after.lookups > before.lookups {
+                all_hits += 1;
+            }
+            assert!(out_res.to_f32().unwrap().iter().all(|v| v.is_finite()));
             assert_eq!(
                 out_cch.raw_bytes(),
                 out_res.raw_bytes(),
-                "GGUF expert cache m={m} layer={layer} differs from resident"
+                "GGUF expert cache m={m} round={round} layer={layer} differs from resident"
             );
         }
     }
     let stats = link.stats();
     assert!(stats.lookups > 0 && stats.misses > 0, "expected disk reloads: {stats:?}");
-    assert!(directs > 0, "no request was answered inside its pass");
+    assert!(
+        directs > 0 || !rows.contains(&1),
+        "no request was answered inside its pass"
+    );
+    assert!(
+        mixed > 0 || rows.iter().all(|&m| m <= 8),
+        "no split request had both hits and misses"
+    );
+    assert!(all_hits > 0 || !rows.contains(&16), "no split request hit every expert");
     drop(cache);
 
     // Budget below the minimum 1-layer-per-bucket slab must fail rather than

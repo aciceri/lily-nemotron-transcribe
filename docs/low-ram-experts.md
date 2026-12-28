@@ -73,6 +73,8 @@ Environment and CLI controls:
 - `LILY_PREFILL_LAYER_GROUP=<tokens>`: prompt tokens a Qwen4 prefill takes
   through the layers together (default `8192`, `0` runs each chunk through
   all layers first).
+- `LILY_EXPERT_HITS_FIRST=0`: make prefill wait for every missing expert
+  before it runs the resident ones (for A/B measurements).
 
 ## Architecture (`src/experts/`)
 
@@ -116,6 +118,15 @@ Environment and CLI controls:
    leaves the chunk the size the memory limit allows. Setting a larger
    `LILY_PREFILL_CHUNK` also reserves its scratch and prefills faster, but it
    can round differently.
+
+   Prefill through the INT8 grouped GEMMs (GGUF experts on GPUs with INT8
+   matrix units, 24 rows or more) splits this in two. `ready` rises once when
+   the resident experts are looked up, so the GPU runs them while the missing
+   ones are read, and again when those are loaded, for a second pass over
+   their tiles only. The missing experts' slots travel in a separate table
+   and enter the layer's own table after the layer has finished, so a pass
+   never finds a slot that was filled while it ran. The output is
+   bit-identical to waiting for all of them.
 3. **Scan-resistant eviction:** prefill sweeps evict prefill-loaded slots MRU
    (falling back to LRU among decode-hot slots) so sequential layer scans and
    looped models recycle a rolling window instead of thrashing the hot

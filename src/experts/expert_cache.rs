@@ -25,6 +25,12 @@
 //! that blocks for seconds is released by Metal on its own, and the waits
 //! of a long prefill add up to that (`docs/low-ram-experts.md`).
 //!
+//! A split request ([`ExpertCacheLink::enqueue_split`]) raises `ready` twice:
+//! first with the resident experts looked up, so the GPU runs them during
+//! the read, then with the missing ones loaded. Their slots go to a table of
+//! their own and reach `slot_of[l]` when the next request shows the layer
+//! has finished.
+//!
 //! The service thread also keeps [`LiveUsage`]: every resolved expert is
 //! counted (decode-time and prefill-time apart), every
 //! [`PROMOTE_EVERY`] resolutions the cold experts that out-earned the
@@ -452,6 +458,9 @@ struct Request {
     /// Immutable GGUF buckets can share a later visit's handshake. Keep
     /// individual sequence numbers for cancellation, usage and promotion.
     signal_seq: u64,
+    /// The value `ready` takes once the hits are published, for a split
+    /// request ([`ExpertCacheLink::enqueue_split`]).
+    hits_seq: Option<u64>,
     layer: usize,
     ids: usize,
     count: usize,
@@ -889,6 +898,21 @@ pub struct ExpertCacheLink {
     position: Cell<Option<usize>>,
     /// `None` when the service thread does not answer there.
     lane: Option<DirectLane>,
+    /// `U32 [E]`: where a split request's misses landed
+    /// ([`Self::enqueue_split`]). `None` when the service thread does not
+    /// split requests.
+    late_slots: Option<Tensor>,
+}
+
+/// The two halves of a split resolution ([`ExpertCacheLink::enqueue_split`]).
+pub struct SplitRequest<'a> {
+    /// `ready` reaches this once the resident experts are in the layer's
+    /// slot table and every missing one reads [`NONE`] there.
+    pub hits_seq: u64,
+    /// The pass signals `routed` with this, and `ready` reaches it once the
+    /// missing experts are loaded and `late_slots` names their slots.
+    pub seq: u64,
+    pub late_slots: &'a Tensor,
 }
 
 impl ExpertCacheLink {
@@ -968,19 +992,53 @@ impl ExpertCacheLink {
         let request = Request {
             seq,
             signal_seq: seq + later as u64,
+            hits_seq: None,
             layer,
             ids: ids.contents_ptr() as usize,
             count,
             pos: self.position.get(),
             direct,
         };
+        self.push_request(request);
+        seq
+    }
+
+    /// Like [`Self::enqueue`], but `ready` rises twice, so the pass can run
+    /// the resident experts while the missing ones are read. The slot table
+    /// keeps [`NONE`] for the missing ones until the layer has finished: a
+    /// pass still reading the table must not find a slot whose bytes the
+    /// host wrote after the pass was submitted. `None` when this cache's
+    /// service thread does not split requests.
+    pub fn enqueue_split(
+        &self,
+        layer: usize,
+        ids: &Tensor,
+        count: usize,
+    ) -> Option<SplitRequest<'_>> {
+        let late_slots = self.late_slots.as_ref()?;
+        let hits_seq = self.next_seq.get() + 1;
+        let seq = hits_seq + 1;
+        self.next_seq.set(seq);
+        self.push_request(Request {
+            seq,
+            signal_seq: seq,
+            hits_seq: Some(hits_seq),
+            layer,
+            ids: ids.contents_ptr() as usize,
+            count,
+            pos: self.position.get(),
+            direct: false,
+        });
+        Some(SplitRequest { hits_seq, seq, late_slots })
+    }
+
+    fn push_request(&self, request: Request) {
         self.service
             .requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(request);
         self.service.wake.notify_one();
-        seq
     }
 
     /// Returns a callback that cancels `seq` if its pass is abandoned before
@@ -1231,10 +1289,23 @@ impl<'a> ExpertCacheBuilder<'a> {
 }
 
 /// `direct` for a cache whose service thread answers in the [`DirectLane`].
-fn new_link(ctx: &MetalContext, direct: bool) -> Result<Rc<ExpertCacheLink>> {
+/// `split_experts` is the expert count of a cache whose service thread
+/// answers split requests.
+fn new_link(
+    ctx: &MetalContext,
+    direct: bool,
+    split_experts: Option<usize>,
+) -> Result<Rc<ExpertCacheLink>> {
     let lane = if direct { DirectLane::new(ctx)? } else { None };
+    let late_slots = split_experts
+        .map(|experts| {
+            let none = vec![NONE; experts];
+            Tensor::from_bytes(ctx, bytemuck::cast_slice(&none), &[experts], DType::U32)
+        })
+        .transpose()?;
     Ok(Rc::new(ExpertCacheLink {
         lane,
+        late_slots,
         routed: ctx.new_shared_event()?,
         ready: ctx.new_watched_event()?,
         next_seq: Cell::new(0),
@@ -1305,7 +1376,7 @@ impl ExpertCache {
             })
         };
         let slot_of = alloc_slot_tables(ctx, layers, experts)?;
-        let link = new_link(ctx, false)?;
+        let link = new_link(ctx, false, None)?;
         Ok(Self {
             slab: CacheSlab::Affine(Box::new(AffineSlab {
                 gate: stack(n_slots * inter, hidden)?,
@@ -1372,7 +1443,7 @@ impl ExpertCache {
             total_slots += n_slots;
         }
         let slot_of = alloc_slot_tables(ctx, store.layers(), store.experts())?;
-        let link = new_link(ctx, true)?;
+        let link = new_link(ctx, true, Some(store.experts()))?;
         Ok(Self {
             slab: CacheSlab::Gguf {
                 buckets,
@@ -1961,6 +2032,12 @@ impl ExpertCache {
         );
         let layer_bucket = layer_bucket.clone();
         let service = self.link.service.clone();
+        let late_table = self
+            .link
+            .late_slots
+            .as_ref()
+            .map(|t| t.contents_ptr() as usize)
+            .context("a GGUF expert cache has a late slot table")?;
         let (routed, ready) = (self.link.routed.clone(), self.link.ready.clone());
         let lane = self.link.lane.as_ref().map(DirectLane::host);
         self.usage_out = usage_out.clone();
@@ -1982,6 +2059,7 @@ impl ExpertCache {
                         ready,
                         service,
                         lane,
+                        late_table,
                     );
                     merge_gguf_usage(&runtimes, total_layers, experts)
                 },
@@ -2706,6 +2784,27 @@ pub fn run_claimed(
     }
 }
 
+/// Moves a finished split request's misses into their layers' slot tables and
+/// clears their `late_table` entries so no stale slot remains across splits.
+///
+/// # Safety
+///
+/// As [`set_entry`], and no pass in flight reads the entries.
+unsafe fn publish(
+    tables: &[usize],
+    late_table: usize,
+    experts: usize,
+    unpublished: &mut Vec<(usize, usize, u32)>,
+) {
+    for (layer, expert, slot) in unpublished.drain(..) {
+        // SAFETY: as documented.
+        unsafe {
+            set_entry(tables, experts, layer, expert, slot);
+            set_entry(&[late_table], experts, 0, expert, NONE);
+        }
+    }
+}
+
 /// # Safety
 ///
 /// `tables[layer]` is a live `U32 [experts]` shared buffer.
@@ -3301,7 +3400,7 @@ unsafe fn load_gguf_initial(
 }
 
 /// Loads one bucket's missed `(slot, local_layer, expert)` entries from the
-/// GGUF store and publishes their global slot-table entries.
+/// GGUF store. The caller publishes their slots.
 ///
 /// # Safety
 ///
@@ -3313,8 +3412,6 @@ unsafe fn load_gguf_slots(
     store: &GgufExpertStore,
     slab: &GgufSlabPointers,
     bucket_layers: &[usize],
-    tables: &[usize],
-    experts: usize,
     entries: &[(u32, usize, usize)],
     trace: Option<(&MissTrace, u64)>,
 ) -> Result<()> {
@@ -3347,13 +3444,7 @@ unsafe fn load_gguf_slots(
         }
         Ok(())
     };
-    run_claimed(pool, n * GGUF_REGIONS, read)?;
-    for &(slot, local_l, expert) in entries {
-        let global_l = bucket_layers[local_l];
-        // SAFETY: shared-storage U32 [E] table.
-        unsafe { set_entry(tables, experts, global_l, expert, slot) };
-    }
-    Ok(())
+    run_claimed(pool, n * GGUF_REGIONS, read)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3372,9 +3463,13 @@ fn serve_gguf(
     ready: SharedEvent,
     service: Arc<Service>,
     lane: Option<LaneHost>,
+    late_table: usize,
 ) {
     let mut ids: Vec<u32> = Vec::new();
     let mut res = Resolution::default();
+    // `(layer, expert, slot)` of the last split request's misses, not yet in
+    // the layer's table because its pass may still be reading it.
+    let mut unpublished: Vec<(usize, usize, u32)> = Vec::new();
     let mut trace = MissTrace::from_env();
     let mut warmer = spawn_warmer_if_enabled();
     let mut served = 0u64;
@@ -3398,6 +3493,11 @@ fn serve_gguf(
                     service.has_control.store(false, Ordering::Release);
                     if let Some(ctrl) = ctrl {
                         drop(queue);
+                        // The GPU is at rest, and the operation may evict.
+                        // SAFETY: shared-storage `U32 [E]` tables.
+                        unsafe {
+                            publish(&tables, late_table, experts, &mut unpublished)
+                        };
                         let reply = match borrow_mgr.as_mut() {
                             Some((b_idx, mgr)) => {
                                 let bucket = &mut runtimes[*b_idx];
@@ -3468,6 +3568,9 @@ fn serve_gguf(
             service.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        // This pass reached a later layer, so the split one has finished.
+        // SAFETY: shared-storage `U32 [E]` tables.
+        unsafe { publish(&tables, late_table, experts, &mut unpublished) };
         let seen = trace.as_ref().map_or(0, MissTrace::now);
         let seen_at = std::time::Instant::now();
         if direct.is_none() {
@@ -3515,26 +3618,46 @@ fn serve_gguf(
             }
         };
         let waits = !res.misses.is_empty();
+        if let Some(hits_seq) = request.hits_seq
+            && waits
+        {
+            // Evicted entries already read `NONE`, and this layer's hits are
+            // stamped, so nothing the pass now reads is overwritten below.
+            ready.signal(hits_seq);
+        }
         if waits && let Some(w) = warmer.as_mut() {
             w.start();
         }
         let resolved = trace.as_ref().map_or(0, MissTrace::now);
         let traced = trace.as_ref().map(|t| (t, request.seq));
-        // SAFETY: GPU waits at this layer; slots were just assigned by policy.
+        // SAFETY: the slots were just assigned by the policy, and the GPU
+        // either waits at this layer or, for a split request, reads only the
+        // slots of its hits.
         if let Err(e) = unsafe {
             load_gguf_slots(
                 &pool,
                 store,
                 &bucket.slab,
                 &bucket.layers,
-                &tables,
-                experts,
                 &res.misses,
                 traced,
             )
         } {
             eprintln!("expert cache: loading layer {}: {e:#}", request.layer);
             std::process::abort();
+        }
+        for &(slot, local_l, expert) in &res.misses {
+            let layer = bucket.layers[local_l];
+            // SAFETY: shared-storage `U32 [E]` tables; no pass reads a late
+            // entry before `ready` reaches `request.seq`.
+            unsafe {
+                if request.hits_seq.is_some() {
+                    set_entry(&[late_table], experts, 0, expert, slot);
+                    unpublished.push((layer, expert, slot));
+                } else {
+                    set_entry(&tables, experts, layer, expert, slot);
+                }
+            }
         }
         service.misses.fetch_add(missed as u64, Ordering::Relaxed);
         if decode {

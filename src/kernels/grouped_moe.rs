@@ -99,6 +99,34 @@ impl GroupTiles<'_> {
         }
         Ok(grouped_max_tiles(pairs, experts, tile_rows))
     }
+
+    /// Replaces the tiles of a slotted [`Self::dispatch`] by the ones it left
+    /// unmapped, looked up in `late_slots`. The first half's GEMMs must have
+    /// finished reading the tiles.
+    pub fn dispatch_late(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sel: &Tensor,
+        late_slots: &Tensor,
+        experts: usize,
+        n_slots: usize,
+    ) -> Result<()> {
+        check_slot_table(late_slots, experts)?;
+        let late = ctx.pipeline("qg_moe_group_late", "", MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &late,
+            &[
+                sel.binding(),
+                self.pairs.binding(),
+                self.tiles.binding(),
+                self.tile_count.binding(),
+                late_slots.binding(),
+            ],
+            &[&u32_bytes(experts), &u32_bytes(n_slots)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (32, 1, 1) },
+        )
+    }
 }
 
 #[cfg(test)]

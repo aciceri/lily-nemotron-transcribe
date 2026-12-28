@@ -2076,31 +2076,55 @@ pub(crate) fn prefill_moe(
 /// reads the resolved expert slots; independent work (such as the shared
 /// expert's activation and down projection) can run in between to overlap GPU
 /// execution with expert-cache lookup and SSD I/O.
+///
+/// `split` asks for the resident experts ahead of the missing ones
+/// ([`resolve_experts_wait_hits`]); a cache that cannot do it resolves them
+/// together.
 fn resolve_experts_begin<'a>(
     pass: &ComputePass<'_>,
     moe_w: &'a MoeWeights,
     indices: &Tensor,
     count: usize,
+    split: bool,
 ) -> Result<Option<PendingExperts<'a>>> {
-    if let Some((link, layer)) = &moe_w.cache {
-        // A pass of milliseconds stays one command buffer: the cache thread
-        // answers it while it runs. Prefill passes can wait too long for that.
-        if pass.is_short()
-            && let Some(seq) =
-                link.encode_direct_request(pass, *layer, indices, count)?
-        {
-            return Ok(Some(PendingExperts {
-                ready: &link.ready,
-                seq,
-                direct: Some(link),
-            }));
-        }
-        let seq = link.enqueue(*layer, indices, count);
-        pass.on_abandon(link.canceller(seq));
-        pass.signal_event(&link.routed, seq)?;
-        return Ok(Some(PendingExperts { ready: &link.ready, seq, direct: None }));
+    let Some((link, layer)) = &moe_w.cache else {
+        return Ok(None);
+    };
+    // A pass of milliseconds stays one command buffer: the cache thread
+    // answers it while it runs. Prefill passes (and split requests) use the
+    // event handshake.
+    if !split
+        && pass.is_short()
+        && let Some(seq) = link.encode_direct_request(pass, *layer, indices, count)?
+    {
+        return Ok(Some(PendingExperts {
+            ready: &link.ready,
+            seq,
+            direct: Some(link),
+            hits_seq: None,
+            late_slots: None,
+        }));
     }
-    Ok(None)
+    let request = if split { link.enqueue_split(*layer, indices, count) } else { None };
+    let pending = match request {
+        Some(r) => PendingExperts {
+            ready: &link.ready,
+            seq: r.seq,
+            direct: None,
+            hits_seq: Some(r.hits_seq),
+            late_slots: Some(r.late_slots),
+        },
+        None => PendingExperts {
+            ready: &link.ready,
+            seq: link.enqueue(*layer, indices, count),
+            direct: None,
+            hits_seq: None,
+            late_slots: None,
+        },
+    };
+    pass.on_abandon(link.canceller(pending.seq));
+    pass.signal_event(&link.routed, pending.seq)?;
+    Ok(Some(pending))
 }
 
 /// A resolution [`resolve_experts_begin`] started.
@@ -2112,6 +2136,34 @@ struct PendingExperts<'a> {
     /// The cache that answers the running pass, instead of raising `ready`
     /// for the next command buffer.
     direct: Option<&'a crate::experts::expert_cache::ExpertCacheLink>,
+    /// `ready` at this value: the resident ones can run (split requests).
+    hits_seq: Option<u64>,
+    /// Where a split request's missing experts land.
+    late_slots: Option<&'a Tensor>,
+}
+
+/// Whether prefill runs resident experts while missing ones load
+/// (`LILY_EXPERT_HITS_FIRST=0` waits for all of them first, for A/B runs).
+fn hits_first_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LILY_EXPERT_HITS_FIRST").as_deref() != Ok("0"))
+}
+
+/// Waits only for the resident experts of a split resolution and returns it,
+/// for [`resolve_experts_wait`] once they have run. Waits for everything and
+/// returns `None` if the resolution was not split.
+fn resolve_experts_wait_hits<'a>(
+    pass: &ComputePass<'_>,
+    pending: Option<PendingExperts<'a>>,
+) -> Result<Option<PendingExperts<'a>>> {
+    if let Some(p) = pending
+        && let Some(hits_seq) = p.hits_seq
+    {
+        pass.wait_event(p.ready, hits_seq)?;
+        return Ok(pending);
+    }
+    resolve_experts_wait(pass, pending)?;
+    Ok(None)
 }
 
 /// Waits for a [`resolve_experts_begin`] resolution to complete on the GPU and
@@ -2120,7 +2172,7 @@ fn resolve_experts_wait(
     pass: &ComputePass<'_>,
     pending: Option<PendingExperts<'_>>,
 ) -> Result<()> {
-    if let Some(PendingExperts { ready, seq, direct }) = pending {
+    if let Some(PendingExperts { ready, seq, direct, .. }) = pending {
         match direct {
             Some(link) => {
                 link.encode_direct_wait(pass, seq)?;
@@ -2144,7 +2196,7 @@ fn resolve_experts(
     indices: &Tensor,
     count: usize,
 ) -> Result<()> {
-    let pending = resolve_experts_begin(pass, moe_w, indices, count)?;
+    let pending = resolve_experts_begin(pass, moe_w, indices, count, false)?;
     resolve_experts_wait(pass, pending)
 }
 
@@ -2537,7 +2589,7 @@ fn gguf_decode_moe(
             // Signal the expert cache immediately, then run the shared expert's
             // down projection on the GPU while the cache thread resolves hits
             // or streams missing experts from disk.
-            let pending = resolve_experts_begin(pass, moe_w, &ms.indices, k)?;
+            let pending = resolve_experts_begin(pass, moe_w, &ms.indices, k, false)?;
             if let Some(sh_down) = fused_sh_down {
                 #[cfg(target_os = "linux")]
                 qwen_gguf::gemv_q8_0_from_swiglu(
@@ -2887,126 +2939,6 @@ fn gguf_prefill_moe(
     #[cfg(not(target_os = "linux"))]
     let fused_router_group = false;
 
-    let mut shared_out_ready = false;
-    if fused_router_group {
-        #[cfg(target_os = "linux")]
-        if let Some(sc) = verify_grouped_sc {
-            qwen_gguf::moe_router_topk_group_e8(
-                ctx,
-                pass,
-                &ms.router_logits,
-                &ms.indices,
-                &ms.scores,
-                sc,
-                None,
-                m,
-                dims.num_experts,
-                k,
-                dims.norm_topk_prob,
-                4,
-            )?;
-        }
-        if let Some(sh_down) = fused_sh_down {
-            #[cfg(target_os = "linux")]
-            qwen_gguf::gemv_q8_0_from_swiglu(
-                ctx,
-                pass,
-                io.mlp_gate,
-                io.mlp_up,
-                sh_down,
-                &ms.shared_out,
-                m,
-            )?;
-            pass.level_barrier(&[&ms.indices, &ms.scores, &ms.shared_out])?;
-            shared_out_ready = true;
-        } else {
-            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
-            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
-            project_mat(
-                ctx,
-                pass,
-                io.mlp_act,
-                &shared.down_proj,
-                &ms.shared_out,
-                io.dequant,
-            )?;
-        }
-    } else if let Some(sh_down) = fused_sh_down {
-        router_select_rows(
-            ctx,
-            pass,
-            dims,
-            &ms.router_logits,
-            &ms.indices,
-            &ms.scores,
-        )?;
-        if moe_w.slot_of.is_none() {
-            #[cfg(target_os = "linux")]
-            qwen_gguf::gemv_q8_0_from_swiglu(
-                ctx,
-                pass,
-                io.mlp_gate,
-                io.mlp_up,
-                sh_down,
-                &ms.shared_out,
-                m,
-            )?;
-            pass.level_barrier(&[&ms.indices, &ms.scores, &ms.shared_out])?;
-            shared_out_ready = true;
-        } else {
-            pass.level_barrier(&[&ms.indices, &ms.scores])?;
-            let pending_experts =
-                resolve_experts_begin(pass, moe_w, &ms.indices, m * k)?;
-            #[cfg(target_os = "linux")]
-            qwen_gguf::gemv_q8_0_from_swiglu(
-                ctx,
-                pass,
-                io.mlp_gate,
-                io.mlp_up,
-                sh_down,
-                &ms.shared_out,
-                m,
-            )?;
-            resolve_experts_wait(pass, pending_experts)?;
-        }
-    } else {
-        if !moe::moe_router_topk_rows_silu_fused(
-            ctx,
-            pass,
-            &ms.router_logits,
-            &ms.indices,
-            &ms.scores,
-            io.mlp_gate,
-            io.mlp_up,
-            io.mlp_act,
-            dims.norm_topk_prob,
-        )? {
-            router_select_rows(
-                ctx,
-                pass,
-                dims,
-                &ms.router_logits,
-                &ms.indices,
-                &ms.scores,
-            )?;
-            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
-        }
-        pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
-        let pending_experts = if moe_w.slot_of.is_some() {
-            resolve_experts_begin(pass, moe_w, &ms.indices, m * k)?
-        } else {
-            None
-        };
-        project_mat(
-            ctx,
-            pass,
-            io.mlp_act,
-            &shared.down_proj,
-            &ms.shared_out,
-            io.dequant,
-        )?;
-        resolve_experts_wait(pass, pending_experts)?;
-    }
     let g16_sgemm_ok = ms.gguf.as_ref().is_some_and(|sc| {
         qwen_gguf::use_g16_kernels(ctx)
             && qwen_gguf::moe_grouped_sgemm_supports(gate.ty, down.ty)
@@ -3100,6 +3032,129 @@ fn gguf_prefill_moe(
         inter,
         g16_down2_unified,
     );
+    let split =
+        !pass.is_short() && route == GgufMoeRoute::GroupedI8 && hits_first_enabled();
+    let mut shared_out_ready = false;
+    let mut late = None;
+    if fused_router_group {
+        #[cfg(target_os = "linux")]
+        if let Some(sc) = verify_grouped_sc {
+            qwen_gguf::moe_router_topk_group_e8(
+                ctx,
+                pass,
+                &ms.router_logits,
+                &ms.indices,
+                &ms.scores,
+                sc,
+                None,
+                m,
+                dims.num_experts,
+                k,
+                dims.norm_topk_prob,
+                4,
+            )?;
+        }
+        if let Some(sh_down) = fused_sh_down {
+            #[cfg(target_os = "linux")]
+            qwen_gguf::gemv_q8_0_from_swiglu(
+                ctx,
+                pass,
+                io.mlp_gate,
+                io.mlp_up,
+                sh_down,
+                &ms.shared_out,
+                m,
+            )?;
+            pass.level_barrier(&[&ms.indices, &ms.scores, &ms.shared_out])?;
+            shared_out_ready = true;
+        } else {
+            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+            project_mat(
+                ctx,
+                pass,
+                io.mlp_act,
+                &shared.down_proj,
+                &ms.shared_out,
+                io.dequant,
+            )?;
+        }
+    } else if let Some(sh_down) = fused_sh_down {
+        router_select_rows(
+            ctx,
+            pass,
+            dims,
+            &ms.router_logits,
+            &ms.indices,
+            &ms.scores,
+        )?;
+        if moe_w.slot_of.is_none() {
+            #[cfg(target_os = "linux")]
+            qwen_gguf::gemv_q8_0_from_swiglu(
+                ctx,
+                pass,
+                io.mlp_gate,
+                io.mlp_up,
+                sh_down,
+                &ms.shared_out,
+                m,
+            )?;
+            pass.level_barrier(&[&ms.indices, &ms.scores, &ms.shared_out])?;
+            shared_out_ready = true;
+        } else {
+            pass.level_barrier(&[&ms.indices, &ms.scores])?;
+            let pending_experts =
+                resolve_experts_begin(pass, moe_w, &ms.indices, m * k, split)?;
+            #[cfg(target_os = "linux")]
+            qwen_gguf::gemv_q8_0_from_swiglu(
+                ctx,
+                pass,
+                io.mlp_gate,
+                io.mlp_up,
+                sh_down,
+                &ms.shared_out,
+                m,
+            )?;
+            late = resolve_experts_wait_hits(pass, pending_experts)?;
+        }
+    } else {
+        if !moe::moe_router_topk_rows_silu_fused(
+            ctx,
+            pass,
+            &ms.router_logits,
+            &ms.indices,
+            &ms.scores,
+            io.mlp_gate,
+            io.mlp_up,
+            io.mlp_act,
+            dims.norm_topk_prob,
+        )? {
+            router_select_rows(
+                ctx,
+                pass,
+                dims,
+                &ms.router_logits,
+                &ms.indices,
+                &ms.scores,
+            )?;
+            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+        }
+        pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        let pending_experts = if moe_w.slot_of.is_some() {
+            resolve_experts_begin(pass, moe_w, &ms.indices, m * k, split)?
+        } else {
+            None
+        };
+        project_mat(
+            ctx,
+            pass,
+            io.mlp_act,
+            &shared.down_proj,
+            &ms.shared_out,
+            io.dequant,
+        )?;
+        late = resolve_experts_wait_hits(pass, pending_experts)?;
+    }
     match route {
         GgufMoeRoute::VerifyGrouped => {
             let sc = verify_grouped_sc
@@ -3214,6 +3269,7 @@ fn gguf_prefill_moe(
                     .as_ref()
                     .context("GroupedI8 route selected without scratch")?;
                 pass.level_barrier(&[&ms.shared_out])?;
+                let wait = |pass: &ComputePass<'_>| resolve_experts_wait(pass, late);
                 qwen_gguf::moe_grouped_i8(
                     ctx,
                     pass,
@@ -3230,6 +3286,8 @@ fn gguf_prefill_moe(
                     sc,
                     io.dequant,
                     moe_w.slot_of.as_ref(),
+                    late.and_then(|p| p.late_slots)
+                        .map(|slots| qwen_gguf::LateExperts { slots, wait: &wait }),
                     m,
                     k,
                     dims.num_experts,
