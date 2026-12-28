@@ -2396,6 +2396,54 @@ impl Qwen4ExpGraphExec {
             |b| plan_buckets(b.resident_bytes, b.scratch_reserve),
             |b, _| b.drop_auto_ane(),
         )?;
+        // A layer-major prefill's streams, and the scratch of a chunk above the
+        // 512 rows the fixed reserve covers (without it the context fit would
+        // halve the chunk to 512). Only a cached model runs one, so the
+        // reserve comes out of its slots after the plan: it neither turns a
+        // resident model into a cached one nor fails a load.
+        let mut layer_group = 0;
+        #[cfg(target_os = "linux")]
+        let runs_ane = ane_budget.ane_prefill.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let runs_ane = false;
+        let group_rows = layer_group_rows();
+        let group_chunk = layer_group_chunk();
+        if let Some((store, buckets)) = &planned
+            && !runs_ane
+            && loop_core.is_none()
+            && group_rows > group_chunk
+        {
+            let dflash2_aux = dflash2_cfg
+                .as_ref()
+                .map(|c| (c.sliding_window, c.target_layer_ids.len()));
+            let bytes = layer_group_reserve_bytes(
+                group_rows,
+                group_chunk,
+                cfg.hc_width(),
+                cfg.hidden_size,
+                dflash2_aux,
+            );
+            let reserve = ane_budget.scratch_reserve.saturating_add(bytes);
+            let fits = if expert_slots.is_some() {
+                let fixed = ane_budget
+                    .resident_bytes
+                    .saturating_add(reserve)
+                    .saturating_add(plan_session)
+                    .saturating_add(store.slab_bytes(buckets));
+                effective_limit.is_none_or(|limit| fixed <= limit)
+            } else if let Ok(Some(smaller)) =
+                plan_buckets(ane_budget.resident_bytes, reserve)
+            {
+                planned = Some(smaller);
+                true
+            } else {
+                false
+            };
+            if fits {
+                ane_budget.scratch_reserve = reserve;
+                layer_group = group_rows;
+            }
+        }
 
         let recording = ctx.record_buffers()?;
         let map_with_optional_headroom =
@@ -2849,6 +2897,7 @@ impl Qwen4ExpGraphExec {
             kv_format,
             cached_states,
             prefill_chunk,
+            layer_group,
             prefill_upfront: false,
             context_cap,
             planned_memory: physical_memory(),
@@ -3530,6 +3579,8 @@ impl Qwen4ExpGraphExec {
             kv_format,
             cached_states,
             prefill_chunk,
+            // This loader's plan has no reserve for the streams.
+            layer_group: 0,
             prefill_upfront: false,
             context_cap,
             planned_memory: machine_memory,

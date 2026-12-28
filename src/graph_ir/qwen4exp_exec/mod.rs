@@ -249,12 +249,66 @@ const COPIED_SUFFIXES: &[&str] = &[
 
 // --- small helpers ---------------------------------------------------------
 
-fn configured_prefill_chunk() -> usize {
-    std::env::var("LILY_PREFILL_CHUNK")
+/// Prompt tokens a layer-major prefill takes through the layers together,
+/// with experts streamed from the SSD (`LILY_PREFILL_LAYER_GROUP`, 0 turns it
+/// off). 16 KiB of streams per token; a prefill can be cancelled between
+/// groups.
+fn layer_group_rows() -> usize {
+    std::env::var("LILY_PREFILL_LAYER_GROUP")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8192)
+}
+
+/// Prefill scratch per row beyond the first 512, at a hidden size of 2048
+/// (measured 2026-12-28: 475 MiB at 512 rows, 647 at 1024, 991 at 2048).
+const LAYER_GROUP_ROW_BYTES: usize = 344 << 10;
+
+/// The chunk a layer-major prefill makes room for at the expense of cached
+/// experts: the 512 rows the fixed reserve covers, or what
+/// `LILY_PREFILL_CHUNK` asks for when valid. More rows per expert fill the
+/// matrix units' tiles (a 9.8K prompt at 13 GiB took 5.5 s with 512 rows, 4.4
+/// with 2048), but they round differently, so the default keeps the output
+/// unchanged.
+fn layer_group_chunk() -> usize {
+    parse_prefill_chunk(std::env::var("LILY_PREFILL_CHUNK").ok().as_deref())
+        .unwrap_or(512)
+}
+
+fn parse_prefill_chunk(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| v.parse::<usize>().ok())
         .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
+}
+
+fn configured_prefill_chunk() -> usize {
+    parse_prefill_chunk(std::env::var("LILY_PREFILL_CHUNK").ok().as_deref())
         .unwrap_or(PREFILL_CHUNK)
+}
+
+/// Extra scratch bytes reserved for a layer-major prefill group of `group_rows`
+/// tokens with `chunk_rows` per chunk (streams, chunk scratch above 512 rows,
+/// and DFlash2 tap rows when present).
+fn layer_group_reserve_bytes(
+    group_rows: usize,
+    chunk_rows: usize,
+    hc_width: usize,
+    hidden_size: usize,
+    dflash2_aux: Option<(usize, usize)>,
+) -> u64 {
+    let streams =
+        group_rows.saturating_mul(hc_width).saturating_mul(DType::BF16.size());
+    let aux = dflash2_aux.map_or(0, |(window, target_layers)| {
+        window
+            .min(group_rows)
+            .saturating_mul(target_layers)
+            .saturating_mul(hidden_size)
+            .saturating_mul(DType::BF16.size())
+    });
+    let extra_rows = chunk_rows.saturating_sub(512);
+    let chunk_scratch =
+        extra_rows.saturating_mul(LAYER_GROUP_ROW_BYTES).saturating_mul(hidden_size)
+            / 2048;
+    streams.saturating_add(aux).saturating_add(chunk_scratch) as u64
 }
 
 fn use_concurrent_encoder(rows: usize) -> bool {
@@ -838,6 +892,9 @@ pub(crate) struct Qwen4ExpGraphExec {
     kv_format: KvFormat,
     cached_states: CachedStates,
     prefill_chunk: usize,
+    /// Prompt tokens a layer-major prefill takes together, 0 without one. The
+    /// loader sets it where its memory plan has room for the streams.
+    layer_group: usize,
     prefill_upfront: bool,
     context_cap: usize,
     planned_memory: Option<u64>,
@@ -1060,6 +1117,26 @@ impl Qwen4ExpGraphExec {
     #[allow(dead_code)]
     pub(crate) fn set_kv_format(&mut self, format: KvFormat) {
         self.kv_format = format;
+    }
+
+    /// The size of a layer-major prefill's groups, when this model uses them.
+    fn layer_group_rows(&self) -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        if self.ane_prefill.is_some() {
+            return None;
+        }
+        (self.expert_cache.is_some() && self.layer_group > self.prefill_chunk)
+            .then_some(self.layer_group)
+    }
+
+    /// How many prompt tokens to feed at once when callers would feed
+    /// `chunk`: a whole layer-major group, unless the chunk was made smaller
+    /// to keep a prefill short.
+    pub(crate) fn prefill_group(&self, chunk: usize) -> usize {
+        match self.layer_group_rows() {
+            Some(rows) if chunk >= self.prefill_chunk => rows,
+            _ => chunk,
+        }
     }
 
     pub(crate) fn prefill_chunk(&self) -> usize {
@@ -1410,3 +1487,7 @@ impl Qwen4ExpGraphExec {
 #[cfg(test)]
 #[path = "../../../tests/unit/qwen4_burst_copy.rs"]
 mod burst_copy_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_layer_major.rs"]
+mod layer_major_tests;

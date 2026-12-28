@@ -927,8 +927,10 @@ pub trait MemoryPolicy: ModelState {
         None
     }
 
-    /// Prompt tokens per prefill chunk (every chunk of a `prefill_until`
-    /// call but its last has this many), when the model chunks its prefill.
+    /// Prompt tokens a `prefill_until` call commits between two looks at its
+    /// `stop` (all but the last time), when the model chunks its prefill. A
+    /// layer-major prefill commits a whole group of chunks; with images it
+    /// goes chunk by chunk and looks more often.
     fn prefill_chunk_tokens(&self) -> Option<usize> {
         None
     }
@@ -1122,7 +1124,8 @@ pub trait Prefill: ModelState {
     }
 
     /// [`Self::prefill_with_vision`] without a draw (it fills a cache
-    /// prefix), stopping at the first chunk boundary at which `stop` returns
+    /// prefix), stopping at the first chunk boundary (of
+    /// [`MemoryPolicy::prefill_chunk_tokens`]) at which `stop` returns
     /// true, before that chunk is committed. Returns how many of `tokens`
     /// were fed. A stopped state sits at a chunk boundary exactly as if the
     /// prefix fed so far had been the whole call, so it can be kept and

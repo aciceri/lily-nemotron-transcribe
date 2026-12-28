@@ -95,7 +95,10 @@ impl MemoryPolicy for GraphModel {
     }
 
     fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(self.prefill_chunk)
+        Some(match &self.backend {
+            GraphBackend::Qwen4Exp(exec) => exec.prefill_group(self.prefill_chunk),
+            _ => self.prefill_chunk,
+        })
     }
 
     fn ngram_table_bytes(&self) -> Option<u64> {

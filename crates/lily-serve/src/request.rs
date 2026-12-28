@@ -561,8 +561,17 @@ impl<M: LanguageModel> PrefillChunks<M> for Alone {
         media: PrefillMedia<'_>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
-        let (board, chunk) =
-            (engine.board.clone(), engine.model.prefill_chunk_tokens());
+        let (board, chunk) = (
+            engine.board.clone(),
+            match media {
+                PrefillMedia::Qwen4(_) => engine
+                    .model
+                    .prefill_chunk_constraints()
+                    .map(|c| c.max_chunk)
+                    .or_else(|| engine.model.prefill_chunk_tokens()),
+                _ => engine.model.prefill_chunk_tokens(),
+            },
+        );
         counted_prefill(&board, chunk, tokens.len(), stop, |stop| match media {
             PrefillMedia::None => engine.model.prefill_until(
                 &engine.ctx,
