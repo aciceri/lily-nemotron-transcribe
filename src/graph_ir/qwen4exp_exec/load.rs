@@ -76,6 +76,165 @@ fn gguf_resident_bytes(
     bytes
 }
 
+/// Which LM head the MTP draft head of a GGUF load reads.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftHeadPlan {
+    /// The file's own, shared with the trunk.
+    FromFile,
+    /// A 4-bit copy of the narrow head's rows; drafts that need the whole
+    /// vocabulary read the file's.
+    Shortlist,
+    /// A 4-bit copy of every row.
+    Full,
+}
+
+/// What a memory limit leaves for experts before a draft head is built.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct ExpertRoom {
+    free: u64,
+    all_experts: u64,
+    /// The smallest slab the expert cache accepts.
+    min_slab: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl DraftHeadPlan {
+    /// The whole 4-bit head takes 273 MiB for Qwen4-35B-A3B, which streamed
+    /// experts put to better use, so it is built only when at least 70% of them
+    /// stay resident. `room` is taken before the head itself, the ANE programs
+    /// and a layer-major prefill's streams, so a `Full` is provisional until the
+    /// slab is planned ([`AneBudget::downgrade_full_head`]).
+    fn choose(
+        vocab: usize,
+        cols: usize,
+        narrow: bool,
+        room: Option<ExpertRoom>,
+    ) -> Self {
+        match room {
+            Some(room)
+                if room.free.saturating_mul(10)
+                    < room.all_experts.saturating_mul(7) =>
+            {
+                Self::streaming(vocab, cols, narrow, room)
+            }
+            _ => Self::Full,
+        }
+    }
+
+    /// The plan below 70%. The narrow head's rows take 108 MiB: they are packed
+    /// for every model that has such a head (`narrow`), unless they would cost
+    /// more than a sixteenth of the experts' room, or leave less than the cache
+    /// needs to load at all.
+    fn streaming(vocab: usize, cols: usize, narrow: bool, room: ExpertRoom) -> Self {
+        let bytes = Self::Shortlist.bytes(vocab, cols);
+        if narrow
+            && room.free >= bytes.saturating_mul(16)
+            && room.free >= bytes.saturating_add(room.min_slab)
+        {
+            Self::Shortlist
+        } else {
+            Self::FromFile
+        }
+    }
+
+    /// Bytes of the 4-bit copy: the codes, and a BF16 scale and bias per 64
+    /// weights.
+    fn bytes(self, vocab: usize, cols: usize) -> u64 {
+        let rows = match self {
+            Self::FromFile => 0,
+            Self::Shortlist => {
+                DRAFT_LOW_ROWS + vocab.saturating_sub(DRAFT_SPECIAL_FROM)
+            }
+            Self::Full => vocab,
+        };
+        (rows * (cols / 2 + cols / 64 * 4)) as u64
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::FromFile => "None",
+            Self::Shortlist => "Shortlist",
+            Self::Full => "Full",
+        }
+    }
+}
+
+/// Whether [`crate::kernels::qwen_gguf::quantize_affine_q4_g64`] reads this
+/// type at this row length.
+#[cfg(target_os = "linux")]
+fn packs_to_affine_q4(ty: GgmlType, cols: usize) -> bool {
+    match ty {
+        GgmlType::Q6K => cols.is_multiple_of(256),
+        GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16 => cols.is_multiple_of(64),
+        _ => false,
+    }
+}
+
+/// Packs the rows of the LM head `head` below `low` and from `special_from` on
+/// to 4 bits, each as a weight of its own. Every 64 weights of a row get their
+/// scale and bias alone, so the rows are those of the whole head's 4-bit copy.
+#[cfg(target_os = "linux")]
+fn pack_shortlist(
+    ctx: &MetalContext,
+    head: &LinearWeights,
+    low: usize,
+    special_from: usize,
+) -> Result<[LinearWeights; 2]> {
+    let pack = |start: usize, rows: usize| -> Result<LinearWeights> {
+        let LinearWeights::Gguf(g) = head_rows(head, start, rows)? else {
+            bail!("the draft shortlist packs a GGUF LM head only");
+        };
+        Ok(LinearWeights::Affine(crate::kernels::qwen_gguf::quantize_affine_q4_g64(
+            ctx,
+            &g.parts[0],
+        )?))
+    };
+    let special = head
+        .out_features()
+        .checked_sub(special_from)
+        .context("the LM head ends before the draft shortlist's special tokens")?;
+    Ok([pack(0, low)?, pack(special_from, special)?])
+}
+
+/// Builds the 4-bit copy `plan` names, if any, from the LM head `head` into
+/// `mtp`. Returns why a planned copy was not built: the drafts then read the
+/// file's head.
+#[cfg(target_os = "linux")]
+fn build_draft_head(
+    ctx: &MetalContext,
+    plan: DraftHeadPlan,
+    head: &LinearWeights,
+    margin: u64,
+    mtp: &mut MtpW,
+) -> Result<Option<&'static str>> {
+    if plan == DraftHeadPlan::FromFile {
+        return Ok(None);
+    }
+    let part = match head.gguf().map(|g| g.parts.as_slice()) {
+        Some([p]) if packs_to_affine_q4(p.ty, p.cols) => p,
+        _ => return Ok(Some("the loaded LM head cannot be packed")),
+    };
+    // Drafts under an adapter on the LM head never take the narrow head.
+    if plan == DraftHeadPlan::Shortlist && head.has_lora() {
+        return Ok(Some("a LoRA adapter on the LM head needs the whole vocabulary"));
+    }
+    let bytes = plan.bytes(part.rows, part.cols);
+    if probe_gpu_headroom(ctx, bytes.saturating_add(margin)).is_err() {
+        return Ok(Some("the GPU headroom probe failed"));
+    }
+    if plan == DraftHeadPlan::Full {
+        mtp.lm_head = Some(LinearWeights::Affine(
+            crate::kernels::qwen_gguf::quantize_affine_q4_g64(ctx, part)?,
+        ));
+    } else {
+        mtp.shortlist =
+            Some(pack_shortlist(ctx, head, DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM)?);
+    }
+    Ok(None)
+}
+
 fn probe_gpu_headroom(ctx: &MetalContext, bytes: u64) -> Result<()> {
     const CHUNK: u64 = 512 << 20;
     let mut left = bytes;
@@ -152,17 +311,15 @@ fn alloc_gguf_cache_dynamic(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_gguf_expert_buckets(
     store: &GgufExpertStore,
-    config: &Qwen4ExpConfig,
     resident_bytes: u64,
     memory_limit: Option<u64>,
     expert_slots: Option<usize>,
     scratch_reserve: u64,
     session_reserve: u64,
 ) -> Result<Option<Vec<usize>>> {
-    let total_slices = config.num_hidden_layers * config.num_experts;
+    let total_slices = store.layers() * store.experts();
     if let Some(n) = expert_slots {
         return Ok(Some(store.split_slots_for_total(n)?));
     }
@@ -192,6 +349,74 @@ fn plan_gguf_expert_buckets(
         return Ok(None);
     }
     Ok(Some(buckets))
+}
+
+/// What a GGUF load sets aside outside the expert slab. The parts that can
+/// still be given up while the load is being fitted are the auto-enabled ANE
+/// programs and the 4-bit copy of the whole LM head.
+struct AneBudget {
+    #[cfg(target_os = "linux")]
+    ane_prefill: Option<Qwen4AnePrefill>,
+    /// `base_resident_bytes` and the ANE programs.
+    resident_bytes: u64,
+    scratch_reserve: u64,
+    #[cfg(target_os = "linux")]
+    ane_pipe_scratch_reserve: u64,
+    /// Every resident weight on the GPU, the planned draft head included.
+    base_resident_bytes: u64,
+    #[cfg(target_os = "linux")]
+    ane_auto: bool,
+    #[cfg(target_os = "linux")]
+    draft_head: DraftHeadPlan,
+}
+
+impl AneBudget {
+    fn drop_auto_ane(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.ane_auto && self.ane_prefill.is_some() {
+            self.ane_prefill = None;
+            self.resident_bytes = self.base_resident_bytes;
+            self.scratch_reserve = self
+                .scratch_reserve
+                .saturating_sub(std::mem::take(&mut self.ane_pipe_scratch_reserve));
+            return true;
+        }
+        false
+    }
+
+    /// Gives up the 4-bit copy of the whole LM head when the slab `buckets`
+    /// holds fewer than 70% of the experts, for the shortlist or, where
+    /// [`DraftHeadPlan::streaming`] refuses that, for the file's head. The bytes
+    /// between the two leave the budget. Returns whether it did: the caller
+    /// then plans the slab again, which turns them into expert slots.
+    #[cfg(target_os = "linux")]
+    fn downgrade_full_head(
+        &mut self,
+        store: &GgufExpertStore,
+        buckets: &[usize],
+        vocab: usize,
+        cols: usize,
+        narrow: bool,
+    ) -> bool {
+        let slots: usize = buckets.iter().sum();
+        let all_slots = store.layers() * store.experts();
+        if self.draft_head != DraftHeadPlan::Full
+            || slots.saturating_mul(10) >= all_slots.saturating_mul(7)
+        {
+            return false;
+        }
+        let full = DraftHeadPlan::Full.bytes(vocab, cols);
+        let room = ExpertRoom {
+            free: store.slab_bytes(buckets).saturating_add(full),
+            all_experts: store.total_expert_bytes(),
+            min_slab: store.min_slab_bytes(),
+        };
+        self.draft_head = DraftHeadPlan::streaming(vocab, cols, narrow, room);
+        let freed = full.saturating_sub(self.draft_head.bytes(vocab, cols));
+        self.base_resident_bytes = self.base_resident_bytes.saturating_sub(freed);
+        self.resident_bytes = self.resident_bytes.saturating_sub(freed);
+        true
+    }
 }
 
 fn plan_expert_slots(
@@ -1301,6 +1526,7 @@ impl GgufLoader<'_> {
             layer,
             mixer: self.hc(&b, "nextn.hc_head", false)?,
             lm_head: None,
+            shortlist: None,
         })
     }
 }
@@ -1814,6 +2040,7 @@ fn dir_load_mtp(loader: &Loader<'_>, config: &Qwen4ExpConfig) -> Result<MtpW> {
         layer: LayerW { ple: None, attn_hc, mixer: mixer_w, mlp_hc, ffn },
         mixer,
         lm_head,
+        shortlist: None,
     })
 }
 
@@ -2295,38 +2522,31 @@ impl Qwen4ExpGraphExec {
         let scratch_reserve =
             base_scratch_reserve.saturating_add(ane_pipe_scratch_reserve);
         #[cfg(target_os = "linux")]
-        let mut allow_draft_head = if load_mtp
+        let narrow_head = has_narrow_head(&cfg) && narrow_head_env();
+        #[cfg(target_os = "linux")]
+        let (draft_head, draft_head_bytes) = if load_mtp
             && std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0")
             && let Ok(t) = gguf.require(&head_name)
-            && matches!(
-                t.ty,
-                GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
-            )
-            && t.row_len().is_multiple_of(64)
-            && (t.ty != GgmlType::Q6K || t.row_len().is_multiple_of(256))
+            && packs_to_affine_q4(t.ty, t.row_len())
         {
-            if let Some(limit) = effective_limit {
+            let room = if let Some(limit) = effective_limit {
                 let store = GgufExpertStore::open(gguf, &cfg)?;
                 let fixed = base_resident_bytes
                     .saturating_add(scratch_reserve)
                     .saturating_add(plan_session);
-                let avail = limit.saturating_sub(fixed);
-                // Under tight SSD expert streaming (< 70% experts resident), keep
-                // the 4-bit draft head's ~270 MiB for extra resident experts.
-                avail.saturating_mul(10) >= store.total_expert_bytes().saturating_mul(7)
+                Some(ExpertRoom {
+                    free: limit.saturating_sub(fixed),
+                    all_experts: store.total_expert_bytes(),
+                    min_slab: store.min_slab_bytes(),
+                })
             } else {
-                true
-            }
+                None
+            };
+            let plan =
+                DraftHeadPlan::choose(cfg.vocab_size, t.row_len(), narrow_head, room);
+            (plan, plan.bytes(cfg.vocab_size, t.row_len()))
         } else {
-            false
-        };
-        #[cfg(target_os = "linux")]
-        let draft_head_bytes = if allow_draft_head
-            && let Ok(t) = gguf.require(&head_name)
-        {
-            (t.rows() * (t.row_len() / 2) + t.rows() * (t.row_len() / 64) * 4) as u64
-        } else {
-            0
+            (DraftHeadPlan::FromFile, 0)
         };
         #[cfg(not(target_os = "linux"))]
         let draft_head_bytes = 0u64;
@@ -2340,7 +2560,6 @@ impl Qwen4ExpGraphExec {
                 let store = GgufExpertStore::open(gguf, &cfg)?;
                 Ok(plan_gguf_expert_buckets(
                     &store,
-                    &cfg,
                     res_bytes,
                     effective_limit,
                     expert_slots,
@@ -2352,32 +2571,6 @@ impl Qwen4ExpGraphExec {
                 Ok(None)
             }
         };
-        struct AneBudget {
-            #[cfg(target_os = "linux")]
-            ane_prefill: Option<Qwen4AnePrefill>,
-            resident_bytes: u64,
-            scratch_reserve: u64,
-            #[cfg(target_os = "linux")]
-            ane_pipe_scratch_reserve: u64,
-            #[cfg(target_os = "linux")]
-            base_resident_bytes: u64,
-            #[cfg(target_os = "linux")]
-            ane_auto: bool,
-        }
-        impl AneBudget {
-            fn drop_auto_ane(&mut self) -> bool {
-                #[cfg(target_os = "linux")]
-                if self.ane_auto && self.ane_prefill.is_some() {
-                    self.ane_prefill = None;
-                    self.resident_bytes = self.base_resident_bytes;
-                    self.scratch_reserve = self.scratch_reserve.saturating_sub(
-                        std::mem::take(&mut self.ane_pipe_scratch_reserve),
-                    );
-                    return true;
-                }
-                false
-            }
-        }
         let mut ane_budget = AneBudget {
             #[cfg(target_os = "linux")]
             ane_prefill,
@@ -2385,10 +2578,11 @@ impl Qwen4ExpGraphExec {
             scratch_reserve,
             #[cfg(target_os = "linux")]
             ane_pipe_scratch_reserve,
-            #[cfg(target_os = "linux")]
             base_resident_bytes,
             #[cfg(target_os = "linux")]
             ane_auto,
+            #[cfg(target_os = "linux")]
+            draft_head,
         };
         let mut planned = fit_with_ane_fallback(
             &mut ane_budget,
@@ -2444,6 +2638,22 @@ impl Qwen4ExpGraphExec {
                 layer_group = group_rows;
             }
         }
+        // The head was chosen before its own bytes, the ANE programs and the
+        // layer group came out of the experts' room.
+        #[cfg(target_os = "linux")]
+        if let Some((store, buckets)) = &planned
+            && ane_budget.downgrade_full_head(
+                store,
+                buckets,
+                cfg.vocab_size,
+                cfg.hidden_size,
+                narrow_head,
+            )
+        {
+            planned =
+                plan_buckets(ane_budget.resident_bytes, ane_budget.scratch_reserve)?;
+        }
+        let base_resident_bytes = ane_budget.base_resident_bytes;
 
         let recording = ctx.record_buffers()?;
         let map_with_optional_headroom =
@@ -2519,62 +2729,75 @@ impl Qwen4ExpGraphExec {
                 true
             },
         )?;
-        let remaining_resident = base_resident_bytes.saturating_sub(mapped_bytes);
 
         let mut effective_limit = effective_limit;
         let expert_cache = match planned {
             Some((store, initial_buckets)) => {
                 let allow_shrink = expert_slots.is_none();
-                let mut slab_state = (&mut ane_budget, initial_buckets, false);
-                let (cache, bucket_slots, backed_off) = fit_with_ane_fallback(
-                    &mut slab_state,
-                    "qwen4 ane",
-                    |(b, buckets, needs_replan)| {
-                        if *needs_replan {
-                            *buckets = plan_gguf_expert_buckets(
+                let fit_slab = |b: &mut AneBudget, slots: Vec<usize>, replan: bool| {
+                    let mut slab_state = (b, slots, replan);
+                    fit_with_ane_fallback(
+                        &mut slab_state,
+                        "qwen4 ane",
+                        |(b, buckets, needs_replan)| {
+                            if *needs_replan {
+                                *buckets = plan_gguf_expert_buckets(
+                                    &store,
+                                    b.resident_bytes,
+                                    effective_limit,
+                                    expert_slots,
+                                    b.scratch_reserve,
+                                    plan_session,
+                                )?
+                                .unwrap_or_else(|| {
+                                    store
+                                        .buckets()
+                                        .iter()
+                                        .map(|bk| bk.layers.len() * store.experts())
+                                        .collect()
+                                });
+                                *needs_replan = false;
+                            }
+                            let cur_probe_bytes = b
+                                .base_resident_bytes
+                                .saturating_sub(mapped_bytes)
+                                .saturating_add(b.scratch_reserve)
+                                .saturating_add(plan_session);
+                            alloc_gguf_cache_dynamic(
+                                ctx,
                                 &store,
-                                &cfg,
-                                b.resident_bytes,
-                                effective_limit,
-                                expert_slots,
-                                b.scratch_reserve,
-                                plan_session,
-                            )?
-                            .unwrap_or_else(|| {
-                                store
-                                    .buckets()
-                                    .iter()
-                                    .map(|bk| bk.layers.len() * store.experts())
-                                    .collect()
-                            });
-                            *needs_replan = false;
-                        }
-                        let cur_probe_bytes = remaining_resident
-                            .saturating_add(b.scratch_reserve)
-                            .saturating_add(plan_session);
-                        alloc_gguf_cache_dynamic(
-                            ctx,
-                            &store,
-                            buckets.clone(),
-                            cur_probe_bytes,
-                            allow_shrink,
-                        )
-                    },
-                    |(b, _, needs_replan), _| {
-                        if !b.drop_auto_ane() {
-                            return false;
-                        }
-                        *needs_replan = true;
-                        true
-                    },
-                )?;
+                                buckets.clone(),
+                                cur_probe_bytes,
+                                allow_shrink,
+                            )
+                        },
+                        |(b, _, needs_replan), _| {
+                            if !b.drop_auto_ane() {
+                                return false;
+                            }
+                            *needs_replan = true;
+                            true
+                        },
+                    )
+                };
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                let mut fitted = fit_slab(&mut ane_budget, initial_buckets, false)?;
+                // The GPU's ceiling can shrink a slab that was planned above
+                // 70%. The smaller one is freed before the second fit.
+                #[cfg(target_os = "linux")]
+                if ane_budget.downgrade_full_head(
+                    &store,
+                    &fitted.1,
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    narrow_head,
+                ) {
+                    drop(fitted);
+                    fitted = fit_slab(&mut ane_budget, Vec::new(), true)?;
+                }
+                let (cache, bucket_slots, backed_off) = fitted;
                 let chosen: usize = bucket_slots.iter().sum();
                 let total_slices = cfg.num_hidden_layers * cfg.num_experts;
-                #[cfg(target_os = "linux")]
-                {
-                    allow_draft_head &=
-                        chosen.saturating_mul(10) >= total_slices.saturating_mul(7);
-                }
                 let slab_bytes = store.slab_bytes(&bucket_slots);
                 let trunk_exps = store.total_expert_bytes();
                 let actual_target = ane_budget
@@ -2731,27 +2954,25 @@ impl Qwen4ExpGraphExec {
         let mut mtp =
             if load_mtp { Some(Box::new(loader.mtp(trunk_layers)?)) } else { None };
         #[cfg(target_os = "linux")]
-        if allow_draft_head
-            && let (Some(mtp), LinearWeights::Gguf(g)) = (mtp.as_mut(), &lm_head)
+        if let Some(mtp) = mtp.as_mut()
             && mtp.lm_head.is_none()
-            && g.parts.len() == 1
         {
-            let p = &g.parts[0];
-            if matches!(
-                p.ty,
-                GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
-            ) && p.cols.is_multiple_of(64)
-                && (p.ty != GgmlType::Q6K || p.cols.is_multiple_of(256))
-            {
-                let draft_bytes =
-                    (p.rows * (p.cols / 2) + p.rows * (p.cols / 64) * 4) as u64;
-                let margin = if expert_cache.is_some() { 256 << 20 } else { 512 << 20 };
-                if probe_gpu_headroom(ctx, draft_bytes + margin).is_ok() {
-                    mtp.lm_head = Some(LinearWeights::Affine(
-                        crate::kernels::qwen_gguf::quantize_affine_q4_g64(ctx, p)?,
-                    ));
-                }
-            }
+            let plan = ane_budget.draft_head;
+            let margin = if expert_cache.is_some() { 256 << 20 } else { 512 << 20 };
+            let (built, note) =
+                match build_draft_head(ctx, plan, &lm_head, margin, mtp)? {
+                    None => (plan, String::new()),
+                    Some(why) => (
+                        DraftHeadPlan::FromFile,
+                        format!(", {} skipped: {why}", plan.label()),
+                    ),
+                };
+            eprintln!(
+                "qwen4 mtp: 4-bit draft head {} ({:.1} MiB){note}",
+                built.label(),
+                built.bytes(cfg.vocab_size, cfg.hidden_size) as f64
+                    / (1u64 << 20) as f64
+            );
         }
 
         let slab_addrs = expert_cache
@@ -4110,3 +4331,7 @@ pub(super) fn resolve_default_draft_depth(cfg: DraftDepthConfig) -> DraftDepthOu
 #[cfg(test)]
 #[path = "../../../tests/unit/graph_ir/qwen4exp_load.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_draft_head.rs"]
+mod draft_head_tests;
