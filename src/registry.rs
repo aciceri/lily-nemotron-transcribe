@@ -288,9 +288,21 @@ pub fn sampling_unvalidated(
     if crate::gguf::is_gguf(model_dir) {
         let g = crate::gguf::Gguf::open(model_dir)?;
         if g.architecture()? == crate::glimmer::ARCH {
-            params.temperature = g.f32("general.sampling.temp")?;
-            params.top_p = g.f32("general.sampling.top_p")?;
-            params.top_k = usize::try_from(g.u64("general.sampling.top_k")?)?;
+            // Requantized files often lack the keys. These are the values of
+            // the model's generation_config.json, which the official file has.
+            let has = |key: &str| g.get(key).is_some();
+            params.temperature = 1.0;
+            params.top_p = 0.95;
+            params.top_k = 64;
+            if has("general.sampling.temp") {
+                params.temperature = g.f32("general.sampling.temp")?;
+            }
+            if has("general.sampling.top_p") {
+                params.top_p = g.f32("general.sampling.top_p")?;
+            }
+            if has("general.sampling.top_k") {
+                params.top_k = usize::try_from(g.u64("general.sampling.top_k")?)?;
+            }
         }
     }
     let path = model_dir.join("generation_config.json");
