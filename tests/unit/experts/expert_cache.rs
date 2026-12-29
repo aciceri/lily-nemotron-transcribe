@@ -1186,6 +1186,16 @@ fn direct_lane_orders_host_writes_inside_a_command_buffer() {
     }
 }
 
+/// Calling `publish` on a pass with no open command buffer is a no-op and
+/// leaves the pass clean to commit.
+#[test]
+fn direct_lane_publish_without_open_segment_is_a_noop() {
+    let ctx = MetalContext::new().expect("context");
+    let pass = ctx.begin_concurrent().expect("pass");
+    pass.publish().expect("publish on empty pass");
+    pass.commit_wait().expect("commit empty pass");
+}
+
 /// A request nobody answers ends the wait and lets every later wait of the
 /// pass through, and the pass reports an error instead of results.
 #[test]
