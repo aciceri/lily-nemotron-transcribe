@@ -466,3 +466,44 @@ fn omlx_qwen4_exp_without_lily_selects_omlx_and_silu_default() {
         assert_eq!(cfg.quantization.bits, bits);
     }
 }
+
+/// REAP removes whole experts, so the count may be anything from the experts
+/// one token uses up to the published 256, a multiple of nothing included.
+#[test]
+fn pruned_qwen4_35b_expert_counts_parse_within_the_kernel_bounds() {
+    let with_experts = |experts: usize| {
+        let mut v = omlx_qwen4_config(4);
+        v["text_config"]["num_experts"] = json!(experts);
+        v
+    };
+    for experts in [8usize, 128, 154, 192, 255, 256] {
+        let cfg = parse(&with_experts(experts))
+            .unwrap_or_else(|e| panic!("{experts} experts: {e:#}"));
+        assert_eq!(cfg.num_experts, experts);
+        assert_eq!(cfg.num_experts_per_tok, 8);
+    }
+    for experts in [0usize, 7, 257, 512] {
+        assert!(
+            error_of(&with_experts(experts)).contains("not a supported"),
+            "{experts} experts must be refused"
+        );
+    }
+    // Pruning is no licence for another top-k.
+    let mut v = with_experts(128);
+    v["text_config"]["num_experts_per_tok"] = json!(4);
+    assert!(error_of(&v).contains("not a supported"));
+}
+
+/// Qwen3.8-Flash-Next has no pruned release; its count stays exact.
+#[test]
+fn qwen38_flash_next_keeps_exactly_512_experts() {
+    assert_eq!(parse(&fixture()).expect("fixture parses").num_experts, 512);
+    for experts in [128usize, 256, 384, 511] {
+        let mut v = fixture();
+        v["text_config"]["num_experts"] = json!(experts);
+        assert!(
+            error_of(&v).contains("not a supported"),
+            "{experts} experts must be refused"
+        );
+    }
+}

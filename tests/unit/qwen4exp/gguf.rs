@@ -513,18 +513,28 @@ fn qwen4_35b_a3b_header_and_merged_tensors_pass() {
         Some((2048, 128, 16 * 10_000_019))
     );
 
-    // Build merged-tensor tables for all four RAM tiers (16 / 32 / 64 / 128 GB).
-    for (embed_ty, dense_ty, gu_ty, down_ty) in [
-        (Q4K, Q4K, Iq1M, Iq2Xxs),   // 16 GB UD-IQ1_M
-        (Iq4Nl, Q5K, Iq4Nl, Iq4Nl), // 32 GB UD-IQ4_NL
-        (Q6K, Q6K, Q6K, Q6K),       // 64 GB UD-Q6_K_XL
-        (Bf16, Bf16, Q8_0, Q8_0),   // 128 GB UD-Q8_K_XL
+    // Build merged-tensor tables for all four RAM tiers (16 / 32 / 64 / 128 GB),
+    // and for low-bit builds whose dense projections are IQ4_XS, with the
+    // published expert count and with REAP's smaller ones.
+    for (embed_ty, dense_ty, gu_ty, down_ty, experts) in [
+        (Q4K, Q4K, Iq1M, Iq2Xxs, 256),   // 16 GB UD-IQ1_M
+        (Iq4Nl, Q5K, Iq4Nl, Iq4Nl, 256), // 32 GB UD-IQ4_NL
+        (Q6K, Q6K, Q6K, Q6K, 256),       // 64 GB UD-Q6_K_XL
+        (Bf16, Bf16, Q8_0, Q8_0, 256),   // 128 GB UD-Q8_K_XL
+        (Q4K, Iq4Xs, Iq2Xs, Iq3Xxs, 256),
+        (Q4K, Iq4Xs, Iq3Xxs, Iq4Xs, 128),
+        (Iq4Nl, Q4K, Iq4Xs, Iq4Xs, 192),
+        (Q4K, Q5K, Iq3Xxs, Iq4Xs, 154),
     ] {
+        let mut m = m.clone();
+        m.insert(format!("{ARCH}.expert_count"), Value::U32(experts as u32));
+        let c = config_from_metadata(&m, 512).unwrap();
+        assert_eq!(c.num_experts, experts);
         let mut t = BTreeMap::new();
         let mut put = |name: String, ty: GgmlType, dims: &[usize]| {
             t.insert(name, (ty, dims.iter().map(|&d| d as u64).collect()));
         };
-        let (h, wide, v, e, f, fs) = (2048, 8192, 248320, 256, 512, 512);
+        let (h, wide, v, e, f, fs) = (2048, 8192, 248320, experts, 512, 512);
         let (nq, nkv, hd, lr, hc_c) = (16, 2, 256, 256, 4);
         put("token_embd.weight".into(), embed_ty, &[h, v]);
         put("output_norm.weight".into(), F32, &[h]);
@@ -591,8 +601,16 @@ fn qwen4_35b_a3b_header_and_merged_tensors_pass() {
         put(format!("{b}hnorm.weight"), F32, &[wide]);
         hc(&mut put, &format!("{b}hc_head"), false);
         schema(&t, &c).unwrap_or_else(|e| {
-            panic!("tier ({embed_ty:?}, {dense_ty:?}, {gu_ty:?}, {down_ty:?}): {e:#}")
+            panic!(
+                "tier ({embed_ty:?}, {dense_ty:?}, {gu_ty:?}, {down_ty:?}, \
+                 {experts} experts): {e:#}"
+            )
         });
+        // A file whose routed experts were not pruned with its header.
+        let gate = "blk.0.ffn_gate_exps.weight".to_string();
+        t.insert(gate.clone(), (gu_ty, vec![2048, 512, experts as u64 + 1]));
+        let err = schema(&t, &c).unwrap_err().to_string();
+        assert!(err.contains(&gate), "{err}");
     }
 }
 

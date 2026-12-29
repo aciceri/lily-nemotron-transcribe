@@ -367,6 +367,7 @@ const DENSE: &[GgmlType] = &[
     GgmlType::Q5K,
     GgmlType::Q4K,
     GgmlType::Iq4Nl,
+    GgmlType::Iq4Xs,
     GgmlType::F16,
     GgmlType::F32,
     GgmlType::Bf16,

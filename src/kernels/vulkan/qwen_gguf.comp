@@ -45,7 +45,7 @@
 #define GLM53_EXT_TYPES
 #endif
 
-#if defined(KERNEL_qg_dequant_q5_1) || \
+#if defined(KERNEL_qg_dequant_q5_1) || defined(KERNEL_qg_dequant_iq4_xs) || \
     defined(KERNEL_qg_moe_gate_up_iq4_xs) || defined(KERNEL_qg_moe_gate_up_iq3_xxs) || \
     defined(KERNEL_qg_moe_gate_up_iq3_s) || \
     defined(KERNEL_qg_moe_gate_up_iq2_xs) || defined(KERNEL_qg_moe_gate_up_iq1_m) || \
@@ -129,7 +129,9 @@ float qg_dot_iq2_xxs_smem(uint64_t row, uint t, in vec4 xv[8]) {
 #if defined(KERNEL_qg_moe_gate_up_iq4_xs) || defined(KERNEL_qg_moe_gate_up2_iq4_xs) || \
     defined(KERNEL_qg_moe_down_iq4_xs) || defined(KERNEL_qg_moe_down2_iq4_xs) || \
     defined(KERNEL_qg_moe_gate_up_iq4_nl) || defined(KERNEL_qg_moe_gate_up2_iq4_nl) || \
-    defined(KERNEL_qg_moe_down_iq4_nl) || defined(KERNEL_qg_moe_down2_iq4_nl)
+    defined(KERNEL_qg_moe_down_iq4_nl) || defined(KERNEL_qg_moe_down2_iq4_nl) || \
+    defined(KERNEL_qg_gemv_iq4_xs_m1) || defined(KERNEL_qg_gemv_iq4_xs_m2) || \
+    defined(KERNEL_qg_gemv_iq4_xs_m3) || defined(KERNEL_qg_gemv_iq4_xs_m4)
 #define QG_USE_IQ4_LUT 1
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgU16x2 { u16vec2 v[]; };
 shared uint qg_iq4_lut[256];
@@ -539,28 +541,60 @@ uint qg_width(uint tasks) {
 #elif defined(KERNEL_qg_gemv_iq4_nl_m1) || defined(KERNEL_qg_gemv_iq4_nl_m2) || \
     defined(KERNEL_qg_gemv_iq4_nl_m3) || defined(KERNEL_qg_gemv_iq4_nl_m4)
 #define QG_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_gemv_iq4_xs_m1) || defined(KERNEL_qg_gemv_iq4_xs_m2) || \
+    defined(KERNEL_qg_gemv_iq4_xs_m3) || defined(KERNEL_qg_gemv_iq4_xs_m4)
+#define QG_TYPE GLM53_IQ4_XS
+#define QG_IS_IQ4_XS 1
 #endif
 #ifdef QG_TYPE
 shared float qg_red[8u * 32u * 4u];
+#ifdef QG_IS_IQ4_XS
+vec4 qg_iq4_xs_x(uvec2 p) {
+    return vec4(
+        uintBitsToFloat(p.x << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat(p.y << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+// Adds one input row's products with codes 8p..8p + 7 (wl0, wl1: the low
+// nibbles) and 16 + 8p..16 + 8p + 7 (wh0, wh1: the high ones) of a task, whose
+// inputs start at `xt`. Every row of every m runs this same chain of FMAs, so
+// a row's sum does not depend on how many rows share the pass.
+vec4 qg_iq4_xs_add(vec4 a, uint64_t xt, uint p, vec4 wl0, vec4 wl1, vec4 wh0, vec4 wh1) {
+    const uvec4 xl = U32x4(xt + 16u * p).v[0];
+    const uvec4 xh = U32x4(xt + 32u + 16u * p).v[0];
+    a = fma(wl0, qg_iq4_xs_x(xl.xy), a);
+    a = fma(wl1, qg_iq4_xs_x(xl.zw), a);
+    a = fma(wh0, qg_iq4_xs_x(xh.xy), a);
+    return fma(wh1, qg_iq4_xs_x(xh.zw), a);
+}
+#endif
 #if defined(KERNEL_qg_gemv_q8_0_m1) || defined(KERNEL_qg_gemv_f16_m1) || \
     defined(KERNEL_qg_gemv_f32_m1) || defined(KERNEL_qg_gemv_bf16_m1) || \
     defined(KERNEL_qg_gemv_q4_k_m1) || defined(KERNEL_qg_gemv_q5_k_m1) || \
-    defined(KERNEL_qg_gemv_q6_k_m1) || defined(KERNEL_qg_gemv_iq4_nl_m1)
+    defined(KERNEL_qg_gemv_q6_k_m1) || defined(KERNEL_qg_gemv_iq4_nl_m1) || \
+    defined(KERNEL_qg_gemv_iq4_xs_m1)
 #define QG_M 1u
 #elif defined(KERNEL_qg_gemv_q8_0_m2) || defined(KERNEL_qg_gemv_f16_m2) || \
     defined(KERNEL_qg_gemv_f32_m2) || defined(KERNEL_qg_gemv_bf16_m2) || \
     defined(KERNEL_qg_gemv_q4_k_m2) || defined(KERNEL_qg_gemv_q5_k_m2) || \
-    defined(KERNEL_qg_gemv_q6_k_m2) || defined(KERNEL_qg_gemv_iq4_nl_m2)
+    defined(KERNEL_qg_gemv_q6_k_m2) || defined(KERNEL_qg_gemv_iq4_nl_m2) || \
+    defined(KERNEL_qg_gemv_iq4_xs_m2)
 #define QG_M 2u
 #elif defined(KERNEL_qg_gemv_q8_0_m3) || defined(KERNEL_qg_gemv_f16_m3) || \
     defined(KERNEL_qg_gemv_f32_m3) || defined(KERNEL_qg_gemv_bf16_m3) || \
     defined(KERNEL_qg_gemv_q4_k_m3) || defined(KERNEL_qg_gemv_q5_k_m3) || \
-    defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_iq4_nl_m3)
+    defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_iq4_nl_m3) || \
+    defined(KERNEL_qg_gemv_iq4_xs_m3)
 #define QG_M 3u
 #else
 #define QG_M 4u
 #endif
 void main() {
+#ifdef QG_IS_IQ4_XS
+    qg_init_iq4_lut();
+#endif
     const uint64_t X = arg(0);
     const uint K = arg_u32(9);
     const uint m = QG_M;
@@ -600,6 +634,39 @@ void main() {
     float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
     const uint64_t xs = 2u * uint64_t(x_row_stride);
     for (uint t = t0; t < tasks; t += t_step) {
+#ifdef QG_IS_IQ4_XS
+        // Codes become values through the shared table, two to a lookup, and
+        // the sub-block scale multiplies each row's sum of the task once.
+        const uint64_t b = row + uint64_t(t >> 3u) * 136u;
+        const uint ib = t & 7u;
+        const uvec2 hdr = U32x2(b).v[0];
+        const uint ls = ((hdr.y >> (4u * ib)) & 0xfu) | (((hdr.x >> (16u + 2u * ib)) & 3u) << 4u);
+        GLM53_PRECISE_MUL(dl, glm53_h2f(hdr.x & 0xffffu), float(int(ls) - 32));
+        const uvec4 qv = U32x4(b + 8u + 16u * ib).v[0];
+        const uint64_t xt = X + uint64_t(t) * 64u;
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+        [[unroll]] for (uint p = 0u; p < 2u; p++) {
+            const uvec2 q = uvec2(qv[2u * p], qv[2u * p + 1u]);
+            const vec2 c0 = unpackHalf2x16(qg_iq4_lut[q.x & 255u]);
+            const vec2 c1 = unpackHalf2x16(qg_iq4_lut[(q.x >> 8u) & 255u]);
+            const vec2 c2 = unpackHalf2x16(qg_iq4_lut[(q.x >> 16u) & 255u]);
+            const vec2 c3 = unpackHalf2x16(qg_iq4_lut[q.x >> 24u]);
+            const vec2 c4 = unpackHalf2x16(qg_iq4_lut[q.y & 255u]);
+            const vec2 c5 = unpackHalf2x16(qg_iq4_lut[(q.y >> 8u) & 255u]);
+            const vec2 c6 = unpackHalf2x16(qg_iq4_lut[(q.y >> 16u) & 255u]);
+            const vec2 c7 = unpackHalf2x16(qg_iq4_lut[q.y >> 24u]);
+            const vec4 wl0 = vec4(c0.x, c1.x, c2.x, c3.x), wl1 = vec4(c4.x, c5.x, c6.x, c7.x);
+            const vec4 wh0 = vec4(c0.y, c1.y, c2.y, c3.y), wh1 = vec4(c4.y, c5.y, c6.y, c7.y);
+            a0 = qg_iq4_xs_add(a0, xt, p, wl0, wl1, wh0, wh1);
+            if (m > 1u) a1 = qg_iq4_xs_add(a1, xt + xs, p, wl0, wl1, wh0, wh1);
+            if (m > 2u) a2 = qg_iq4_xs_add(a2, xt + 2u * xs, p, wl0, wl1, wh0, wh1);
+            if (m > 3u) a3 = qg_iq4_xs_add(a3, xt + 3u * xs, p, wl0, wl1, wh0, wh1);
+        }
+        acc0 = fma(dl, (a0.x + a0.y) + (a0.z + a0.w), acc0);
+        if (m > 1u) acc1 = fma(dl, (a1.x + a1.y) + (a1.z + a1.w), acc1);
+        if (m > 2u) acc2 = fma(dl, (a2.x + a2.y) + (a2.z + a2.w), acc2);
+        if (m > 3u) acc3 = fma(dl, (a3.x + a3.y) + (a3.z + a3.w), acc3);
+#else
         float w[32];
         vec4 xv[8];
 #ifdef QG_IS_Q8_0
@@ -691,6 +758,7 @@ void main() {
         if (m > 2u) { qg_load_x(X + 2u * xs, t, xv); acc2 += qg_dot32(w, xv); }
         if (m > 3u) { qg_load_x(X + 3u * xs, t, xv); acc3 += qg_dot32(w, xv); }
 #endif
+#endif
     }
     acc0 = qg_group_sum(acc0, width);
     if (m > 1u) acc1 = qg_group_sum(acc1, width);
@@ -735,7 +803,7 @@ void main() {
     defined(KERNEL_qg_dequant_f32) || defined(KERNEL_qg_dequant_bf16) || \
     defined(KERNEL_qg_dequant_q4_k) || defined(KERNEL_qg_dequant_q5_k) || \
     defined(KERNEL_qg_dequant_q6_k) || defined(KERNEL_qg_dequant_iq4_nl) || \
-    defined(KERNEL_qg_dequant_q5_1)
+    defined(KERNEL_qg_dequant_iq4_xs) || defined(KERNEL_qg_dequant_q5_1)
 #if defined(KERNEL_qg_dequant_q8_0)
 #define QG_DQ_TYPE GLM53_Q8_0
 #elif defined(KERNEL_qg_dequant_f16)
@@ -752,6 +820,8 @@ void main() {
 #define QG_DQ_TYPE GLM53_Q6_K
 #elif defined(KERNEL_qg_dequant_iq4_nl)
 #define QG_DQ_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_dequant_iq4_xs)
+#define QG_DQ_TYPE GLM53_IQ4_XS
 #else
 #define QG_DQ_TYPE GLM53_Q5_1
 #endif
