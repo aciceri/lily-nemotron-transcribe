@@ -2850,6 +2850,7 @@ pub(crate) fn gguf_ungrouped_down_chunk_rows(
         | crate::gguf::GgmlType::Mxfp4
         | crate::gguf::GgmlType::Iq4Nl
         | crate::gguf::GgmlType::Iq3Xxs
+        | crate::gguf::GgmlType::Iq3S
         | crate::gguf::GgmlType::Iq2S
         | crate::gguf::GgmlType::Iq2Xs
         | crate::gguf::GgmlType::Iq2Xxs => Some(qwen_gguf::GEMV_MAX_ROWS),

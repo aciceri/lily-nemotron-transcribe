@@ -36,10 +36,11 @@
 #endif
 
 #if defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs) || defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs) || \
-    defined(KERNEL_qg_sgemm_moe_gate_up_iq2_xs) || defined(KERNEL_qg_sgemm_moe_gate_up_iq1_m) || \
-    defined(KERNEL_qg_sgemm_moe_gate_up_iq1_s) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_s) || defined(KERNEL_qg_sgemm_moe_gate_up_iq2_xs) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq1_m) || defined(KERNEL_qg_sgemm_moe_gate_up_iq1_s) || \
     defined(KERNEL_qg_sgemm_moe_down_iq4_xs) || defined(KERNEL_qg_sgemm_moe_down_iq3_xxs) || \
-    defined(KERNEL_qg_sgemm_moe_down_iq2_xs) || defined(KERNEL_qg_sgemm_moe_down_mxfp4)
+    defined(KERNEL_qg_sgemm_moe_down_iq3_s) || defined(KERNEL_qg_sgemm_moe_down_iq2_xs) || \
+    defined(KERNEL_qg_sgemm_moe_down_mxfp4)
 #define GLM53_INKLING_TYPES
 #endif
 
@@ -94,6 +95,9 @@
 #elif defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs)
 #define QSM_TYPE GLM53_IQ3_XXS
 #define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq3_s)
+#define QSM_TYPE GLM53_IQ3_S
+#define QSM_GATE_UP 1
 #elif defined(KERNEL_qg_sgemm_moe_gate_up_bf16)
 #define QSM_TYPE GLM53_BF16
 #define QSM_IS_BF16
@@ -130,6 +134,8 @@
 #define QSM_IS_IQ4_XS
 #elif defined(KERNEL_qg_sgemm_moe_down_iq3_xxs)
 #define QSM_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_sgemm_moe_down_iq3_s)
+#define QSM_TYPE GLM53_IQ3_S
 #elif defined(KERNEL_qg_sgemm_moe_down_mxfp4)
 #define QSM_TYPE GLM53_MXFP4
 #define QSM_IS_MXFP4

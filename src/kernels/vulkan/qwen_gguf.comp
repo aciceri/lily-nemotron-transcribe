@@ -47,14 +47,18 @@
 
 #if defined(KERNEL_qg_dequant_q5_1) || \
     defined(KERNEL_qg_moe_gate_up_iq4_xs) || defined(KERNEL_qg_moe_gate_up_iq3_xxs) || \
+    defined(KERNEL_qg_moe_gate_up_iq3_s) || \
     defined(KERNEL_qg_moe_gate_up_iq2_xs) || defined(KERNEL_qg_moe_gate_up_iq1_m) || \
     defined(KERNEL_qg_moe_gate_up_iq1_s) || \
     defined(KERNEL_qg_moe_gate_up2_iq4_xs) || defined(KERNEL_qg_moe_gate_up2_iq3_xxs) || \
+    defined(KERNEL_qg_moe_gate_up2_iq3_s) || \
     defined(KERNEL_qg_moe_gate_up2_iq2_xs) || defined(KERNEL_qg_moe_gate_up2_iq1_m) || \
     defined(KERNEL_qg_moe_gate_up2_iq1_s) || \
     defined(KERNEL_qg_moe_down_iq4_xs) || defined(KERNEL_qg_moe_down_iq3_xxs) || \
+    defined(KERNEL_qg_moe_down_iq3_s) || \
     defined(KERNEL_qg_moe_down_iq2_xs) || \
     defined(KERNEL_qg_moe_down2_iq4_xs) || defined(KERNEL_qg_moe_down2_iq3_xxs) || \
+    defined(KERNEL_qg_moe_down2_iq3_s) || \
     defined(KERNEL_qg_moe_down2_iq2_xs)
 #define GLM53_INKLING_TYPES
 #endif
@@ -959,6 +963,8 @@ void main() {
 #define QG_GU_DOT_IQ4_NL 1
 #elif defined(KERNEL_qg_moe_gate_up_iq3_xxs)
 #define QG_GU_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_gate_up_iq3_s)
+#define QG_GU_TYPE GLM53_IQ3_S
 #elif defined(KERNEL_qg_moe_gate_up_iq2_s)
 #define QG_GU_TYPE GLM53_IQ2_S
 #elif defined(KERNEL_qg_moe_gate_up_iq2_xs)
@@ -1051,6 +1057,8 @@ void main() {
 #define QG_GU2_DOT_IQ4_NL 1
 #elif defined(KERNEL_qg_moe_gate_up2_iq3_xxs)
 #define QG_GU2_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_gate_up2_iq3_s)
+#define QG_GU2_TYPE GLM53_IQ3_S
 #elif defined(KERNEL_qg_moe_gate_up2_iq2_s)
 #define QG_GU2_TYPE GLM53_IQ2_S
 #elif defined(KERNEL_qg_moe_gate_up2_iq2_xs)
@@ -1503,6 +1511,8 @@ void main() {
 #define QG_DOWN2_DOT_IQ4_NL 1
 #elif defined(KERNEL_qg_moe_down2_iq3_xxs)
 #define QG_DOWN2_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_down2_iq3_s)
+#define QG_DOWN2_TYPE GLM53_IQ3_S
 #elif defined(KERNEL_qg_moe_down2_iq2_s)
 #define QG_DOWN2_TYPE GLM53_IQ2_S
 #elif defined(KERNEL_qg_moe_down2_iq2_xs)
@@ -1623,6 +1633,8 @@ void main() {
 #define QG_DOWN_DOT_IQ4_NL 1
 #elif defined(KERNEL_qg_moe_down_iq3_xxs)
 #define QG_DOWN_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_moe_down_iq3_s)
+#define QG_DOWN_TYPE GLM53_IQ3_S
 #elif defined(KERNEL_qg_moe_down_iq2_s)
 #define QG_DOWN_TYPE GLM53_IQ2_S
 #elif defined(KERNEL_qg_moe_down_iq2_xs)

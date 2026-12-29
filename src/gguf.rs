@@ -42,6 +42,7 @@ pub enum GgmlType {
     Iq3Xxs = 18,
     Iq1S = 19,
     Iq4Nl = 20,
+    Iq3S = 21,
     Iq2S = 22,
     Iq4Xs = 23,
     /// Integer tables (DeepSeek V4's hash routing); decoded as exact f32.
@@ -72,6 +73,7 @@ impl GgmlType {
             18 => Self::Iq3Xxs,
             19 => Self::Iq1S,
             20 => Self::Iq4Nl,
+            21 => Self::Iq3S,
             22 => Self::Iq2S,
             23 => Self::Iq4Xs,
             26 => Self::I32,
@@ -104,6 +106,7 @@ impl GgmlType {
             | Self::Iq2Xxs
             | Self::Iq2Xs
             | Self::Iq3Xxs
+            | Self::Iq3S
             | Self::Iq1S
             | Self::Iq1M
             | Self::Iq2S
@@ -127,6 +130,7 @@ impl GgmlType {
             Self::Iq2Xxs => 66,
             Self::Iq2Xs => 74,
             Self::Iq3Xxs => 98,
+            Self::Iq3S => 110,
             Self::Iq1S => 50,
             Self::Iq1M => 56,
             Self::Mxfp4 => 17,
@@ -163,6 +167,7 @@ impl GgmlType {
             Self::Iq2Xxs => "IQ2_XXS",
             Self::Iq2Xs => "IQ2_XS",
             Self::Iq3Xxs => "IQ3_XXS",
+            Self::Iq3S => "IQ3_S",
             Self::Iq1S => "IQ1_S",
             Self::Iq1M => "IQ1_M",
             Self::I32 => "I32",
@@ -850,6 +855,7 @@ pub fn dequantize(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<()> {
             GgmlType::Iq2Xxs => dequant_iq2_xxs(blk, dst),
             GgmlType::Iq2Xs => dequant_iq2_xs(blk, dst),
             GgmlType::Iq3Xxs => dequant_iq3_xxs(blk, dst),
+            GgmlType::Iq3S => dequant_iq3_s(blk, dst),
             GgmlType::Iq1S => dequant_iq1_s(blk, dst),
             GgmlType::Iq1M => dequant_iq1_m(blk, dst),
             GgmlType::Mxfp4 => dequant_mxfp4(blk, dst),
@@ -969,6 +975,24 @@ fn dequant_iq3_xxs(b: &[u8], out: &mut [f32]) {
                 out[base + j] = db * f32::from(g1[j]) * s1;
                 out[base + j + 4] = db * f32::from(g2[j]) * s2;
             }
+        }
+    }
+}
+
+/// IQ3_S: f16 d, 64 bytes of 4-element grid index lows, 8 bytes of their
+/// ninth bits, 32 sign bytes, 4 scale bytes (a nibble per 32 values).
+fn dequant_iq3_s(b: &[u8], out: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let (qs, qh, signs, scales) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
+    for (i, group) in out.chunks_exact_mut(4).enumerate() {
+        let scale = (scales[i / 16] >> (4 * (i / 8 % 2))) & 0xf;
+        let dl = d * f32::from(1 + 2 * scale);
+        let index = usize::from(qs[i]) | (usize::from(qh[i / 8] >> (i % 8)) & 1) << 8;
+        let grid = crate::gguf_tables::IQ3S_GRID[index].to_le_bytes();
+        for (j, o) in group.iter_mut().enumerate() {
+            let sign =
+                if signs[i / 2] >> (4 * (i % 2) + j) & 1 != 0 { -1.0 } else { 1.0 };
+            *o = dl * f32::from(grid[j]) * sign;
         }
     }
 }

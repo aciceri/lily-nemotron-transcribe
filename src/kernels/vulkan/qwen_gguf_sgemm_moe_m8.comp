@@ -8,13 +8,15 @@
 //   64x128, `QSM8_BF16_MAT`): 8x8x8 BF16 -> F32 cooperative matrices for GPUs
 //   exposing `matrix8_bf16()`. Preserves full BF16 activation dynamic range
 //   natively (zero subnormal/overflow checks on X, raw BF16 loads, 256-entry
-//   byte-indexed LUTs for IQ4/MXFP4, <= 15,364 B shared memory for 64-row ->
-//   2 WGs/core), with a cold post-loop FP32 replay only when a quantized scale
-//   exceeds its upper bound.
+//   byte-indexed LUTs for IQ4/MXFP4, <= 15,364 B shared memory for 64-row and
+//   <= 14,340 B for 32-row -> 2 WGs/core), with a cold post-loop FP32 replay
+//   only when a quantized scale exceeds its upper bound. IQ3_S has no
+//   `*_bm8_64` form: its 512-entry grid would take a 64-row tile to 16,388 B,
+//   4 B over 16 KiB.
 // - FP16 fallback (`qg_sgemm_moe_{gate_up,down}_*_m8`, 32x128): 8x8x8 FP16 ->
 //   F32 cooperative matrices for GPUs exposing `matrix8_f16()` without
 //   `matrix8_bf16()` (zero BFloat16TypeKHR, Int8, or GroupNonUniformArithmetic
-//   SPIR-V capabilities; <= 13,320 B shared memory -> 2 WGs/core). Checks
+//   SPIR-V capabilities; <= 14,344 B shared memory -> 2 WGs/core). Checks
 //   integer-bit FP16 scale/activation bounds per K-step (`qsm8_step_oob[slot]`)
 //   and replays out-of-range K-steps in exact FP32 directly onto the running
 //   FP32 accumulator (`MatC8`). Because `MatC8` accumulates in FP32, in-range
@@ -48,7 +50,12 @@
     defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs_bm8) || \
     defined(KERNEL_qg_sgemm_moe_down_iq4_xs_bm8) || defined(KERNEL_qg_sgemm_moe_down_mxfp4_bm8) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs_bm8_64) || \
-    defined(KERNEL_qg_sgemm_moe_down_iq4_xs_bm8_64) || defined(KERNEL_qg_sgemm_moe_down_mxfp4_bm8_64)
+    defined(KERNEL_qg_sgemm_moe_down_iq4_xs_bm8_64) || defined(KERNEL_qg_sgemm_moe_down_mxfp4_bm8_64) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_m8) || defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_m8) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_bm8) || defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_bm8) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_bm8_64) || defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_bm8_64) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_s_m8) || defined(KERNEL_qg_sgemm_moe_down_iq3_s_m8) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_s_bm8) || defined(KERNEL_qg_sgemm_moe_down_iq3_s_bm8)
 #define GLM53_INKLING_TYPES
 #endif
 #include "common.glsl"
@@ -58,20 +65,24 @@
 #pragma use_vulkan_memory_model
 
 #if defined(KERNEL_qg_sgemm_moe_gate_up_iq4_nl_bm8_64) || defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs_bm8_64) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_bm8_64) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_q4_k_bm8_64) || defined(KERNEL_qg_sgemm_moe_gate_up_q5_k_bm8_64) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_q6_k_bm8_64) || defined(KERNEL_qg_sgemm_moe_gate_up_q8_0_bm8_64) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_bf16_bm8_64) || \
     defined(KERNEL_qg_sgemm_moe_down_iq4_nl_bm8_64) || defined(KERNEL_qg_sgemm_moe_down_iq4_xs_bm8_64) || \
+    defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_bm8_64) || \
     defined(KERNEL_qg_sgemm_moe_down_q4_k_bm8_64) || defined(KERNEL_qg_sgemm_moe_down_q5_k_bm8_64) || \
     defined(KERNEL_qg_sgemm_moe_down_q6_k_bm8_64) || defined(KERNEL_qg_sgemm_moe_down_q8_0_bm8_64) || \
     defined(KERNEL_qg_sgemm_moe_down_mxfp4_bm8_64) || defined(KERNEL_qg_sgemm_moe_down_bf16_bm8_64)
 #define QSM8_BF16_MAT 1
 #define QSM8_M64 1
 #elif defined(KERNEL_qg_sgemm_moe_gate_up_iq4_nl_bm8) || defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs_bm8) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_bm8) || defined(KERNEL_qg_sgemm_moe_gate_up_iq3_s_bm8) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_q4_k_bm8) || defined(KERNEL_qg_sgemm_moe_gate_up_q5_k_bm8) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_q6_k_bm8) || defined(KERNEL_qg_sgemm_moe_gate_up_q8_0_bm8) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_bf16_bm8) || \
     defined(KERNEL_qg_sgemm_moe_down_iq4_nl_bm8) || defined(KERNEL_qg_sgemm_moe_down_iq4_xs_bm8) || \
+    defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_bm8) || defined(KERNEL_qg_sgemm_moe_down_iq3_s_bm8) || \
     defined(KERNEL_qg_sgemm_moe_down_q4_k_bm8) || defined(KERNEL_qg_sgemm_moe_down_q5_k_bm8) || \
     defined(KERNEL_qg_sgemm_moe_down_q6_k_bm8) || defined(KERNEL_qg_sgemm_moe_down_q8_0_bm8) || \
     defined(KERNEL_qg_sgemm_moe_down_mxfp4_bm8) || defined(KERNEL_qg_sgemm_moe_down_bf16_bm8)
@@ -87,6 +98,15 @@
     defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs_bm8_64)
 #define QSM8_IQ4_XS 1
 #define QSM8_GLM53_TYPE GLM53_IQ4_XS
+#define QSM8_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_m8) || defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_bm8) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs_bm8_64)
+#define QSM8_IQ3_XXS 1
+#define QSM8_GLM53_TYPE GLM53_IQ3_XXS
+#define QSM8_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq3_s_m8) || defined(KERNEL_qg_sgemm_moe_gate_up_iq3_s_bm8)
+#define QSM8_IQ3_S 1
+#define QSM8_GLM53_TYPE GLM53_IQ3_S
 #define QSM8_GATE_UP 1
 #elif defined(KERNEL_qg_sgemm_moe_gate_up_q4_k_m8) || defined(KERNEL_qg_sgemm_moe_gate_up_q4_k_bm8) || \
     defined(KERNEL_qg_sgemm_moe_gate_up_q4_k_bm8_64)
@@ -121,6 +141,13 @@
     defined(KERNEL_qg_sgemm_moe_down_iq4_xs_bm8_64)
 #define QSM8_IQ4_XS 1
 #define QSM8_GLM53_TYPE GLM53_IQ4_XS
+#elif defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_m8) || defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_bm8) || \
+    defined(KERNEL_qg_sgemm_moe_down_iq3_xxs_bm8_64)
+#define QSM8_IQ3_XXS 1
+#define QSM8_GLM53_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_sgemm_moe_down_iq3_s_m8) || defined(KERNEL_qg_sgemm_moe_down_iq3_s_bm8)
+#define QSM8_IQ3_S 1
+#define QSM8_GLM53_TYPE GLM53_IQ3_S
 #elif defined(KERNEL_qg_sgemm_moe_down_q4_k_m8) || defined(KERNEL_qg_sgemm_moe_down_q4_k_bm8) || \
     defined(KERNEL_qg_sgemm_moe_down_q4_k_bm8_64)
 #define QSM8_Q4_K 1
@@ -165,7 +192,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Qsm
 
 // 32 elements = 64 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR.
 // Shared memory: <= 15,364 B (64-row BF16), <= 13,316 B (32-row BF16),
-// <= 13,320 B (32-row FP16) -- all <= 16 KiB -> 2 WGs/core.
+// <= 13,320 B (32-row FP16), and for the 2 KiB IQ3_S grid 14,340 B (32-row
+// BF16) and 14,344 B (32-row FP16) -- all <= 16 KiB -> 2 WGs/core.
 #define QSM8_STRIDE 32u
 #ifdef QSM8_M64
 #define QSM8_TM 64u
@@ -211,8 +239,33 @@ void qsm8_init_lut() {
     const uint li = gl_LocalInvocationIndex;
     qsm8_lut[li] = u16vec2(qsm8_e2m1_h(li & 15u), qsm8_e2m1_h(li >> 4u));
 }
+#elif defined(QSM8_IQ3_XXS)
+shared uint qsm8_iq3_lut[256];
+void qsm8_init_lut() {
+    qsm8_iq3_lut[gl_LocalInvocationIndex] = glm53_iq3xxs_grid[gl_LocalInvocationIndex];
+}
+#elif defined(QSM8_IQ3_S)
+shared uint qsm8_iq3_lut[512];
+void qsm8_init_lut() {
+    const uint li = gl_LocalInvocationIndex;
+    qsm8_iq3_lut[li] = glm53_iq3s_grid[li];
+    qsm8_iq3_lut[256u + li] = glm53_iq3s_grid[256u + li];
+}
 #else
 void qsm8_init_lut() {}
+#endif
+
+#if defined(QSM8_IQ3_XXS) || defined(QSM8_IQ3_S)
+vec4 qsm8_iq3_u8x4(uint g, uint s4, vec4 dv) {
+    const vec4 m = vec4(
+        float(g & 0xffu),
+        float((g >> 8u) & 0xffu),
+        float((g >> 16u) & 0xffu),
+        float(g >> 24u)
+    );
+    const uvec4 sb = (uvec4(s4) << uvec4(31u, 30u, 29u, 28u)) & uvec4(0x80000000u);
+    return uintBitsToFloat(floatBitsToUint(dv * m) ^ sb);
+}
 #endif
 
 void qsm8_store_out(uint64_t addr, float val) {
@@ -293,6 +346,45 @@ bool qsm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         qsm8_store_w4(dst + 4u * g, dv * vec4(uint16BitsToFloat16(raw)));
     }
     return (floatBitsToUint(dl) & 0x7fffffffu) > 0x43ff8000u;
+#elif defined(QSM8_IQ3_XXS)
+    const uint t = k0 >> 5u;
+    const uint64_t b = row + uint64_t(t >> 3u) * 98u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint aux = pack32(Qsm8U16x2(b + 66u + 4u * ib).v[0]);
+    const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+    const vec4 dv = vec4(db);
+    const u16vec2 pairs = Qsm8U16x2(b + 2u + 8u * ib + 4u * kh).v[0];
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint l = 2u * kh + h;
+        const uint s7 = (aux >> (7u * l)) & 0x7fu;
+        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
+        const uint pair = uint(pairs[h]);
+        qsm8_store_w4(dst + 8u * h, qsm8_iq3_u8x4(qsm8_iq3_lut[pair & 0xffu], signs, dv));
+        qsm8_store_w4(dst + 8u * h + 4u, qsm8_iq3_u8x4(qsm8_iq3_lut[pair >> 8u], signs >> 4u, dv));
+    }
+    return (floatBitsToUint(db) & 0x7fffffffu) > 0x44800000u;
+#elif defined(QSM8_IQ3_S)
+    const uint t = k0 >> 5u;
+    const uint64_t b = row + uint64_t(t >> 3u) * 110u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint scw = uint(U16(b + 106u).v[ib >> 2u]);
+    const float dl = d * float(1u + 2u * ((scw >> (4u * (ib & 3u))) & 0xfu));
+    const vec4 dv = vec4(dl);
+    const uint qhb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
+    const uint sg = uint(U16(b + 74u).v[2u * ib + kh]);
+    const u16vec2 pairs = Qsm8U16x2(b + 2u + 8u * ib + 4u * kh).v[0];
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint l = 2u * kh + h;
+        const uint signs = (sg >> (8u * h)) & 0xffu;
+        const uint pair = uint(pairs[h]);
+        const uint i1 = (pair & 0xffu) | (((qhb >> (2u * l)) & 1u) << 8u);
+        const uint i2 = (pair >> 8u) | (((qhb >> (2u * l + 1u)) & 1u) << 8u);
+        qsm8_store_w4(dst + 8u * h, qsm8_iq3_u8x4(qsm8_iq3_lut[i1], signs, dv));
+        qsm8_store_w4(dst + 8u * h + 4u, qsm8_iq3_u8x4(qsm8_iq3_lut[i2], signs >> 4u, dv));
+    }
+    return (floatBitsToUint(dl) & 0x7fffffffu) > 0x45000000u;
 #elif defined(QSM8_Q8_0)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 34u;
     const uint dbits = uint(U16(b).v[0]);
@@ -456,6 +548,45 @@ bool qsm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         qsm8_store_w4(dst + 4u * g, dh * uint16BitsToFloat16(raw));
     }
     return qsm8_f32_oob_range(dl, 0x43ff8000u, 0x33800000u);
+#elif defined(QSM8_IQ3_XXS)
+    const uint t = k0 >> 5u;
+    const uint64_t b = row + uint64_t(t >> 3u) * 98u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint aux = pack32(Qsm8U16x2(b + 66u + 4u * ib).v[0]);
+    const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+    const vec4 dv = vec4(db);
+    const u16vec2 pairs = Qsm8U16x2(b + 2u + 8u * ib + 4u * kh).v[0];
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint l = 2u * kh + h;
+        const uint s7 = (aux >> (7u * l)) & 0x7fu;
+        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
+        const uint pair = uint(pairs[h]);
+        qsm8_store_w4(dst + 8u * h, f16vec4(qsm8_iq3_u8x4(qsm8_iq3_lut[pair & 0xffu], signs, dv)));
+        qsm8_store_w4(dst + 8u * h + 4u, f16vec4(qsm8_iq3_u8x4(qsm8_iq3_lut[pair >> 8u], signs >> 4u, dv)));
+    }
+    return qsm8_f32_oob_range(db, 0x44800000u, 0x33800000u);
+#elif defined(QSM8_IQ3_S)
+    const uint t = k0 >> 5u;
+    const uint64_t b = row + uint64_t(t >> 3u) * 110u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint scw = uint(U16(b + 106u).v[ib >> 2u]);
+    const float dl = d * float(1u + 2u * ((scw >> (4u * (ib & 3u))) & 0xfu));
+    const vec4 dv = vec4(dl);
+    const uint qhb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
+    const uint sg = uint(U16(b + 74u).v[2u * ib + kh]);
+    const u16vec2 pairs = Qsm8U16x2(b + 2u + 8u * ib + 4u * kh).v[0];
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint l = 2u * kh + h;
+        const uint signs = (sg >> (8u * h)) & 0xffu;
+        const uint pair = uint(pairs[h]);
+        const uint i1 = (pair & 0xffu) | (((qhb >> (2u * l)) & 1u) << 8u);
+        const uint i2 = (pair >> 8u) | (((qhb >> (2u * l + 1u)) & 1u) << 8u);
+        qsm8_store_w4(dst + 8u * h, f16vec4(qsm8_iq3_u8x4(qsm8_iq3_lut[i1], signs, dv)));
+        qsm8_store_w4(dst + 8u * h + 4u, f16vec4(qsm8_iq3_u8x4(qsm8_iq3_lut[i2], signs >> 4u, dv)));
+    }
+    return qsm8_f32_oob_range(dl, 0x45000000u, 0x33800000u);
 #elif defined(QSM8_Q8_0)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 34u;
     const uint dbits = uint(U16(b).v[0]);

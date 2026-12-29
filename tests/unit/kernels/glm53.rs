@@ -66,6 +66,7 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
             | GgmlType::Q2_0
             | GgmlType::Iq2Xs
             | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
             | GgmlType::Iq1S
             | GgmlType::Iq4Xs
             | GgmlType::Q4_0

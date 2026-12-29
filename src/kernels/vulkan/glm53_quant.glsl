@@ -49,6 +49,7 @@ float glm53_precise_mul(float a, float b) {
 #define GLM53_IQ3_XXS 18u
 #define GLM53_IQ1_S 19u
 #define GLM53_IQ4_NL 20u
+#define GLM53_IQ3_S 21u
 #define GLM53_IQ2_S 22u
 #define GLM53_IQ4_XS 23u
 #define GLM53_IQ1_M 29u
@@ -155,6 +156,7 @@ void glm53_decode_q2_k(uint64_t row, uint t, out float w[32]) {
 #define GLM53_LUT_IQ1S_GRID_P    37888u  // 1024 x u32  (4096 B)
 #define GLM53_LUT_IQ2S_GRID_P    41984u  // 512 x u32   (2048 B)
 #define GLM53_LUT_IQ2XS_GRID_P   44032u  // 256 x u32   (1024 B)
+#define GLM53_LUT_IQ3S_GRID      45056u  // 512 x u32   (2048 B)
 
 #define glm53_iq2xxs_grid    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XXS_GRID).v)
 #define glm53_iq2xxs_grid_h  (RO_U32x4(lily_iq_luts() + GLM53_LUT_IQ2XXS_GRID_H).v)
@@ -166,6 +168,7 @@ void glm53_decode_q2_k(uint64_t row, uint t, out float w[32]) {
 #define glm53_iq1s_grid_p    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ1S_GRID_P).v)
 #define glm53_iq2s_grid_p    (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2S_GRID_P).v)
 #define glm53_iq2xs_grid_p   (RO_U32(lily_iq_luts() + GLM53_LUT_IQ2XS_GRID_P).v)
+#define glm53_iq3s_grid      (RO_U32(lily_iq_luts() + GLM53_LUT_IQ3S_GRID).v)
 
 // --- IQ2_XXS: f16 d, then per 32 values two words: four grid indices and
 // four 7-bit sign indices plus a 4-bit scale (66-byte blocks, 2-byte
@@ -520,6 +523,33 @@ void glm53_decode_iq3_xxs(uint64_t row, uint t, out float w[32]) {
     }
 }
 
+// --- IQ3_S: f16 d, 64 bytes of 4-element grid index lows, 8 bytes of their
+// ninth bits, 32 sign bytes, 4 scale bytes (110-byte blocks, 2-byte aligned). ---
+void glm53_decode_iq3_s(uint64_t row, uint t, out float w[32]) {
+    const uint64_t b = row + uint64_t(t >> 3u) * 110u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint scw = uint(U16(b + 106u).v[ib >> 2u]);
+    const uint scale = (scw >> (4u * (ib & 3u))) & 0xfu;
+    const float dl = d * float(1u + 2u * scale);
+    const uint qhb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
+    const uint sg = uint(U16(b + 74u).v[2u * ib]) | (uint(U16(b + 74u).v[2u * ib + 1u]) << 16u);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint signs = (sg >> (8u * l)) & 0xffu;
+        const uint pair = uint(U16(b + 2u).v[4u * ib + l]);
+        const uint i1 = (pair & 0xffu) | (((qhb >> (2u * l)) & 1u) << 8u);
+        const uint i2 = (pair >> 8u) | (((qhb >> (2u * l + 1u)) & 1u) << 8u);
+        const uint g1 = glm53_iq3s_grid[i1];
+        const uint g2 = glm53_iq3s_grid[i2];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            const float v1 = dl * float((g1 >> (8u * k)) & 0xffu);
+            const float v2 = dl * float((g2 >> (8u * k)) & 0xffu);
+            w[8u * l + k] = ((signs >> k) & 1u) != 0u ? -v1 : v1;
+            w[8u * l + k + 4u] = ((signs >> (k + 4u)) & 1u) != 0u ? -v2 : v2;
+        }
+    }
+}
+
 // --- IQ1_S: f16 d, 32 low grid bytes, 8 u16 high+scale+delta words (50-byte blocks). ---
 void glm53_decode_iq1_s(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 50u;
@@ -671,6 +701,7 @@ void glm53_decode(uint ty, uint64_t row, uint t, out float w[32]) {
     else if (ty == GLM53_Q2_0) glm53_decode_q2_0(row, t, w);
     else if (ty == GLM53_IQ2_XS) glm53_decode_iq2_xs(row, t, w);
     else if (ty == GLM53_IQ3_XXS) glm53_decode_iq3_xxs(row, t, w);
+    else if (ty == GLM53_IQ3_S) glm53_decode_iq3_s(row, t, w);
     else if (ty == GLM53_IQ1_S) glm53_decode_iq1_s(row, t, w);
     else if (ty == GLM53_IQ1_M) glm53_decode_iq1_m(row, t, w);
     else if (ty == GLM53_IQ4_XS) glm53_decode_iq4_xs(row, t, w);

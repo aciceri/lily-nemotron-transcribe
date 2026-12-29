@@ -113,7 +113,7 @@ const PUSH_BYTES: u32 = (PUSH_HEADER + 8 * MAX_BUFFER_BINDINGS) as u32;
 
 /// Total size of the static IQ lookup-table buffer uploaded once per device
 /// (`glm53_quant.glsl`, `GLM53_LUT_*` offsets).
-const IQ_LUTS_BYTES: usize = 45_056;
+const IQ_LUTS_BYTES: usize = 47_104;
 
 /// Static read-only GPU buffer holding ggml's IQ lookup tables, owned by
 /// [`Dev`] and passed to shaders via specialization constants 3 and 4
@@ -281,6 +281,11 @@ fn build_iq_luts() -> Vec<u8> {
     debug_assert_eq!(out.len(), 44032);
     // 44032..45056: packed 2-bit IQ2_XS grid (256 x u32).
     push_iq2_packed(&mut out, &crate::gguf_tables::IQ2XS_GRID);
+    debug_assert_eq!(out.len(), 45056);
+    // 45056..47104: IQ3_S grid (512 x u32).
+    for &entry in &crate::gguf_tables::IQ3S_GRID {
+        out.extend_from_slice(&entry.to_le_bytes());
+    }
     debug_assert_eq!(out.len(), IQ_LUTS_BYTES);
     out
 }

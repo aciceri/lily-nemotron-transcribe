@@ -462,6 +462,51 @@ fn inkling2_quant_types_row_bytes_and_values() {
     assert_eq!(out[8], 6.0);
 }
 
+/// One IQ3_S block with every output worked out by hand from ggml's layout:
+/// `d`, 64 low index bytes, 8 bytes of ninth index bits, 32 sign bytes, and 4
+/// scale bytes (a nibble per 32 values). A weight is `d * (1 + 2 * scale) * grid`.
+#[test]
+fn iq3_s_dequant_matches_hand_computed_block() {
+    assert_eq!(GgmlType::from_id(21).unwrap(), GgmlType::Iq3S);
+    assert_eq!(GgmlType::Iq3S.row_bytes(256).unwrap(), 110);
+    assert_eq!(GgmlType::Iq3S.row_bytes(2304).unwrap(), 990);
+
+    let mut blk = [0u8; 110];
+    blk[0..2].copy_from_slice(&half::f16::from_f32(0.5).to_bits().to_le_bytes());
+    // Values 0..4: index 37, grid [9, 9, 3, 1].
+    blk[2] = 37;
+    // Values 4..8: low byte 37 and the ninth bit, index 293, grid [3, 11, 1, 7].
+    blk[3] = 37;
+    blk[66] = 0b10;
+    // Values 32..36: low byte 90 and the ninth bit, index 346, grid [11, 7, 15, 7].
+    blk[2 + 8] = 90;
+    blk[66 + 1] = 0b1;
+    // Values 252..256: low byte 254 and the ninth bit, index 510, grid [3, 7, 13, 15].
+    blk[2 + 63] = 254;
+    blk[66 + 7] = 0x80;
+    // Values 1, 6, 35 and 255 are negative.
+    blk[74] = (1 << 1) | (1 << 6);
+    blk[74 + 4] = 1 << 3;
+    blk[74 + 31] = 1 << 7;
+    // Values 0..32: scale 2, 0.5 * 5 = 2.5. Values 32..64: scale 3, 0.5 * 7 = 3.5.
+    blk[106] = 0x32;
+    // Values 224..256: scale 1, 0.5 * 3 = 1.5.
+    blk[106 + 3] = 0x10;
+
+    // Index 0 is grid [1, 1, 1, 1], so the other values are the bare scales.
+    let mut want = [0.5f32; 256];
+    want[0..32].fill(2.5);
+    want[32..64].fill(3.5);
+    want[224..256].fill(1.5);
+    want[0..8].copy_from_slice(&[22.5, -22.5, 7.5, 2.5, 7.5, 27.5, -2.5, 17.5]);
+    want[32..36].copy_from_slice(&[38.5, 24.5, 52.5, -24.5]);
+    want[252..256].copy_from_slice(&[4.5, 10.5, 19.5, -22.5]);
+
+    let mut out = [0.0f32; 256];
+    dequantize(GgmlType::Iq3S, &blk, &mut out).unwrap();
+    assert_eq!(out, want);
+}
+
 #[test]
 fn q5_1_and_iq1_m_dequant_and_row_bytes() {
     assert_eq!(GgmlType::from_id(7).unwrap(), GgmlType::Q5_1);

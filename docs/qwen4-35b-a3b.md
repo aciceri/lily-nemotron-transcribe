@@ -253,6 +253,9 @@ llama.cpp `qwen4exp` conventions handled by `src/qwen4exp/gguf.rs`:
   (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, or `BF16`) stays off the GPU and is
   dequantized on demand for host-known prompt/decode tokens, while the draft
   head keeps only its narrow vocabulary rows resident.
+- **`IQ3_S` routed experts**: `ffn_{gate,up,down}_exps.weight` also load as
+  `IQ3_S`, for routed experts only. Matrix-unit GPUs run them on the ungrouped
+  expert kernels, since the grouped prefill GEMMs have no `IQ3_S` form.
 - **Metadata**: `qwen4exp.vocab_size` and `qwen4exp.ple.row_count` are optional
   and inferred from `tokenizer.ggml.tokens.len()` and `ple.head_offsets` +
   `ple.head_vocab_sizes` when absent; `ffn_gate_inp_shexp.weight` is accepted as
