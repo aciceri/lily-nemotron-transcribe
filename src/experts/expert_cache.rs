@@ -569,7 +569,7 @@ impl DirectLane {
             ],
             Self::ONE,
         )?;
-        pass.host_read_barrier()
+        pass.publish()
     }
 
     fn encode_wait(&self, pass: &ComputePass<'_>, seq: u64) -> Result<()> {

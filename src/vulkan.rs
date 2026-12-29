@@ -4089,6 +4089,8 @@ impl Pool {
                     pool,
                     cmds: Vec::new(),
                     used: 0,
+                    events: Vec::new(),
+                    events_used: 0,
                     arena: Arena::default(),
                 }
             }
@@ -4105,17 +4107,23 @@ impl Pool {
     fn clean(&self) {
         let used = std::mem::take(&mut *self.used.borrow_mut());
         for mut inner in used {
-            // SAFETY: the pass that used the pool's command buffers completed
-            // (or never submitted them).
-            if unsafe {
+            // SAFETY: the pass that used the pool's command buffers and events
+            // completed (or never submitted them).
+            let pool_ok = unsafe {
                 inner
                     .dev
                     .device
                     .reset_command_pool(inner.pool, vk::CommandPoolResetFlags::empty())
             }
-            .is_ok()
-            {
+            .is_ok();
+            let events_ok = pool_ok
+                && inner.events[..inner.events_used].iter().all(|&ev| {
+                    // SAFETY: the pass completed, so no queue command uses `ev`.
+                    unsafe { inner.dev.device.reset_event(ev) }.is_ok()
+                });
+            if events_ok {
                 inner.used = 0;
+                inner.events_used = 0;
                 inner.arena.reset();
                 self.free.borrow_mut().push(inner);
             }
@@ -4129,10 +4137,28 @@ struct SlotInner {
     /// Every command buffer of the pool; the first `used` are this pass's.
     cmds: Vec<vk::CommandBuffer>,
     used: usize,
+    /// Events signalled by [`ComputePass::publish`] in this pass; the first
+    /// `events_used` are in use and reset on the host once the pass finishes.
+    events: Vec<vk::Event>,
+    events_used: usize,
     arena: Arena,
 }
 
 impl SlotInner {
+    /// Returns a fresh unsignaled event owned by this command slot.
+    fn next_event(&mut self) -> Result<vk::Event> {
+        if self.events_used == self.events.len() {
+            // SAFETY: a valid device; Vulkan creates events unsignaled.
+            let event = unsafe {
+                self.dev.device.create_event(&vk::EventCreateInfo::default(), None)
+            }?;
+            self.events.push(event);
+        }
+        let event = self.events[self.events_used];
+        self.events_used += 1;
+        Ok(event)
+    }
+
     /// A command buffer in the recording state.
     fn begin(&mut self) -> Result<vk::CommandBuffer> {
         if self.used == self.cmds.len() {
@@ -4168,7 +4194,12 @@ impl Drop for SlotInner {
         }
         // SAFETY: dropped with its pool (or after a fault, when nothing is
         // submitted any more).
-        unsafe { self.dev.device.destroy_command_pool(self.pool, None) };
+        unsafe {
+            for &ev in &self.events {
+                self.dev.device.destroy_event(ev, None);
+            }
+            self.dev.device.destroy_command_pool(self.pool, None);
+        }
     }
 }
 
@@ -5084,27 +5115,45 @@ impl<'a> ComputePass<'a> {
         Ok(())
     }
 
-    /// Makes all prior dispatches' writes visible to the host while the
-    /// command buffer still runs.
-    pub fn host_read_barrier(&self) -> Result<()> {
+    /// Makes all prior dispatches' writes visible to the host while the pass
+    /// still runs, and orders them before subsequent compute dispatches.
+    ///
+    /// A plain `COMPUTE_SHADER -> HOST` memory barrier does not flush GPU
+    /// caches mid-command-buffer on Borealis (G16G), where the host otherwise
+    /// sees the stores only when the command buffer ends. Signalling a fresh
+    /// Vulkan 1.0 event after the barrier flushes the stream at once; each
+    /// event belongs to this pass's command slot and is reset on the host once
+    /// the pass completes.
+    pub fn publish(&self) -> Result<()> {
         let open = self.open.borrow();
-        if let Some(seg) = open.as_ref() {
-            let barriers = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            // SAFETY: the command buffer is recording.
-            unsafe {
-                self.ctx.dev.device.cmd_pipeline_barrier(
-                    seg.cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST
-                        | vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &barriers,
-                    &[],
-                    &[],
-                )
-            };
+        let Some(seg) = open.as_ref() else {
+            return Ok(());
+        };
+        let event = self.slot.borrow_mut().get().next_event()?;
+        let barriers = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::HOST_READ
+                    | vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE,
+            )];
+        // SAFETY: `seg.cmd` is recording, and `event` is unsignaled and owned
+        // by this pass's command slot for the lifetime of the submission.
+        unsafe {
+            self.ctx.dev.device.cmd_pipeline_barrier(
+                seg.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barriers,
+                &[],
+                &[],
+            );
+            self.ctx.dev.device.cmd_set_event(
+                seg.cmd,
+                event,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+            );
         }
         Ok(())
     }
