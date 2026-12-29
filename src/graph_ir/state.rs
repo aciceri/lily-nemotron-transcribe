@@ -468,6 +468,25 @@ pub(crate) struct UnifiedState {
     fixed_bytes: usize,
 }
 
+/// Target step in rows once the KV cache reaches 16K rows (`MAX_KV_GROW_STEP`).
+/// Below 16K capacity doubles; between 16K and 64K it steps by 16K; above 64K
+/// it grows by 25% so incremental growth stays O(N) instead of O(N^2) at very
+/// long contexts while avoiding doubling all the way from 64K to 128K in one
+/// jump on 16 GB machines.
+pub(crate) const MAX_KV_GROW_STEP: usize = 16_384;
+
+/// Next KV cache capacity when growing from `cur` to hold at least `tokens`
+/// rows (bounded by `max_seq`). Shared between [`UnifiedState::ensure_capacity`]
+/// and [`crate::experts::expert_cache::planned_kv_growth_bytes`].
+pub(crate) fn next_kv_capacity(cur: usize, tokens: usize, max_seq: usize) -> usize {
+    if tokens <= cur {
+        return cur;
+    }
+    let step = cur.min(MAX_KV_GROW_STEP.max(cur / 4));
+    let grown = cur.saturating_add(step);
+    tokens.max(grown).min(max_seq)
+}
+
 impl UnifiedState {
     /// Validates `plans` and allocates all live layer slots at `capacity`
     /// (clamped to at least `1` token, up to `max_seq`). Defaults
@@ -765,9 +784,9 @@ impl UnifiedState {
         Ok(self.swap_gdn_alt(idx))
     }
 
-    /// Grows all capacity-bearing slots (doubling up to `max_seq`) so at least
-    /// `tokens` positions fit, copying the live prefix in a single batched GPU
-    /// blit before committing the replacement buffers.
+    /// Grows all capacity-bearing slots so at least `tokens` positions fit,
+    /// replacing one layer's `(K, V)` pair at a time so peak memory stays
+    /// bounded by one replacement pair instead of doubling every layer at once.
     pub(crate) fn ensure_capacity(
         &mut self,
         ctx: &MetalContext,
@@ -781,82 +800,47 @@ impl UnifiedState {
             "requested KV capacity {tokens} exceeds max_seq {}",
             self.max_seq
         );
-        let new_cap = tokens.max(self.capacity.saturating_mul(2)).min(self.max_seq);
+        let new_cap = next_kv_capacity(self.capacity, tokens, self.max_seq);
         let pos = self.pos;
 
-        let mut pending: Vec<(usize, GrownSlot)> = Vec::new();
-        for (idx, slot) in self.slots.iter().enumerate() {
+        for slot in &mut self.slots {
             match slot {
-                LayerStateSlot::LinearKv { kv_heads, head_dim, format, .. } => {
-                    pending.push((
-                        idx,
-                        GrownSlot::LinearKv {
-                            k: KvCache::zeros(
-                                ctx, *format, *kv_heads, new_cap, *head_dim,
-                            )?,
-                            v: KvCache::zeros(
-                                ctx, *format, *kv_heads, new_cap, *head_dim,
-                            )?,
-                        },
-                    ));
+                LayerStateSlot::LinearKv { k, v, kv_heads, head_dim, format } => {
+                    if k.values.shape()[1] < new_cap || v.values.shape()[1] < new_cap {
+                        let nk = KvCache::zeros(
+                            ctx, *format, *kv_heads, new_cap, *head_dim,
+                        )?;
+                        let nv = KvCache::zeros(
+                            ctx, *format, *kv_heads, new_cap, *head_dim,
+                        )?;
+                        if pos > 0 {
+                            let mut copies = Vec::new();
+                            push_kv_prefix_copies(k, &nk, pos, &mut copies)?;
+                            push_kv_prefix_copies(v, &nv, pos, &mut copies)?;
+                            ctx.blit_copy(&copies)?;
+                        }
+                        *k = nk;
+                        *v = nv;
+                    }
                 }
-                LayerStateSlot::RowMajorKv { k_dim, v_dim, dtype, .. } => {
-                    pending.push((
-                        idx,
-                        GrownSlot::RowMajorKv {
-                            k: Tensor::zeros(ctx, &[new_cap, *k_dim], *dtype)?,
-                            v: Tensor::zeros(ctx, &[new_cap, *v_dim], *dtype)?,
-                        },
-                    ));
+                LayerStateSlot::RowMajorKv { k, v, k_dim, v_dim, dtype } => {
+                    if k.shape()[0] < new_cap || v.shape()[0] < new_cap {
+                        let nk = Tensor::zeros(ctx, &[new_cap, *k_dim], *dtype)?;
+                        let nv = Tensor::zeros(ctx, &[new_cap, *v_dim], *dtype)?;
+                        if pos > 0 {
+                            let mut copies = Vec::new();
+                            push_row_prefix_copy(k, &nk, pos, &mut copies)?;
+                            push_row_prefix_copy(v, &nv, pos, &mut copies)?;
+                            ctx.blit_copy(&copies)?;
+                        }
+                        *k = nk;
+                        *v = nv;
+                    }
                 }
                 LayerStateSlot::RowMajorRingKv { .. }
                 | LayerStateSlot::SharedKv { .. }
                 | LayerStateSlot::Gdn { .. }
                 | LayerStateSlot::AuxTensor { .. } => {}
-            }
-        }
-
-        if pos > 0 && !pending.is_empty() {
-            let mut copies: Vec<BlitCopy<'_>> = Vec::new();
-            for (idx, grown) in &pending {
-                match (&self.slots[*idx], grown) {
-                    (
-                        LayerStateSlot::LinearKv { k: ok, v: ov, .. },
-                        GrownSlot::LinearKv { k: nk, v: nv },
-                    ) => {
-                        push_kv_prefix_copies(ok, nk, pos, &mut copies)?;
-                        push_kv_prefix_copies(ov, nv, pos, &mut copies)?;
-                    }
-                    (
-                        LayerStateSlot::RowMajorKv { k: ok, v: ov, .. },
-                        GrownSlot::RowMajorKv { k: nk, v: nv },
-                    ) => {
-                        push_row_prefix_copy(ok, nk, pos, &mut copies)?;
-                        push_row_prefix_copy(ov, nv, pos, &mut copies)?;
-                    }
-                    _ => unreachable!("pending grown slot matches source slot"),
-                }
-            }
-            ctx.blit_copy(&copies)?;
-        }
-
-        for (idx, grown) in pending {
-            match (&mut self.slots[idx], grown) {
-                (
-                    LayerStateSlot::LinearKv { k, v, .. },
-                    GrownSlot::LinearKv { k: nk, v: nv },
-                ) => {
-                    *k = nk;
-                    *v = nv;
-                }
-                (
-                    LayerStateSlot::RowMajorKv { k, v, .. },
-                    GrownSlot::RowMajorKv { k: nk, v: nv },
-                ) => {
-                    *k = nk;
-                    *v = nv;
-                }
-                _ => unreachable!("pending grown slot matches source slot"),
             }
         }
         self.capacity = new_cap;
@@ -1690,13 +1674,6 @@ impl DecodeStateApi for UnifiedState {
     fn live_layout(&self) -> Result<Vec<Segment>> {
         self.live_layout()
     }
-}
-
-/// Newly allocated replacement tensors staged during
-/// [`UnifiedState::ensure_capacity`].
-enum GrownSlot {
-    LinearKv { k: KvCache, v: KvCache },
-    RowMajorKv { k: Tensor, v: Tensor },
 }
 
 fn gdn_has_conv_bf16(head_dim: usize, conv_kernel: usize) -> bool {

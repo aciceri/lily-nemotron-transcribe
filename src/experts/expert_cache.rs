@@ -358,8 +358,8 @@ pub(crate) fn has_active_borrow() -> bool {
 /// paged/unified KV state from `cur_cap` (bounded by `max_seq`) to fit `tokens`
 /// rows.
 ///
-/// Mirrors `UnifiedState::ensure_capacity`'s doubling rule
-/// (`tokens.max(cur_cap * 2).min(max_seq)`) and adds constant non-scaling
+/// Mirrors [`crate::graph_ir::state::next_kv_capacity`] (doubling below 16K,
+/// +16K up to 64K, +25% above, capped at `max_seq`) and adds constant non-scaling
 /// state bytes (`fixed_bytes`, such as SWA rings and auxiliary tensors) once
 /// rather than multiplying them by the capacity ratio.
 pub(crate) fn planned_kv_growth_bytes(
@@ -369,7 +369,7 @@ pub(crate) fn planned_kv_growth_bytes(
     bytes_per_token: usize,
     tokens: usize,
 ) -> (usize, u64) {
-    let new_cap = tokens.max(cur_cap.saturating_mul(2)).min(max_seq);
+    let new_cap = crate::graph_ir::state::next_kv_capacity(cur_cap, tokens, max_seq);
     let bytes =
         fixed_bytes.saturating_add(new_cap.saturating_mul(bytes_per_token)) as u64;
     (new_cap, bytes)

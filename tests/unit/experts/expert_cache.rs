@@ -768,6 +768,18 @@ fn gemma4_planned_state_kv_bytes_adds_fixed_swa_rings_once() {
         planned_kv_growth_bytes(700, 1024, fixed_swa, per_tok, 900);
     assert_eq!(clamped_cap, 1024);
     assert_eq!(clamped_bytes, (fixed_swa + 1024 * per_tok) as u64);
+
+    // Between 16K and 64K growth steps by 16K; above 64K it scales by 25%,
+    // matching UnifiedState::ensure_capacity so borrow accounting stays exact.
+    let (stepped_cap, stepped_bytes) =
+        planned_kv_growth_bytes(32_768, 262_144, fixed_swa, per_tok, 32_769);
+    assert_eq!(stepped_cap, 49_152);
+    assert_eq!(stepped_bytes, (fixed_swa + 49_152 * per_tok) as u64);
+
+    let (scaled_cap, scaled_bytes) =
+        planned_kv_growth_bytes(131_072, 262_144, fixed_swa, per_tok, 131_073);
+    assert_eq!(scaled_cap, 163_840);
+    assert_eq!(scaled_bytes, (fixed_swa + 163_840 * per_tok) as u64);
 }
 
 #[test]
