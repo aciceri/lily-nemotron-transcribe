@@ -1,0 +1,480 @@
+#version 460
+// 8x8x8 FP16 -> F32 cooperative-matrix prefill GEMMs for the two Inkling 2
+// Mini weight types `sgemm_m8.comp` has no kernel for: dense IQ4_XS
+// projections and grouped IQ3_XXS experts. Buffers, parameters, tiles and
+// numerics are those of `sgemm_m8.comp`, so the dispatchers differ in the
+// kernel name only.
+//
+// Operands are staged as FP16 in shared memory and summed in FP32. Only an
+// operand outside the FP16 range (or NaN/Inf) can go wrong, so the decoders
+// test each block scale and the X loads test their bits; a flagged tile is
+// computed again in FP32 after the K loop.
+//
+// Dense (`I2G_DENSE`), software-pipelined over two buffers with one barrier a
+// K step:
+//   `_t64`:   64 M-rows x 64 N-cols, 256 threads, 8 subgroups (4M x 2N).
+//   `_small`: 32 M-rows x 64 N-cols, 128 threads, 4 subgroups (2M x 2N),
+//             13,348 B of shared memory (<= 16 KiB, two workgroups a core).
+//   Buffers: 0 X f32, 1 W, 2 Y f32. Params: 3 M, 4 N, 5 K, 6 row_bytes,
+//   7 ldx, 8 ldy, 9 x_batch, 10 w_batch, 11 y_batch.
+// Grouped MoE: 32 M-rows x 128 N-cols, 256 threads, 8 subgroups, 32-row
+//   chunks when a tile carries more pairs; 13,316 B of shared memory.
+//   Buffers: 0 X f32, 1 W, 2 Y f32, 3 pairs u32, 4 tiles u32,
+//   5 tile_count u32. Params: 6 N, 7 K, 8 row_bytes, 9 shift.
+#define LILY_PRECISE_ISOLATED
+#define GLM53_INKLING_TYPES
+#include "common.glsl"
+#include "glm53_quant.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2gU16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2gU16x2 { u16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2gU32x2 { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2gF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer I2gOutF32x2 { vec2 v[]; };
+
+#define I2gMatA coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define I2gMatB coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define I2gMatC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+// 32 halfs = 64 bytes a row, so every 8x8 load starts 16-byte aligned.
+#define I2G_STRIDE 32u
+
+#if defined(KERNEL_inkling2_sgemm_iq4_xs_m8_t64) || defined(KERNEL_inkling2_sgemm_iq4_xs_m8_small)
+#define I2G_DENSE 1
+#define I2G_TYPE GLM53_IQ4_XS
+#define I2G_BUFFERS 2u
+#define I2G_TN 64u
+#ifdef KERNEL_inkling2_sgemm_iq4_xs_m8_small
+#define I2G_TM 32u
+#define I2G_SGS 4u
+#else
+#define I2G_TM 64u
+#define I2G_SGS 8u
+#endif
+#elif defined(KERNEL_inkling2_sgemm_moe_iq3_xxs_m8)
+#define I2G_TYPE GLM53_IQ3_XXS
+#define I2G_BUFFERS 1u
+#define I2G_TM 32u
+#define I2G_TN 128u
+#define I2G_SGS 8u
+#endif
+
+#ifdef I2G_TYPE
+
+#define I2G_THREADS (I2G_SGS * 32u)
+#define I2G_X_BUF (I2G_TM * I2G_STRIDE)
+#define I2G_W_BUF (I2G_TN * I2G_STRIDE)
+
+shared float16_t i2g_x[I2G_BUFFERS * I2G_X_BUF];
+shared float16_t i2g_w[I2G_BUFFERS * I2G_W_BUF];
+shared float i2g_out[I2G_SGS * 64u];
+shared uint i2g_ovf;
+
+uint i2g_max_bits(vec4 v) {
+    const uvec4 ab = floatBitsToUint(v) & uvec4(0x7fffffffu);
+    return max(max(ab.x, ab.y), max(ab.z, ab.w));
+}
+
+void i2g_store_w4(uint dst, f16vec4 h) {
+    i2g_w[dst + 0u] = h.x;
+    i2g_w[dst + 1u] = h.y;
+    i2g_w[dst + 2u] = h.z;
+    i2g_w[dst + 3u] = h.w;
+}
+
+void i2g_store_x4(uint dst, f16vec4 h) {
+    i2g_x[dst + 0u] = h.x;
+    i2g_x[dst + 1u] = h.y;
+    i2g_x[dst + 2u] = h.z;
+    i2g_x[dst + 3u] = h.w;
+}
+
+// One output value in FP32, for a tile with an operand outside FP16.
+float i2g_replay(uint64_t xr, uint64_t wr, uint K) {
+    float sum = 0.0;
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        float w32[32];
+        glm53_decode(I2G_TYPE, wr, k0 >> 5u, w32);
+        for (uint q = 0u; q < 8u; q++) {
+            const vec4 xv = I2gF32x4(xr + 4u * uint64_t(k0 + 4u * q)).v[0];
+            sum = fma(w32[4u * q + 0u], xv.x, sum);
+            sum = fma(w32[4u * q + 1u], xv.y, sum);
+            sum = fma(w32[4u * q + 2u], xv.z, sum);
+            sum = fma(w32[4u * q + 3u], xv.w, sum);
+        }
+    }
+    return sum;
+}
+
+#ifdef I2G_DENSE
+
+// The 16 IQ4 values as FP16.
+shared float16_t i2g_iq4[16];
+void i2g_init_lut() {
+    const uint li = gl_LocalInvocationIndex;
+    if (li < 16u) i2g_iq4[li] = float16_t(glm53_iq4xs_value(li));
+}
+
+// The scales and 8 nibble bytes of one 32-weight group. The low nibbles are
+// weights 0..15 and the high ones 16..31, so quarter `kq` reads bytes
+// 8 * (kq & 1) .. + 8 and takes the nibble kq >> 1.
+struct I2gRaw { uvec2 hdr; uvec2 q; };
+I2gRaw i2g_load_w(uint64_t w_row, uint k0, uint kq) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 136u;
+    const uint ib = (k0 >> 5u) & 7u;
+    I2gRaw r;
+    r.hdr = I2gU32x2(b).v[0];
+    r.q = I2gU32x2(b + 8u + 16u * ib + 8u * (kq & 1u)).v[0];
+    return r;
+}
+
+// Stores weights 8 * kq .. + 8 and returns whether the scale leaves FP16.
+bool i2g_decode_w(I2gRaw r, uint k0, uint kq, uint dst) {
+    const uint ib = (k0 >> 5u) & 7u;
+    const uint ls = ((r.hdr.y >> (4u * ib)) & 0xfu)
+        | (((r.hdr.x >> (16u + 2u * ib)) & 3u) << 4u);
+    const float dl = glm53_h2f(r.hdr.x & 0xffffu) * float(int(ls) - 32);
+    const uvec2 q = r.q >> (4u * (kq >> 1u));
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {
+        const uint w = q[g];
+        const vec4 v = vec4(
+            float(i2g_iq4[w & 15u]), float(i2g_iq4[(w >> 8u) & 15u]),
+            float(i2g_iq4[(w >> 16u) & 15u]), float(i2g_iq4[(w >> 24u) & 15u]));
+        i2g_store_w4(dst + 4u * g, f16vec4(dl * v));
+    }
+    // The largest IQ4 magnitude is 127; 0x4400e000 = 515.5 (515.5 * 127 = 65468.5).
+    return (floatBitsToUint(dl) & 0x7fffffffu) > 0x4400e000u;
+}
+
+uint i2g_m0;
+uint64_t i2g_x_row(uint i) {
+    return uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(9)) + uint64_t(i2g_m0 + i) * uint64_t(arg_u32(7));
+}
+uint64_t i2g_y_row(uint i) {
+    return uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(11)) + uint64_t(i2g_m0 + i) * uint64_t(arg_u32(8));
+}
+
+// Weight quarters a thread decodes: 64 rows x 4 quarters over the threads.
+#define I2G_W_QUARTERS (256u / I2G_THREADS)
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint M = arg_u32(3), N = arg_u32(4), K = arg_u32(5), row_bytes = arg_u32(6);
+    i2g_m0 = gl_WorkGroupID.y * I2G_TM;
+    const uint n0 = gl_WorkGroupID.x * I2G_TN;
+    if (i2g_m0 >= M || n0 >= N) return;
+    const uint rows = min(I2G_TM, M - i2g_m0);
+    const uint slices = K >> 5u;
+    const uint64_t W = arg(1)
+        + (uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(10)) + uint64_t(n0)) * uint64_t(row_bytes);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint wt = tid * I2G_W_QUARTERS;
+    const uint dr = wt >> 2u;
+    const uint kq0 = wt & 3u;
+    const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
+    const uint w_dst = dr * I2G_STRIDE;
+
+    const uint xm = tid >> 2u;
+    const uint xk = (tid & 3u) * 8u;
+    const uint x_dst = xm * I2G_STRIDE + xk;
+    const uint64_t x_load = arg(0) + 4u * (i2g_x_row(min(xm, rows - 1u)) + uint64_t(xk));
+
+    // 16M x 32N a subgroup.
+    const uint sg_m = (sg >> 1u) * 16u;
+    const uint sg_n = (sg & 1u) * 32u;
+
+    i2g_init_lut();
+    if (tid == 0u) i2g_ovf = 0u;
+    barrier();
+
+    bool oob = false;
+    uint max_x = 0u;
+
+    // Slice 0 into buffer 0.
+    if (slices > 0u) {
+        [[unroll]] for (uint c = 0u; c < I2G_W_QUARTERS; c++) {
+            const uint kq = kq0 + c;
+            const bool bad = i2g_decode_w(i2g_load_w(w_row, 0u, kq), 0u, kq, w_dst + 8u * kq);
+            oob = oob || bad;
+        }
+        const vec4 fx0 = I2gF32x4(x_load).v[0];
+        const vec4 fx1 = I2gF32x4(x_load + 16u).v[0];
+        max_x = max(i2g_max_bits(fx0), i2g_max_bits(fx1));
+        i2g_store_x4(x_dst, f16vec4(fx0));
+        i2g_store_x4(x_dst + 4u, f16vec4(fx1));
+    }
+    barrier();
+
+    I2gMatC acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; i++)
+        [[unroll]] for (uint j = 0u; j < 4u; j++)
+            acc[i][j] = I2gMatC(0.0);
+
+    for (uint s = 0u; s < slices; s++) {
+        const uint cur_x = (s & 1u) * I2G_X_BUF;
+        const uint cur_w = (s & 1u) * I2G_W_BUF;
+        const uint nxt_x = I2G_X_BUF - cur_x;
+        const uint nxt_w = I2G_W_BUF - cur_w;
+        const bool has_next = (s + 1u) < slices;
+        const uint k_nxt = (s + 1u) << 5u;
+
+        // 1. Start the loads of slice s + 1 before the multiplies.
+        I2gRaw raw[I2G_W_QUARTERS];
+        vec4 fx0, fx1;
+        if (has_next) {
+            [[unroll]] for (uint c = 0u; c < I2G_W_QUARTERS; c++)
+                raw[c] = i2g_load_w(w_row, k_nxt, kq0 + c);
+            const uint64_t xp = x_load + 4u * uint64_t(k_nxt);
+            fx0 = I2gF32x4(xp).v[0];
+            fx1 = I2gF32x4(xp + 16u).v[0];
+        }
+
+        // 2. Multiply slice s.
+        if (sg_m < rows) {
+            [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                I2gMatA ma[2];
+                I2gMatB mb[4];
+                [[unroll]] for (uint i = 0u; i < 2u; i++)
+                    coopMatLoad(ma[i], i2g_x, cur_x + (sg_m + 8u * i) * I2G_STRIDE + ks,
+                                I2G_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 4u; j++)
+                    coopMatLoad(mb[j], i2g_w, cur_w + (sg_n + 8u * j) * I2G_STRIDE + ks,
+                                I2G_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0u; i < 2u; i++)
+                    [[unroll]] for (uint j = 0u; j < 4u; j++)
+                        acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+        }
+
+        // 3. Decode slice s + 1 into the other buffer.
+        if (has_next) {
+            [[unroll]] for (uint c = 0u; c < I2G_W_QUARTERS; c++) {
+                const uint kq = kq0 + c;
+                const bool bad = i2g_decode_w(raw[c], k_nxt, kq, nxt_w + w_dst + 8u * kq);
+                oob = oob || bad;
+            }
+            max_x = max(max_x, max(i2g_max_bits(fx0), i2g_max_bits(fx1)));
+            i2g_store_x4(nxt_x + x_dst, f16vec4(fx0));
+            i2g_store_x4(nxt_x + x_dst + 4u, f16vec4(fx1));
+            barrier();
+        }
+    }
+
+    // 0x477fe000 = 65504, the largest finite FP16.
+    if (oob || max_x > 0x477fe000u) atomicOr(i2g_ovf, 1u);
+    barrier();
+
+    const uint64_t Y = arg(2);
+    if (i2g_ovf != 0u) {
+        const uint cols = min(I2G_TN, N - n0);
+        for (uint idx = tid; idx < rows * cols; idx += I2G_THREADS) {
+            const uint r = idx / cols;
+            const uint col = idx % cols;
+            const float sum = i2g_replay(arg(0) + 4u * i2g_x_row(r),
+                                         W + uint64_t(col) * uint64_t(row_bytes), K);
+            F32(Y + 4u * (i2g_y_row(r) + uint64_t(n0 + col))).v[0] = sum;
+        }
+        return;
+    }
+
+    const uint e0 = 2u * lane;
+    const uint lr = e0 >> 3u, lc = e0 & 7u;
+    const uint out_base = sg * 64u;
+    if (sg_m < rows) {
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            const uint r = sg_m + 8u * i + lr;
+            const uint64_t yr = r < rows ? i2g_y_row(r) : 0ul;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                coopMatStore(acc[i][j], i2g_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                const uint c0 = n0 + sg_n + 8u * j + lc;
+                if (r < rows && c0 + 1u < N) {
+                    I2gOutF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
+                        vec2(i2g_out[out_base + e0], i2g_out[out_base + e0 + 1u]);
+                } else if (r < rows && c0 < N) {
+                    F32(Y + 4u * (yr + uint64_t(c0))).v[0] = i2g_out[out_base + e0];
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
+    }
+}
+
+#else
+
+// The IQ3_XXS grid, 4 magnitudes of up to 62 in each word.
+shared uint i2g_iq3[256];
+
+uint64_t i2g_moe_x_row(uint first, uint i, uint K, uint shift) {
+    return uint64_t(RO_U32(arg(3)).v[first + i] >> shift) * uint64_t(K);
+}
+uint64_t i2g_moe_y_row(uint first, uint i, uint N) {
+    return uint64_t(RO_U32(arg(3)).v[first + i]) * uint64_t(N);
+}
+
+// Four grid magnitudes times the block scale, with sign bits `s4`.
+f16vec4 i2g_iq3_x4(uint g, uint s4, float db) {
+    const vec4 m = vec4(float(g & 0xffu), float((g >> 8u) & 0xffu),
+                        float((g >> 16u) & 0xffu), float(g >> 24u));
+    const uvec4 sb = (uvec4(s4) << uvec4(31u, 30u, 29u, 28u)) & uvec4(0x80000000u);
+    return f16vec4(uintBitsToFloat(floatBitsToUint(db * m) ^ sb));
+}
+
+// Stores weights 16 * kh .. + 16 of the 32 at k0 and returns whether the
+// block scale leaves FP16.
+bool i2g_decode_moe_w(uint64_t w_row, uint k0, uint kh, uint dst) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 98u;
+    const uint ib = (k0 >> 5u) & 7u;
+    const float d = glm53_h2f(uint(I2gU16(b).v[0]));
+    const uint aux = pack32(I2gU16x2(b + 66u + 4u * ib).v[0]);
+    const u16vec2 grid = I2gU16x2(b + 2u + 8u * ib + 4u * kh).v[0];
+    const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        // Each group of 8 keeps 7 signs; the eighth makes their count even.
+        const uint s7 = (aux >> (7u * (2u * kh + h))) & 0x7fu;
+        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
+        const uint pair = uint(grid[h]);
+        i2g_store_w4(dst + 8u * h, i2g_iq3_x4(i2g_iq3[pair & 0xffu], signs, db));
+        i2g_store_w4(dst + 8u * h + 4u, i2g_iq3_x4(i2g_iq3[pair >> 8u], signs >> 4u, db));
+    }
+    // 0x44841000 = 1056.5 (1056.5 * 62 = 65503).
+    return (floatBitsToUint(db) & 0x7fffffffu) > 0x44841000u;
+}
+
+// Multiplies the staged K step into `acc`, for a subgroup's 8*MB x 8*NB block.
+// The counts are constants: a branch around each 8x8 multiply costs more.
+#define I2G_MOE_MULTIPLY(MB, NB) \
+    [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) { \
+        I2gMatA ma[MB]; \
+        I2gMatB mb[NB]; \
+        [[unroll]] for (uint i = 0u; i < MB; i++) \
+            coopMatLoad(ma[i], i2g_x, (sg_m + 8u * i) * I2G_STRIDE + ks, \
+                        I2G_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+        [[unroll]] for (uint j = 0u; j < NB; j++) \
+            coopMatLoad(mb[j], i2g_w, (sg_n + 8u * j) * I2G_STRIDE + ks, \
+                        I2G_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+        [[unroll]] for (uint i = 0u; i < MB; i++) \
+            [[unroll]] for (uint j = 0u; j < NB; j++) \
+                acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]); \
+    }
+
+void main() {
+    if (gl_WorkGroupID.y >= RO_U32(arg(5)).v[0]) return;
+    const uint expert = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y];
+    const uint first = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
+    const uint total_rows = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
+    const uint N = arg_u32(6), K = arg_u32(7), row_bytes = arg_u32(8), shift = arg_u32(9);
+    const uint n0 = gl_WorkGroupID.x * I2G_TN;
+    if (total_rows == 0u || n0 >= N) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = gl_LocalInvocationIndex;
+    i2g_iq3[tid] = glm53_iq3xxs_grid[tid];
+    barrier();
+
+    const uint64_t W = arg(1)
+        + (uint64_t(expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
+    const uint64_t Y = arg(2);
+
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
+    const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
+    const uint w_dst = dr * I2G_STRIDE + 16u * kh;
+
+    const uint xm = tid >> 3u;
+    const uint xk = (tid & 7u) * 4u;
+    const uint x_dst = xm * I2G_STRIDE + xk;
+
+    for (uint chunk = 0u; chunk < total_rows; chunk += 32u) {
+        if (tid == 0u) i2g_ovf = 0u;
+        barrier();
+
+        const uint rows = min(32u, total_rows - chunk);
+        const uint c_first = first + chunk;
+        const uint64_t x_load = arg(0)
+            + 4u * (i2g_moe_x_row(c_first, min(xm, rows - 1u), K, shift) + uint64_t(xk));
+
+        // Up to 16 rows, all 8 subgroups share the N columns (16 each);
+        // otherwise two rows of 4 subgroups take 16 x 32.
+        const bool narrow = rows <= 16u;
+        const uint sg_m = narrow ? 0u : (sg >> 2u) * 16u;
+        const uint sg_n = narrow ? sg * 16u : (sg & 3u) * 32u;
+        const uint n_blocks = narrow ? 2u : 4u;
+
+        I2gMatC acc[2][4];
+        [[unroll]] for (uint i = 0u; i < 2u; i++)
+            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                acc[i][j] = I2gMatC(0.0);
+
+        bool oob = false;
+        uint max_x = 0u;
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+            const vec4 fx = I2gF32x4(x_load + 4u * uint64_t(k0)).v[0];
+            const bool bad = i2g_decode_moe_w(w_row, k0, kh, w_dst);
+            oob = oob || bad;
+            max_x = max(max_x, i2g_max_bits(fx));
+            i2g_store_x4(x_dst, f16vec4(fx));
+            barrier();
+            if (!narrow) {
+                I2G_MOE_MULTIPLY(2u, 4u);
+            } else if (rows > 8u) {
+                I2G_MOE_MULTIPLY(2u, 2u);
+            } else {
+                I2G_MOE_MULTIPLY(1u, 2u);
+            }
+            barrier();
+        }
+
+        if (oob || max_x > 0x477fe000u) atomicOr(i2g_ovf, 1u);
+        barrier();
+
+        if (i2g_ovf != 0u) {
+            const uint cols = min(I2G_TN, N - n0);
+            for (uint idx = tid; idx < rows * cols; idx += I2G_THREADS) {
+                const uint r = idx / cols;
+                const uint col = idx % cols;
+                const float sum = i2g_replay(
+                    arg(0) + 4u * i2g_moe_x_row(c_first, r, K, shift),
+                    W + uint64_t(col) * uint64_t(row_bytes), K);
+                F32(Y + 4u * (i2g_moe_y_row(c_first, r, N) + uint64_t(n0 + col))).v[0] = sum;
+            }
+        } else if (sg_m < rows) {
+            const uint e0 = 2u * lane;
+            const uint lr = e0 >> 3u, lc = e0 & 7u;
+            const uint out_base = sg * 64u;
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                if (sg_m + 8u * i >= rows) continue;
+                const uint r = sg_m + 8u * i + lr;
+                const uint64_t yr = r < rows ? i2g_moe_y_row(c_first, r, N) : 0ul;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (j >= n_blocks) continue;
+                    coopMatStore(acc[i][j], i2g_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    const uint c0 = n0 + sg_n + 8u * j + lc;
+                    if (r < rows && c0 + 1u < N) {
+                        I2gOutF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
+                            vec2(i2g_out[out_base + e0], i2g_out[out_base + e0 + 1u]);
+                    } else if (r < rows && c0 < N) {
+                        F32(Y + 4u * (yr + uint64_t(c0))).v[0] = i2g_out[out_base + e0];
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+            }
+        }
+        if (chunk + 32u < total_rows) barrier();
+    }
+}
+
+#endif
+#endif

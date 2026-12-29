@@ -21,7 +21,7 @@ pub use crate::kernels::gated_attention::{
     attn_mu_split_grid, attn_mu_split_grid_ex, kv_cache_format, kv_cache_layout,
     kv_row_bytes,
 };
-use crate::kernels::glm53::QWeight;
+use crate::kernels::glm53::{GEMV_MAX_ROWS_VERIFY, QWeight, QWeightLayout};
 use crate::kernels::grouped_moe::{GroupTiles, Grouping};
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
@@ -2510,8 +2510,8 @@ pub(crate) fn sgemm_moe_m8_t32_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
-/// Whether `sgemm_m8.comp`'s grouped 8x8x8 FP16 cooperative-matrix MoE kernel
-/// supports weights of `ty`.
+/// The grouped 8x8x8 FP16 cooperative-matrix MoE kernel over weights of `ty`
+/// (`sgemm_m8.comp`, for IQ3_XXS `inkling2_sgemm_m8.comp`; one ABI).
 pub(crate) fn sgemm_moe_m8_name(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
         GgmlType::Q8_0 => "sgemm_moe_q8_0_m8",
@@ -2522,6 +2522,7 @@ pub(crate) fn sgemm_moe_m8_name(ty: GgmlType) -> Option<&'static str> {
         GgmlType::Iq2Xxs => "sgemm_moe_iq2_xxs_m8",
         GgmlType::Iq2S => "sgemm_moe_iq2_s_m8",
         GgmlType::Iq2Xs => "sgemm_moe_iq2_xs_m8",
+        GgmlType::Iq3Xxs => "inkling2_sgemm_moe_iq3_xxs_m8",
         GgmlType::Iq1S => "sgemm_moe_iq1_s_m8",
         GgmlType::Iq1M => "sgemm_moe_iq1_m_m8",
         GgmlType::Q2_0 => "sgemm_moe_q2_0_m8",
@@ -2547,6 +2548,88 @@ fn sgemm_moe_gu_situ_m8_name(ty: GgmlType) -> Option<&'static str> {
         GgmlType::Q8_0 => "sgemm_moe_gu_situ_q8_0_m8",
         _ => return None,
     })
+}
+
+/// Whether [`gemm_iq4_xs_m8`] takes a prompt run of `rows` rows over `w`. Runs
+/// of up to [`GEMV_MAX_ROWS_VERIFY`] rows, which a verify pass can have, keep the
+/// kernels they had.
+pub fn gemm_iq4_xs_m8_supported(
+    ctx: &MetalContext,
+    w: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    rows: usize,
+) -> bool {
+    !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && w.ty == GgmlType::Iq4Xs
+        && w.mlx.is_none()
+        && w.layout == QWeightLayout::RowMajor
+        && w.cols.is_multiple_of(256)
+        && rows > GEMV_MAX_ROWS_VERIFY
+        && x.dtype() == DType::F32
+        && y.dtype() == DType::F32
+}
+
+/// The kernel of [`gemm_iq4_xs_m8`] for `rows` activation rows over `n` weight
+/// rows, with its activation rows and threads a workgroup: 64 x 64 tiles, or
+/// 32 x 64 ones for runs of up to 32 rows, for shapes that would underfill the
+/// GPU (the test of `glm53::gemm_with`) and on M1 (`prefer_small`).
+fn iq4_xs_m8_tile(
+    prefer_small: bool,
+    n: usize,
+    rows: usize,
+) -> (&'static str, usize, usize) {
+    if prefer_small || rows <= 32 || n.div_ceil(128) * rows.div_ceil(64) < 32 {
+        ("inkling2_sgemm_iq4_xs_m8_small", 32, 128)
+    } else {
+        ("inkling2_sgemm_iq4_xs_m8_t64", 64, 256)
+    }
+}
+
+/// Dense IQ4_XS prefill GEMM `y[r] = w . x[r]` on 8x8x8 FP16 cooperative
+/// matrices (`inkling2_sgemm_m8.comp`), for the projections that otherwise take
+/// `sgemm_iq4_xs`. Both round the operands to FP16. That one also sums 32
+/// products at a time in FP16, this one sums in FP32.
+pub fn gemm_iq4_xs_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    rows: usize,
+) -> Result<()> {
+    ensure!(
+        gemm_iq4_xs_m8_supported(ctx, w, x, y, rows),
+        "gemm_iq4_xs_m8 does not take {rows} rows over {:?} [{}, {}]",
+        w.ty,
+        w.rows,
+        w.cols
+    );
+    ensure!(x.numel() >= rows * w.cols, "gemm_iq4_xs_m8 input of {}", x.numel());
+    ensure!(y.numel() >= rows * w.rows, "gemm_iq4_xs_m8 output of {}", y.numel());
+    let (name, tile_rows, threads) =
+        iq4_xs_m8_tile(ctx.prefer_small_m8(), w.rows, rows);
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[x.binding(), w.t.binding(), y.binding()],
+        &[
+            &u32_bytes(rows),
+            &u32_bytes(w.rows),
+            &u32_bytes(w.cols),
+            &u32_bytes(w.row_bytes),
+            &u32_bytes(w.cols),
+            &u32_bytes(w.rows),
+            &u32_bytes(0),
+            &u32_bytes(0),
+            &u32_bytes(0),
+        ],
+        Grid::Threadgroups {
+            groups: (w.rows.div_ceil(64), rows.div_ceil(tile_rows), 1),
+            threadgroup: (threads, 1, 1),
+        },
+    )
 }
 
 /// Grouped MoE for prompt prefill on GPUs without 16x16 matrix units (Apple M4 / G16):
