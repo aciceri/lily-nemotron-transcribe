@@ -273,6 +273,25 @@ impl LayerStateSlot {
         }
     }
 
+    /// Bytes this slot holds once every growing slot has at least `rows` rows.
+    /// A slot that already holds more keeps its size, as it does in
+    /// [`UnifiedState::ensure_capacity`].
+    fn bytes_at_capacity(&self, rows: usize) -> usize {
+        let (held, row_bytes) = match self {
+            Self::LinearKv { k, kv_heads, head_dim, format, .. } => {
+                (k.values.shape()[1], 2 * kv_heads * format.row_bytes(*head_dim))
+            }
+            Self::RowMajorKv { k, k_dim, v_dim, dtype, .. } => {
+                (k.shape()[0], (k_dim + v_dim) * dtype.size())
+            }
+            Self::RowMajorRingKv { .. }
+            | Self::SharedKv { .. }
+            | Self::Gdn { .. }
+            | Self::AuxTensor { .. } => return self.bytes(),
+        };
+        held.max(rows).saturating_mul(row_bytes)
+    }
+
     /// Whether this slot prevents arbitrary historical reconstruction via
     /// [`UnifiedState::snapshot_at`].
     fn blocks_snapshot_at(&self) -> bool {
@@ -477,7 +496,7 @@ pub(crate) const MAX_KV_GROW_STEP: usize = 16_384;
 
 /// Next KV cache capacity when growing from `cur` to hold at least `tokens`
 /// rows (bounded by `max_seq`). Shared between [`UnifiedState::ensure_capacity`]
-/// and [`crate::experts::expert_cache::planned_kv_growth_bytes`].
+/// and the reservation [`UnifiedState::ensure_capacity_accounted`] makes for it.
 pub(crate) fn next_kv_capacity(cur: usize, tokens: usize, max_seq: usize) -> usize {
     if tokens <= cur {
         return cur;
@@ -616,7 +635,10 @@ impl UnifiedState {
         Ok(())
     }
 
-    /// Current per-token cache capacity.
+    /// Rows every per-token cache holds at least. After a growth that failed
+    /// partway some slots hold more, so this bounds positions but is not a
+    /// stride: a [`LayerStateSlot::LinearKv`] head starts every
+    /// `values.shape()[1]` rows of its own tensors.
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
@@ -643,6 +665,16 @@ impl UnifiedState {
     /// Total live GPU bytes owned by this state across all slots.
     pub(crate) fn bytes(&self) -> usize {
         self.slots.iter().map(LayerStateSlot::bytes).sum()
+    }
+
+    /// Total live GPU bytes once every growing slot holds at least `new_cap`
+    /// rows. Exact also when slots differ in capacity, which a growth that
+    /// failed partway leaves behind.
+    pub(crate) fn planned_bytes_for_capacity(&self, new_cap: usize) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| slot.bytes_at_capacity(new_cap))
+            .fold(0usize, usize::saturating_add)
     }
 
     /// Resolves `idx` through [`LayerStateSlot::SharedKv`] in O(1) to the
@@ -787,6 +819,10 @@ impl UnifiedState {
     /// Grows all capacity-bearing slots so at least `tokens` positions fit,
     /// replacing one layer's `(K, V)` pair at a time so peak memory stays
     /// bounded by one replacement pair instead of doubling every layer at once.
+    ///
+    /// On an error the state stays usable at its old [`Self::capacity`]: every
+    /// slot keeps its live prefix, and the ones already replaced keep their
+    /// larger pair, which a retry then skips.
     pub(crate) fn ensure_capacity(
         &mut self,
         ctx: &MetalContext,
@@ -845,6 +881,29 @@ impl UnifiedState {
         }
         self.capacity = new_cap;
         Ok(())
+    }
+
+    /// [`Self::ensure_capacity`] for a state whose bytes a budget tracks.
+    /// `report` gets the planned size before anything is allocated, then the
+    /// size the slots really hold if that differs, as after a growth that
+    /// failed partway. `accounted` is the size last reported.
+    pub(crate) fn ensure_capacity_accounted(
+        &mut self,
+        ctx: &MetalContext,
+        tokens: usize,
+        accounted: &mut u64,
+        mut report: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let new_cap = next_kv_capacity(self.capacity, tokens, self.max_seq);
+        // Never below what is accounted already: the budget would lend out
+        // bytes this state still holds, right before it allocates more.
+        let reserved =
+            (self.planned_bytes_for_capacity(new_cap) as u64).max(*accounted);
+        report(reserved)?;
+        let grown = self.ensure_capacity(ctx, tokens);
+        *accounted = self.bytes() as u64;
+        let settled = if *accounted == reserved { Ok(()) } else { report(*accounted) };
+        grown.and(settled)
     }
 
     /// Whether [`Self::snapshot_at`] can reconstruct historical states from

@@ -741,45 +741,78 @@ fn plan_single_slab_borrow_and_full_lifecycle_respect_slab_bounds() {
     assert!(plan_single_slab_borrow(0, 9, 9, slot_bytes, 0, budget).is_none());
 }
 
+/// A growth that fails partway keeps the slots it already replaced. The
+/// budget must count them at their larger size from then on: also while a
+/// retry asks for fewer rows than they hold, and once it has succeeded.
 #[test]
-fn gemma4_planned_state_kv_bytes_adds_fixed_swa_rings_once() {
-    use super::planned_kv_growth_bytes;
+fn kv_growth_accounting_survives_partial_failure_and_smaller_retry() {
+    use crate::graph_ir::state::{LayerStatePlan, UnifiedState};
 
-    // Gemma 4 has ~210 MiB of fixed SWA rings + aux tensors and ~16 KiB/token
-    // of global KV. Growing from 4 -> 4096 tokens must NOT multiply the 210 MiB
-    // constant ring bytes by 1024 (~215 GiB); it must add `fixed_bytes` once.
-    const MIB: usize = 1 << 20;
-    const KIB: usize = 1 << 10;
-    let fixed_swa = 210 * MIB;
-    let per_tok = 16 * KIB;
-    let (new_cap, bytes) =
-        planned_kv_growth_bytes(4, 131_072, fixed_swa, per_tok, 4096);
-    assert_eq!(new_cap, 4096);
-    assert_eq!(bytes, (fixed_swa + 4096 * per_tok) as u64);
+    const ROWS: u64 = 262_144;
+    const NARROW_ROW: u64 = 64;
+    // 4 MiB of K: `ROWS` of them are 1 TiB, more than any device's heap, so
+    // the driver refuses the buffer without touching memory.
+    const WIDE_ROW: u64 = (1 << 22) + 4;
+    // An 8-slot ring of 16 f16 K and V, and 8 f32: counted once, not per row.
+    const FIXED: u64 = 512 + 32;
 
-    // Small increment doubles cur_cap up to max_seq (matching UnifiedState).
-    let (doubled_cap, doubled_bytes) =
-        planned_kv_growth_bytes(512, 1024, fixed_swa, per_tok, 600);
-    assert_eq!(doubled_cap, 1024);
-    assert_eq!(doubled_bytes, (fixed_swa + 1024 * per_tok) as u64);
+    let ctx = MetalContext::new().expect("metal context");
+    let plans = [
+        LayerStatePlan::RowMajorKv { k_dim: 16, v_dim: 16, dtype: DType::F16 },
+        LayerStatePlan::RowMajorKv { k_dim: 1 << 22, v_dim: 4, dtype: DType::I8 },
+        LayerStatePlan::RowMajorRingKv {
+            kv_dim: 16,
+            dtype: DType::F16,
+            window: 4,
+            ring_slots: 8,
+        },
+        LayerStatePlan::AuxTensor { elems: 8, dtype: DType::F32, snapshot: true },
+    ];
+    let mut state =
+        UnifiedState::new(&ctx, &plans, 4, ROWS as usize, false).expect("state");
 
-    // Clamps cleanly at max_seq.
-    let (clamped_cap, clamped_bytes) =
-        planned_kv_growth_bytes(700, 1024, fixed_swa, per_tok, 900);
-    assert_eq!(clamped_cap, 1024);
-    assert_eq!(clamped_bytes, (fixed_swa + 1024 * per_tok) as u64);
+    let svc = service();
+    // No worker runs here. A stopped service still keeps the per-state ledger.
+    svc.stop.store(true, Ordering::Release);
+    let id = svc.next_borrow_state_id();
+    let mut accounted = state.bytes() as u64;
+    svc.set_state_kv_bytes(id, accounted).expect("register");
+    let grow = |state: &mut UnifiedState, accounted: &mut u64, tokens: usize| {
+        let mut reports = Vec::new();
+        let grown = state.ensure_capacity_accounted(&ctx, tokens, accounted, |bytes| {
+            reports.push(bytes);
+            svc.set_state_kv_bytes(id, bytes).map(drop)
+        });
+        (grown, reports)
+    };
 
-    // Between 16K and 64K growth steps by 16K; above 64K it scales by 25%,
-    // matching UnifiedState::ensure_capacity so borrow accounting stays exact.
-    let (stepped_cap, stepped_bytes) =
-        planned_kv_growth_bytes(32_768, 262_144, fixed_swa, per_tok, 32_769);
-    assert_eq!(stepped_cap, 49_152);
-    assert_eq!(stepped_bytes, (fixed_swa + 49_152 * per_tok) as u64);
+    // The narrow layer grows to `ROWS`, then the wide one fails.
+    let (grown, reports) = grow(&mut state, &mut accounted, ROWS as usize);
+    grown.expect_err("a 1 TiB buffer cannot be allocated");
+    let kept = FIXED + ROWS * NARROW_ROW + 4 * WIDE_ROW;
+    assert_eq!(reports, [FIXED + ROWS * (NARROW_ROW + WIDE_ROW), kept]);
+    assert_eq!(state.capacity(), 4);
+    assert_eq!(state.bytes() as u64, kept);
+    assert_eq!((accounted, svc.live_kv_bytes()), (kept, kept));
 
-    let (scaled_cap, scaled_bytes) =
-        planned_kv_growth_bytes(131_072, 262_144, fixed_swa, per_tok, 131_073);
-    assert_eq!(scaled_cap, 163_840);
-    assert_eq!(scaled_bytes, (fixed_swa + 163_840 * per_tok) as u64);
+    // The retry needs 8 rows. What it reserves up front is what it ends with.
+    let (grown, reports) = grow(&mut state, &mut accounted, 6);
+    grown.expect("8 rows fit");
+    let held = FIXED + ROWS * NARROW_ROW + 8 * WIDE_ROW;
+    assert_eq!(reports, [held]);
+    assert_eq!(state.capacity(), 8);
+    assert_eq!(state.bytes() as u64, held);
+    assert_eq!((accounted, svc.live_kv_bytes()), (held, held));
+
+    // An account that is too high is not cut before the allocation, and is
+    // settled to the real size after it.
+    accounted = 1 << 40;
+    svc.set_state_kv_bytes(id, accounted).expect("over-account");
+    let (grown, reports) = grow(&mut state, &mut accounted, 9);
+    grown.expect("16 rows fit");
+    let held = FIXED + ROWS * NARROW_ROW + 16 * WIDE_ROW;
+    assert_eq!(reports, [1 << 40, held]);
+    assert_eq!((accounted, svc.live_kv_bytes()), (held, held));
 }
 
 #[test]

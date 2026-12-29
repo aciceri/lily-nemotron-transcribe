@@ -4,8 +4,10 @@
 use super::*;
 use crate::graph_ir::glimmer_exec::GlimmerGraphState;
 use crate::graph_ir::glm53_exec::Glm53GraphState;
-use crate::graph_ir::state::{LayerStatePlan, UnifiedState};
-use crate::kernels::attention::KvFormat;
+use crate::graph_ir::state::{
+    LayerStatePlan, LayerStateSlot, UnifiedState, next_kv_capacity,
+};
+use crate::kernels::attention::{self, KvCache, KvFormat};
 
 #[test]
 fn graph_state_glimmer_cursor_and_rollback_preserve_verified_end() -> Result<()> {
@@ -177,5 +179,157 @@ fn unified_state_ensure_capacity_caps_step_and_preserves_prefix() -> Result<()> 
             want_lin_v[h].as_slice()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn next_kv_capacity_doubles_then_steps_then_scales() {
+    for (cur, tokens, max_seq, want) in [
+        // Fits already.
+        (512, 512, 1_024, 512),
+        // Asks for more than the next step.
+        (4, 4_096, 131_072, 4_096),
+        // Doubles below 16K, up to `max_seq`.
+        (512, 600, 1_024, 1_024),
+        (700, 900, 1_024, 1_024),
+        // Adds 16K up to 64K, then a quarter.
+        (32_768, 32_769, 262_144, 49_152),
+        (131_072, 131_073, 262_144, 163_840),
+    ] {
+        assert_eq!(next_kv_capacity(cur, tokens, max_seq), want, "{cur} to {tokens}");
+    }
+}
+
+#[test]
+fn planned_bytes_for_capacity_match_growth_for_every_kv_format() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let linear =
+        |format| LayerStatePlan::LinearKv { kv_heads: 2, head_dim: 64, format };
+    let plans = [
+        linear(KvFormat::Bf16),
+        linear(KvFormat::Q8),
+        linear(KvFormat::Q4),
+        linear(KvFormat::Nvfp4),
+        LayerStatePlan::RowMajorKv { k_dim: 8, v_dim: 16, dtype: DType::F16 },
+        LayerStatePlan::RowMajorRingKv {
+            kv_dim: 16,
+            dtype: DType::F16,
+            window: 4,
+            ring_slots: 8,
+        },
+        LayerStatePlan::SharedKv { source_layer: 4 },
+        LayerStatePlan::AuxTensor { elems: 8, dtype: DType::F32, snapshot: true },
+    ];
+    let mut state = UnifiedState::new(&ctx, &plans, 4, 64, false)?;
+    let planned = state.planned_bytes_for_capacity(8);
+    // 32 rows (8 positions, 2 heads, K and V) of 128, 68, 40 and 36 bytes,
+    // 8 of 48, then the ring and the auxiliary tensor as they are.
+    assert_eq!(planned, 32 * (128 + 68 + 40 + 36) + 8 * 48 + 512 + 32);
+    state.ensure_capacity(&ctx, 8)?;
+    assert_eq!(state.capacity(), 8);
+    assert_eq!(state.bytes(), planned);
+    Ok(())
+}
+
+/// A head-major cache starts head `h` at row `h * rows`, so a layer that grew
+/// before a later one failed to allocate has a longer stride than `capacity()`.
+/// A session that goes on from there must read and write the same rows as one
+/// whose growth never failed.
+#[test]
+fn linear_kv_session_continues_after_growth_failed_partway() -> Result<()> {
+    const HEADS: usize = 2;
+    const DIM: usize = 32;
+
+    fn linear_kv(state: &UnifiedState) -> (&KvCache, &KvCache) {
+        match state.resolve_slot(0) {
+            LayerStateSlot::LinearKv { k, v, .. } => (k, v),
+            _ => unreachable!("slot 0 is LinearKv"),
+        }
+    }
+
+    /// Writes the K and V rows of the next `rows` positions, as a pass does.
+    fn feed(ctx: &MetalContext, state: &mut UnifiedState, rows: usize) -> Result<()> {
+        let pos = state.pos();
+        let values = |salt: usize| -> Vec<f32> {
+            (pos * HEADS * DIM..(pos + rows) * HEADS * DIM)
+                .map(|i| ((i * 37 + salt) % 101) as f32 / 50.0 - 1.0)
+                .collect()
+        };
+        let shape = [rows, HEADS, DIM];
+        let k_rows = Tensor::from_f32_as_bf16(ctx, &values(3), &shape)?;
+        let v_rows = Tensor::from_f32_as_bf16(ctx, &values(58), &shape)?;
+        let (k, v) = linear_kv(state);
+        let pass = ctx.begin()?;
+        attention::scatter_kv(ctx, &pass, k, &k_rows, pos)?;
+        attention::scatter_kv(ctx, &pass, v, &v_rows, pos)?;
+        pass.commit_wait()?;
+        state.advance(rows);
+        Ok(())
+    }
+
+    /// The persisted prefix, and attention over it.
+    fn observe(ctx: &MetalContext, state: &UnifiedState) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut prefix = Vec::new();
+        state.write_prefix(state.pos(), &mut prefix)?;
+        let nq = 2 * HEADS;
+        let q: Vec<f32> =
+            (0..nq * DIM).map(|i| ((i * 29 + 7) % 97) as f32 / 48.0 - 1.0).collect();
+        let q = Tensor::from_f32_as_bf16(ctx, &q, &[nq, DIM])?;
+        let out = Tensor::zeros(ctx, &[nq, DIM], DType::BF16)?;
+        let (k, v) = linear_kv(state);
+        let pass = ctx.begin()?;
+        attention::sdpa_decode(ctx, &pass, &q, k, v, &out, state.pos(), 0.2, None)?;
+        pass.commit_wait()?;
+        Ok((prefix, out.raw_bytes().to_vec()))
+    }
+
+    let ctx = MetalContext::new()?;
+    let plans = [
+        LayerStatePlan::LinearKv {
+            kv_heads: HEADS,
+            head_dim: DIM,
+            format: KvFormat::Bf16,
+        },
+        // 4 MiB a K row: 262,144 rows are 1 TiB, more than any device's heap,
+        // so the driver refuses the buffer without touching memory.
+        LayerStatePlan::RowMajorKv { k_dim: 1 << 22, v_dim: 4, dtype: DType::I8 },
+    ];
+    let mut clean = UnifiedState::new(&ctx, &plans, 4, 262_144, false)?;
+    let mut failed = UnifiedState::new(&ctx, &plans, 4, 262_144, false)?;
+    for state in [&mut clean, &mut failed] {
+        feed(&ctx, state, 3)?;
+    }
+
+    failed
+        .ensure_capacity(&ctx, 262_144)
+        .expect_err("a 1 TiB buffer cannot be allocated");
+    assert_eq!(failed.capacity(), 4);
+    let (k, v) = linear_kv(&failed);
+    assert_eq!(k.values.shape(), &[HEADS, 262_144, DIM]);
+    assert_eq!(v.values.shape(), &[HEADS, 262_144, DIM]);
+    assert!(observe(&ctx, &failed)? == observe(&ctx, &clean)?, "after the failure");
+
+    // One more position fits the old capacity.
+    for state in [&mut clean, &mut failed] {
+        feed(&ctx, state, 1)?;
+    }
+    assert!(observe(&ctx, &failed)? == observe(&ctx, &clean)?, "at the old capacity");
+
+    // A smaller growth succeeds and leaves the layers at different capacities.
+    for state in [&mut clean, &mut failed] {
+        state.ensure_capacity(&ctx, 6)?;
+        assert_eq!(state.capacity(), 8);
+        feed(&ctx, state, 2)?;
+    }
+    assert_eq!(linear_kv(&clean).0.values.shape(), &[HEADS, 8, DIM]);
+    assert_eq!(linear_kv(&failed).0.values.shape(), &[HEADS, 262_144, DIM]);
+    let want = observe(&ctx, &clean)?;
+    assert!(observe(&ctx, &failed)? == want, "after the retry");
+
+    // A fork copies between the two strides.
+    let mut fork = UnifiedState::new(&ctx, &plans, 4, 262_144, false)?;
+    fork.copy_prefix_from(&ctx, &failed, 6)?;
+    fork.advance(6);
+    assert!(observe(&ctx, &fork)? == want, "after a fork");
     Ok(())
 }
