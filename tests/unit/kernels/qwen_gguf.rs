@@ -3347,6 +3347,11 @@ fn g16_verify_grouped_moe_iq3_is_bit_exact_with_ungrouped() {
     ]);
 }
 
+#[test]
+fn g16_verify_grouped_moe_iq2_s_is_bit_exact_with_ungrouped() {
+    assert_g16_verify_grouped_moe_bit_exact(&[(GgmlType::Iq2S, GgmlType::Iq2S, 130)]);
+}
+
 /// Slot-table indirection (`qg_moe_group_slots`) in `moe_verify_grouped` and
 /// `moe_grouped_sgemm` matches resident weights bit-for-bit even when the slab
 /// has more slots than `experts` (shuffled into high slot indices).
@@ -3654,10 +3659,12 @@ fn g16_gemv_and_moe_decode_are_row_count_invariant() {
     }
 }
 
-/// Cover every (grid, seven-bit sign) pair, including both halves of
-/// the packed IQ2_XS table. Unit scales and integer activations keep
-/// all products and partial sums exact in f32, so even the final BF16
-/// rounding can be checked against the GGUF CPU decoder.
+/// Cover every (grid, sign) pair, including both halves of the packed IQ2_XS
+/// and IQ2_S tables. IQ2_XXS and IQ2_XS store seven sign bits and derive the
+/// eighth from parity; IQ2_S stores all eight, so half of its sign bytes have
+/// a bit 7 that differs from the parity bit. Unit scales and integer
+/// activations keep all products and partial sums exact in f32, so even the
+/// final BF16 rounding can be checked against the GGUF CPU decoder.
 #[test]
 fn g16_iq2_patterns_match_cpu_exactly() {
     let ctx = ctx();
@@ -3670,8 +3677,13 @@ fn g16_iq2_patterns_match_cpu_exactly() {
     let act = Tensor::from_f32_as_bf16(&ctx, &x, &[ff]).unwrap();
     let sel = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
     let score = Tensor::from_f32(&ctx, &[1.0], &[1]).unwrap();
-    for (ty, grids) in [(GgmlType::Iq2Xxs, 256usize), (GgmlType::Iq2Xs, 512)] {
-        let h = grids * 128 / 32;
+    for (ty, grids, sign_bits) in [
+        (GgmlType::Iq2Xxs, 256usize, 7),
+        (GgmlType::Iq2Xs, 512, 7),
+        (GgmlType::Iq2S, 1024, 8),
+    ] {
+        let patterns = grids << sign_bits;
+        let h = patterns / 32;
         let mut raw = vec![0u8; h * ty.block_bytes()];
         for (r, block) in raw.chunks_exact_mut(ty.block_bytes()).enumerate() {
             put_f16(block, 0, 1.0);
@@ -3679,14 +3691,24 @@ fn g16_iq2_patterns_match_cpu_exactly() {
                 let mut signs = 0u32;
                 for l in 0..4 {
                     // An odd stride permutes this power-of-two range.
-                    let i = ((r * 32 + ib * 4 + l) * 32009) % (grids * 128);
+                    let i = ((r * 32 + ib * 4 + l) * 32009) % patterns;
                     let at = 2 + ib * 8;
-                    if ty == GgmlType::Iq2Xxs {
-                        block[at + l] = i as u8;
-                        signs |= ((i >> 8) as u32) << (7 * l);
-                    } else {
-                        let p = at + 2 * l;
-                        block[p..p + 2].copy_from_slice(&(i as u16).to_le_bytes());
+                    match ty {
+                        GgmlType::Iq2Xxs => {
+                            block[at + l] = i as u8;
+                            signs |= ((i >> 8) as u32) << (7 * l);
+                        }
+                        GgmlType::Iq2Xs => {
+                            let p = at + 2 * l;
+                            block[p..p + 2].copy_from_slice(&(i as u16).to_le_bytes());
+                        }
+                        _ => {
+                            // Low grid bytes, sign bytes, then two high grid
+                            // bits per group. Zero scale nibbles mean one.
+                            block[2 + 4 * ib + l] = i as u8;
+                            block[34 + 4 * ib + l] = (i >> 10) as u8;
+                            block[66 + ib] |= (((i >> 8) & 3) as u8) << (2 * l);
+                        }
                     }
                 }
                 if ty == GgmlType::Iq2Xxs {
