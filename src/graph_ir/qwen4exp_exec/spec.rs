@@ -847,12 +847,21 @@ impl Qwen4ExpGraphExec {
             pass.level_barrier(&[&logits])?;
             return logits.view(0, &[vocab]);
         };
-        let low = head_rows(head, 0, DRAFT_LOW_ROWS)?;
-        let special = head_rows(head, DRAFT_SPECIAL_FROM, vocab - DRAFT_SPECIAL_FROM)?;
+        let views;
+        let [low, special] = match &mtp.shortlist {
+            Some(packed) => packed,
+            None => {
+                views = [
+                    head_rows(head, 0, DRAFT_LOW_ROWS)?,
+                    head_rows(head, DRAFT_SPECIAL_FROM, vocab - DRAFT_SPECIAL_FROM)?,
+                ];
+                &views
+            }
+        };
         let low_out = out.view(0, &[1, DRAFT_LOW_ROWS])?;
         let special_out =
             out.view(DRAFT_SPECIAL_FROM, &[1, vocab - DRAFT_SPECIAL_FROM])?;
-        match (&low, &special) {
+        match (low, special) {
             (LinearWeights::Affine(l), LinearWeights::Affine(h)) => {
                 let x1 = x.view(0, &[x.numel()])?;
                 let low1 = out.view(0, &[DRAFT_LOW_ROWS])?;
@@ -958,8 +967,8 @@ impl Qwen4ExpGraphExec {
                 gguf_gemv_sets(ctx, pass, x, &[(l, &low_out), (h, &special_out)], 1)?;
             }
             _ => {
-                project_mat(ctx, pass, x, &special, &special_out, &s.dequant)?;
-                project_mat(ctx, pass, x, &low, &low_out, &s.dequant)?;
+                project_mat(ctx, pass, x, special, &special_out, &s.dequant)?;
+                project_mat(ctx, pass, x, low, &low_out, &s.dequant)?;
             }
         }
         pass.level_barrier(&[out])?;

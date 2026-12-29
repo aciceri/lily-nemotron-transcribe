@@ -54,6 +54,13 @@ Environment and CLI controls:
 - `LILY_MEMORY_GB=<GB>`: plan as if the machine had `GB` of physical RAM (for
   testing smaller-machine plans on a larger workstation).
 - `LILY_EXPERT_SLOTS=<N>`: override the planned slab slot count explicitly.
+- `LILY_NO_DRAFT_HEAD=1`: draft from the file's own LM head. By default a
+  Qwen4 GGUF whose LM head is `Q6_K`, `Q8_0`, `BF16` or `F16` gets a 4-bit copy
+  for its MTP drafts: of the whole head (273 MiB for Qwen4-35B-A3B) when at
+  least 70% of the experts stay resident, otherwise of the 98 580 rows of the
+  narrow draft vocabulary (108 MiB, and only where that is at most a sixteenth
+  of the experts' room). Drafts that need the whole vocabulary then read the
+  file's head.
 - `LILY_EXPERT_USAGE=<path>`: load an initial `expert-usage.json` ranking
   (otherwise checks `expert-usage.json` in the disk-cache directory first,
   then beside the checkpoint, falling back to an all-LRU slab when no ranking

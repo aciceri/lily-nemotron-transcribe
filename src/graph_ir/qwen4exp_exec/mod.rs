@@ -830,6 +830,10 @@ struct MtpW {
     layer: LayerW,
     mixer: HcW,
     lm_head: Option<LinearWeights>,
+    /// The narrow LM head on its own, packed to 4 bits: the ids below
+    /// [`DRAFT_LOW_ROWS`], then those from [`DRAFT_SPECIAL_FROM`] on. Drafts
+    /// that need the whole vocabulary take [`Self::head`].
+    shortlist: Option<[LinearWeights; 2]>,
 }
 
 impl MtpW {
