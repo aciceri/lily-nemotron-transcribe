@@ -1188,6 +1188,7 @@ impl Qwen4ExpGraphExec {
             &self.cfg,
             self.mtp.is_some(),
             self.kv_format,
+            self.cached_states,
             capacity,
             checkpoints,
         )

@@ -320,23 +320,6 @@ fn native_lru_share(
     }
 }
 
-fn compute_session_bytes(
-    cfg: &Qwen4ExpConfig,
-    mtp: bool,
-    kv_format: KvFormat,
-    capacity: usize,
-    checkpoints: usize,
-) -> Result<u64> {
-    compute_session_bytes_for(
-        cfg,
-        mtp,
-        kv_format,
-        CachedStates::Exact,
-        capacity,
-        checkpoints,
-    )
-}
-
 pub(super) fn compute_session_bytes_for(
     cfg: &Qwen4ExpConfig,
     mtp: bool,
@@ -388,22 +371,35 @@ pub(super) fn compute_session_bytes_for(
     Ok(bytes)
 }
 
+/// A session at its largest: all of it, and the second copy of one attention
+/// layer's cache that growing makes. Checkpoints count in the format they are
+/// kept in, as in the plan: counted as FP32 where they are INT8, each would take
+/// about 44 MiB of a Qwen4-35B-A3B context that nothing allocates.
 pub(super) fn compute_session_peak(
     cfg: &Qwen4ExpConfig,
     mtp: bool,
     kv_format: KvFormat,
+    cached_states: CachedStates,
     capacity: usize,
     checkpoints: usize,
 ) -> Result<u64> {
-    compute_session_bytes(cfg, mtp, kv_format, capacity, checkpoints)?
-        .checked_add(attn_layer_bytes(cfg, kv_format, round_capacity(capacity)?) as u64)
-        .context("Qwen4 session growth estimate overflow")
+    compute_session_bytes_for(
+        cfg,
+        mtp,
+        kv_format,
+        cached_states,
+        capacity,
+        checkpoints,
+    )?
+    .checked_add(attn_layer_bytes(cfg, kv_format, round_capacity(capacity)?) as u64)
+    .context("Qwen4 session growth estimate overflow")
 }
 
 fn compute_longest_context(
     cfg: &Qwen4ExpConfig,
     mtp: bool,
     kv_format: KvFormat,
+    cached_states: CachedStates,
     cap: usize,
     room: u64,
     checkpoints: usize,
@@ -413,13 +409,14 @@ fn compute_longest_context(
             cfg,
             mtp,
             kv_format,
+            cached_states,
             (context + LOOKAHEAD).min(MAX_SEQ),
             checkpoints,
         )
     };
     let mut context = cap;
     while context > 4096 && peak(context)? > room {
-        let capacity = round_capacity(context + LOOKAHEAD)?;
+        let capacity = round_capacity((context + LOOKAHEAD).min(MAX_SEQ))?;
         context = capacity.saturating_sub(CAPACITY_STEP + LOOKAHEAD).max(4096);
     }
     Ok(context)
@@ -2146,6 +2143,7 @@ impl Qwen4ExpGraphExec {
                     &cfg,
                     load_mtp,
                     sc.kv_format,
+                    cached_states,
                     sc.max_seq,
                     sc.checkpoints,
                 )?
@@ -3835,6 +3833,7 @@ impl Qwen4ExpGraphExec {
                 &exec.cfg,
                 mtp,
                 exec.kv_format,
+                exec.cached_states,
                 capacity,
                 checkpoints,
             )?
@@ -3854,6 +3853,7 @@ impl Qwen4ExpGraphExec {
                 &exec.cfg,
                 mtp,
                 exec.kv_format,
+                exec.cached_states,
                 exec.context_cap,
                 limit.saturating_sub(allocated).saturating_sub(df_ring_total(exec)?),
                 checkpoints,
@@ -4106,3 +4106,7 @@ pub(super) fn resolve_default_draft_depth(cfg: DraftDepthConfig) -> DraftDepthOu
         set_mtp_wide_row_invariant: true,
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_load.rs"]
+mod tests;
