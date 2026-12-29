@@ -1966,7 +1966,7 @@ impl Qwen4ExpGraphExec {
             pass,
             dst,
             dsc,
-            &self.lm_head,
+            self.draft_lm_head(),
             wide_head,
             &dsc.block_ids,
             Pos::host(base_pos),

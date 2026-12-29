@@ -1,0 +1,242 @@
+#version 460
+// Q5_K / Q6_K GEMV of m = 4..8 activation rows by 8x8x8 F32 cooperative
+// matrices (`GemvReduction::Cm8F32`), for the target trunk of a speculative
+// session on GPUs without 16x16 matrix units (Apple G13..G16).
+//
+// One subgroup computes 16 output rows (CM8_R = 2 tiles of 8) by 8 activation
+// rows over all of K: C[n][m] = sum_k W[n][k] X[m][k], with A a tile of W and B
+// a tile of X^T. Both are built in registers, element by element, so there is no
+// shared memory, no barrier and no subgroup reduction. Each code is scaled to
+// its F32 weight before the product, where `qg_g16_gemv_*` scales the sum of a
+// sub-block, so the two round differently.
+//
+// The work is the same for every m: rows past m repeat row m - 1 and are not
+// stored. So a row's sum has the same bits at m = 4..8. `qg_g16_gemv_*` does
+// more work with each row, so `cm8_select` leaves fewer than 4 rows to it.
+//
+// Which elements a lane holds is implementation-dependent
+// (GLSL_KHR_cooperative_matrix). `CM8_ROW` and `CM8_PAIR` are Borealis's map,
+// and `cm8_f32_layout_probe` checks it at startup (`MetalContext::matrix8_f32`).
+//
+// Bindings as in `qg_g16_gemv_*`: 0 X, 1..4 W, 5..8 Y, 9 K, 10..13 row bytes,
+// 14..17 N, 18 X row stride, 19 Y row stride (0: N), 20 mask of bfloat outputs.
+// Needs K % 256 == 0, 32-lane subgroups, bfloat X in rows on 16 bytes, and W in
+// rows on 16 bytes (Q5_K) or 2 (Q6_K); the caller checks all of them.
+#define LILY_PRECISE_ISOLATED
+#define LILY_BF16_BITS
+#define GLM53_NO_IQ2_XXS_DOT
+#include "common.glsl"
+#include "glm53_quant.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+#define MA coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MB coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+// Element e (0 or 1) of a lane is (CM8_ROW(lane), 2 * CM8_PAIR(lane) + e), for
+// all three uses.
+#define CM8_ROW(lane) ((((lane) >> 1u) & 3u) | (((lane) >> 2u) & 4u))
+#define CM8_PAIR(lane) (((lane) & 1u) | (((lane) >> 2u) & 2u))
+
+#ifdef KERNEL_cm8_f32_layout_probe
+#extension GL_KHR_shader_subgroup_vote : require
+
+// Loads a matrix whose element (r, c) is 8 r + c for each use, and writes 1 when
+// every lane finds the elements the GEMV expects. Dispatched as one subgroup.
+shared float probe_input[64];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint i = lane; i < 64u; i += 32u) probe_input[i] = float(i);
+    barrier();
+    MA a;
+    MB b;
+    MC c;
+    coopMatLoad(a, probe_input, 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, probe_input, 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(c, probe_input, 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    bool ok = gl_SubgroupSize == 32u && a.length() == 2 && b.length() == 2 && c.length() == 2;
+    if (ok) {
+        [[unroll]] for (uint e = 0u; e < 2u; e++) {
+            const float want = float(8u * CM8_ROW(lane) + 2u * CM8_PAIR(lane) + e);
+            ok = ok && a[e] == want && b[e] == want && c[e] == want;
+        }
+    }
+    const bool match_layout = subgroupAll(ok);
+    if (lane == 0u) U32(arg(0)).v[0] = match_layout ? 1u : 0u;
+}
+#endif
+
+#if defined(KERNEL_qg_cm8_gemv_q5_k_m4)
+#define CM8_M 4
+#elif defined(KERNEL_qg_cm8_gemv_q5_k_m5)
+#define CM8_M 5
+#elif defined(KERNEL_qg_cm8_gemv_q5_k_m6)
+#define CM8_M 6
+#elif defined(KERNEL_qg_cm8_gemv_q5_k_m7)
+#define CM8_M 7
+#elif defined(KERNEL_qg_cm8_gemv_q5_k_m8)
+#define CM8_M 8
+#elif defined(KERNEL_qg_cm8_gemv_q6_k_m4)
+#define CM8_M 4
+#define CM8_Q6K
+#elif defined(KERNEL_qg_cm8_gemv_q6_k_m5)
+#define CM8_M 5
+#define CM8_Q6K
+#elif defined(KERNEL_qg_cm8_gemv_q6_k_m6)
+#define CM8_M 6
+#define CM8_Q6K
+#elif defined(KERNEL_qg_cm8_gemv_q6_k_m7)
+#define CM8_M 7
+#define CM8_Q6K
+#elif defined(KERNEL_qg_cm8_gemv_q6_k_m8)
+#define CM8_M 8
+#define CM8_Q6K
+#endif
+
+#ifdef CM8_M
+#define CM8_R 2
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer CmU16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer CmU16x4RO { u16vec4 v[]; };
+
+// The low (hi = 0) or high bfloat of a word, widened exactly.
+float cm8_x(uint w, uint hi) { return uintBitsToFloat(hi != 0u ? (w & 0xffff0000u) : (w << 16u)); }
+
+// K is relabelled so that the lane's 2 columns of 8 A tiles are 16 consecutive
+// weights, and its row of 8 B tiles is 8 consecutive activations of 2 rows.
+#define CM8_B(b, v0, v1)                                                        \
+    [[unroll]] for (uint t = 0u; t < 8u; t++) {                                 \
+        b[t][0] = cm8_x(v0[t >> 1u], t & 1u);                                   \
+        b[t][1] = cm8_x(v1[t >> 1u], t & 1u);                                   \
+    }
+#define CM8_MMA(acc, w4, b)                                                     \
+    [[unroll]] for (uint t = 0u; t < 8u; t++) {                                 \
+        MA a;                                                                   \
+        a[0] = w4[t >> 2u][t & 3u];                                             \
+        a[1] = w4[2u + (t >> 2u)][t & 3u];                                      \
+        acc = coopMatMulAdd(a, b[t], acc);                                      \
+    }
+
+void main() {
+    const uint K = arg_u32_ro(9);
+    const uint xs = arg_u32_ro(18);
+    const uint rows_per_sg = 8u * uint(CM8_R);
+    const uint rows_per_tg = gl_NumSubgroups * rows_per_sg;
+    uint tg = gl_WorkGroupID.x, set = 0u, N = arg_u32_ro(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) { tg -= tgs; set = s + 1u; N = arg_u32_ro(15u + s); }
+    }
+    // The same in the whole subgroup, as the matrix products below need.
+    const uint n0 = (tg * gl_NumSubgroups + gl_SubgroupID) * rows_per_sg;
+    if (n0 >= N) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row = CM8_ROW(lane), p = CM8_PAIR(lane);
+    // Rows past the last repeat it: a partial tile computes them, and the store
+    // at the end skips them.
+    const uint m0 = min(2u * p, uint(CM8_M) - 1u), m1 = min(2u * p + 1u, uint(CM8_M) - 1u);
+    const uint row_bytes = arg_u32_ro(10u + set);
+    const uint64_t W = arg(1u + set);
+    uint64_t w[CM8_R];
+    [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++)
+        w[r] = W + uint64_t(min(n0 + 8u * r + row, N - 1u)) * uint64_t(row_bytes);
+
+    MC acc[CM8_R];
+    [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++) acc[r] = MC(0.0);
+
+    // Where the lane's 8 activations start in each 128, and how far on those
+    // that meet the high nibbles are.
+#ifdef CM8_Q6K
+    const uint xk = 8u * row, hi_k = 64u;
+#else
+    const uint xk = 64u * (row >> 2u) + 8u * (row & 3u), hi_k = 32u;
+#endif
+    uint64_t x0 = arg(0) + 2u * (uint64_t(m0) * uint64_t(xs) + uint64_t(xk));
+    uint64_t x1 = arg(0) + 2u * (uint64_t(m1) * uint64_t(xs) + uint64_t(xk));
+
+    const uint nb = K >> 8u;
+    [[dont_unroll]] for (uint b = 0u; b < nb; b++) {
+#ifndef CM8_Q6K
+        const uint h = p & 1u;
+        uvec4 hd[CM8_R], hb[CM8_R];
+        [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++) {
+            hd[r] = U32x4RO(w[r]).v[0];
+            hb[r] = U32x4RO(w[r]).v[1u + h];
+        }
+#else
+        float d[CM8_R];
+        [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++) d[r] = glm53_h2f(uint(CmU16RO(w[r]).v[104]));
+#endif
+        [[unroll]] for (uint g = 0u; g < 2u; g++) {
+            const uvec4 xl0 = U32x4RO(x0 + 256u * g).v[0], xl1 = U32x4RO(x1 + 256u * g).v[0];
+            const uvec4 xh0 = U32x4RO(x0 + 256u * g + 2u * hi_k).v[0], xh1 = U32x4RO(x1 + 256u * g + 2u * hi_k).v[0];
+            MB bl[8], bh[8];
+            CM8_B(bl, xl0, xl1)
+            CM8_B(bh, xh0, xh1)
+            [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++) {
+                // The lane's 16 codes from low and 16 from high nibbles, and the
+                // scale and offset of the sub-blocks they are in.
+                vec4 wl[4], wh[4];
+#ifndef CM8_Q6K
+                const uint pg = 2u * g + (p >> 1u), ssh = 16u * (pg & 1u);
+                const uvec4 q = U32x4RO(w[r]).v[3u + 2u * pg + h];
+                const uvec4 hj = hb[r] >> (2u * pg);
+                const uvec4 cl = (q & 0x0f0f0f0fu) | ((hj << 4u) & 0x10101010u);
+                const uvec4 ch = ((q >> 4u) & 0x0f0f0f0fu) | ((hj << 3u) & 0x10101010u);
+                const uint sa = hd[r].y >> ssh, sm = hd[r].z >> ssh, sx = hd[r].w >> ssh;
+                const uint sc = g != 0u ? (sx & 0x0f0fu) | ((sa >> 2u) & 0x3030u) : sa & 0x3f3fu;
+                const uint mn = g != 0u ? ((sx >> 4u) & 0x0f0fu) | ((sm >> 2u) & 0x3030u) : sm & 0x3f3fu;
+                const float d = glm53_h2f(hd[r].x & 0xffffu), dm = glm53_h2f(hd[r].x >> 16u);
+                const float s0 = d * float(sc & 63u), s1 = d * float(sc >> 8u);
+                const float z0 = -(dm * float(mn & 63u)), z1 = -(dm * float(mn >> 8u));
+#else
+                const u16vec4 l0 = CmU16x4RO(w[r] + uint64_t(64u * g + 16u * p)).v[0];
+                const u16vec4 l1 = CmU16x4RO(w[r] + uint64_t(64u * g + 16u * p)).v[1];
+                const u16vec4 u0 = CmU16x4RO(w[r] + uint64_t(128u + 32u * g + 16u * (p & 1u))).v[0];
+                const u16vec4 u1 = CmU16x4RO(w[r] + uint64_t(128u + 32u * g + 16u * (p & 1u))).v[1];
+                const uvec4 q = uvec4(pack32(l0.xy), pack32(l0.zw), pack32(l1.xy), pack32(l1.zw));
+                const uvec4 u = uvec4(pack32(u0.xy), pack32(u0.zw), pack32(u1.xy), pack32(u1.zw)) >> (2u * (p >> 1u));
+                const uvec4 cl = (q & 0x0f0f0f0fu) | ((u & 0x03030303u) << 4u);
+                const uvec4 ch = ((q >> 4u) & 0x0f0f0f0fu) | (u & 0x30303030u);
+                const u16vec4 sv = CmU16x4RO(w[r] + uint64_t(192u + 8u * g)).v[0];
+                const float s0 = d[r] * float(bitfieldExtract(int(pack32(sv.xy)), int(8u * p), 8));
+                const float s1 = d[r] * float(bitfieldExtract(int(pack32(sv.zw)), int(8u * p), 8));
+                const float z0 = -32.0 * s0, z1 = -32.0 * s1;
+#endif
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    wl[c] = fma(vec4(s0), vec4(u8vec4(unpack8(cl[c]))), vec4(z0));
+                    wh[c] = fma(vec4(s1), vec4(u8vec4(unpack8(ch[c]))), vec4(z1));
+                }
+                CM8_MMA(acc[r], wl, bl)
+                CM8_MMA(acc[r], wh, bh)
+            }
+        }
+#ifdef CM8_Q6K
+        [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++) w[r] += 210ul;
+#else
+        [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++) w[r] += 176ul;
+#endif
+        x0 += 512ul; x1 += 512ul;
+    }
+
+    const uint64_t Y = arg(5u + set);
+    const uint ysp = arg_u32_ro(19);
+    const uint64_t ys = uint64_t(ysp != 0u ? ysp : N);
+    const bool out_bf = ((arg_u32_ro(20) >> set) & 1u) != 0u;
+    [[unroll]] for (uint r = 0u; r < uint(CM8_R); r++) {
+        [[unroll]] for (uint e = 0u; e < 2u; e++) {
+            const uint n = n0 + 8u * r + row, m = 2u * p + e;
+            const float v = acc[r][e];
+            if (n < N && m < uint(CM8_M)) {
+                const uint64_t i = uint64_t(m) * ys + uint64_t(n);
+                if (out_bf) U16(Y + 2u * i).v[0] = bf16_bits(v);
+                else F32(Y + 4u * i).v[0] = v;
+            }
+        }
+    }
+}
+#endif

@@ -134,7 +134,11 @@ fn matrix_unit_kernels_are_refused_without_matrix_units() {
             || (needs_cmat
                 && !ctx.dev.matrix_units
                 && !ctx.matrix8_bf16()
-                && !ctx.matrix8_f16())
+                && !ctx.matrix8_f16()
+                && !ctx.dev.matrix8_f32_hw)
+            || (!ctx.matrix8_f32()
+                && (name.starts_with("qg_cm8_gemv_")
+                    || (name == "cm8_f32_layout_probe" && !ctx.dev.matrix8_f32_hw)))
             || (!ctx.matrix16_int8()
                 && !(ctx.dev.matrix16_int8_hw && name == "cmat_i8_layout_probe")
                 && spirv_needs_matrix16_int8(&words))
@@ -192,6 +196,67 @@ fn matrix16_needs_every_16x16_product() {
     }
     assert!(!matrix16(&[m5[0], m5[1], m5[2].scope(vk::ScopeKHR::WORKGROUP)]));
     assert!(!matrix16(&[m5[0], m5[1], m5[2].c_type(T::FLOAT32)]));
+}
+
+/// The F32 GEMVs need the 8 x 8 x 8 product with every operand in f32 and
+/// subgroup scope.
+#[test]
+fn cm8_f32_needs_the_all_f32_subgroup_product() {
+    use vk::ComponentTypeKHR as T;
+    let f32_8 = vk::CooperativeMatrixPropertiesKHR::default()
+        .m_size(8)
+        .n_size(8)
+        .k_size(8)
+        .a_type(T::FLOAT32)
+        .b_type(T::FLOAT32)
+        .c_type(T::FLOAT32)
+        .result_type(T::FLOAT32)
+        .scope(vk::ScopeKHR::SUBGROUP);
+    assert!(!matrix8_f32(&[]));
+    for (what, shape) in [
+        ("f16 A", f32_8.a_type(T::FLOAT16)),
+        ("f16 B", f32_8.b_type(T::FLOAT16)),
+        ("f16 C", f32_8.c_type(T::FLOAT16)),
+        ("f16 result", f32_8.result_type(T::FLOAT16)),
+        ("workgroup scope", f32_8.scope(vk::ScopeKHR::WORKGROUP)),
+        ("16 rows", f32_8.m_size(16)),
+        ("16 columns", f32_8.n_size(16)),
+        ("16 inner", f32_8.k_size(16)),
+    ] {
+        assert!(!matrix8_f32(&[shape]), "{what}");
+        assert!(matrix8_f32(&[shape, f32_8]), "{what}, then the f32 shape");
+    }
+}
+
+/// Every Apple G13..G16 has the shape and the layout, unless a switch kept the
+/// probe from running. It never runs on GPUs with matrix units. Without a
+/// confirmed layout the GEMVs are refused and nothing selects them.
+#[test]
+fn cm8_f32_gemvs_run_only_with_a_confirmed_layout() {
+    let ctx = MetalContext::new().expect("context");
+    // `g16` is false under `LILY_G16_KERNELS=0`.
+    let probed =
+        ctx.g16() && !ctx.matrix_units() && crate::kernels::linear::qg_cm8_enabled();
+    assert_eq!(
+        ctx.matrix8_f32(),
+        probed,
+        "8x8 F32 shape {}: the layout is confirmed on an Apple G13..G16 and \
+         nowhere else",
+        ctx.dev.matrix8_f32_hw
+    );
+    if ctx.matrix8_f32() {
+        ctx.dev.module("qg_cm8_gemv_q5_k_m6").expect("module of a confirmed layout");
+    }
+    // Each context has a device of its own, so no other test sees this.
+    ctx.dev.matrix8_f32.store(false, Ordering::Relaxed);
+    for name in ["qg_cm8_gemv_q5_k_m4", "qg_cm8_gemv_q6_k_m8"] {
+        let err = ctx.dev.module(name).expect_err(name).to_string();
+        assert!(err.contains("which this GPU lacks"), "{name}: {err}");
+    }
+    assert_eq!(
+        crate::kernels::qwen_gguf::trunk_gemv_reduction(&ctx, true),
+        crate::kernels::qwen_gguf::GemvReduction::Standard
+    );
 }
 
 /// Static IQ lookup tables are packed at the exact byte offsets declared in

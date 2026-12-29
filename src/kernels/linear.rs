@@ -334,6 +334,12 @@ pub(crate) fn qg_cmat_bf16_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag_default_on("LILY_QG_CMAT_BF16"))
 }
 
+/// Shared `LILY_QG_CM8` override (default on unless set to `"0"`).
+pub(crate) fn qg_cm8_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_default_on("LILY_QG_CM8"))
+}
+
 /// Shared `LILY_Q8_OZAKI` override (default on unless set to `"0"`).
 pub(crate) fn q8_ozaki_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

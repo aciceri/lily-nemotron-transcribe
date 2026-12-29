@@ -43,6 +43,7 @@ impl LoadedGraph {
                 layout: head.layout,
                 mlx: None,
                 lora: None,
+                reduction: head.reduction,
             };
             let special = QWeight {
                 t: head.t.view(spec_off, &[spec_rows * head.row_bytes])?,
@@ -53,6 +54,7 @@ impl LoadedGraph {
                 layout: head.layout,
                 mlx: None,
                 lora: None,
+                reduction: head.reduction,
             };
             let low_out = spec_sc.mtp_narrow_logits.view(0, &[DRAFT_LOW_ROWS])?;
             let spec_out =

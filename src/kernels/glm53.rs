@@ -85,6 +85,22 @@ pub enum QWeightLayout {
     Q4KNaxTile16x32,
 }
 
+/// How a `Q5_K`/`Q6_K` GEMV sums its rows without matrix units. Both compute in
+/// F32 from the same codes and scales but round at different places, so their
+/// outputs differ in the last bits. A weight carries one of them for the whole
+/// session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GemvReduction {
+    /// The kernels a GEMV takes by its type, shape and GPU (`qg_g16_gemv_*`,
+    /// or `qg_gemv_*` where those do not fit). They do more work with each row.
+    #[default]
+    Standard,
+    /// `qg_cm8_gemv_*` for 4 to 8 rows: 8x8 F32 cooperative matrices, whose work
+    /// does not grow with the rows. Fewer rows take the `Standard` kernels, so a
+    /// row's bits differ between a short and a long verify pass.
+    Cm8F32,
+}
+
 /// Whether load-time `Q8_0` NAX-tile repacking is enabled (CLI flag or
 /// `LILY_REPACK_Q8=1`).
 pub fn repack_q8_enabled(flag: bool) -> bool {
@@ -140,6 +156,8 @@ pub struct QWeight {
     pub mlx: Option<crate::weights::QuantWeights>,
     /// Optional runtime LoRA adapter (`None` when `--lora` is not passed).
     pub lora: Option<crate::lora::LoraAttachment>,
+    /// How a small `Q5_K`/`Q6_K` GEMV of this weight sums its rows.
+    pub reduction: GemvReduction,
 }
 
 impl QWeight {
@@ -159,6 +177,7 @@ impl QWeight {
             layout: QWeightLayout::RowMajor,
             mlx: None,
             lora: None,
+            reduction: GemvReduction::default(),
         })
     }
 
@@ -183,6 +202,7 @@ impl QWeight {
             layout: QWeightLayout::RowMajor,
             mlx: Some(qw),
             lora,
+            reduction: GemvReduction::default(),
         })
     }
 
@@ -208,6 +228,7 @@ impl QWeight {
             layout: QWeightLayout::Q8_0NaxTile16x32,
             mlx: None,
             lora: None,
+            reduction: GemvReduction::default(),
         })
     }
 
@@ -233,6 +254,7 @@ impl QWeight {
             layout: QWeightLayout::Q4KNaxTile16x32,
             mlx: None,
             lora: None,
+            reduction: GemvReduction::default(),
         })
     }
 

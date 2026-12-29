@@ -190,13 +190,13 @@ pub(super) fn dispatch_gguf_gemv_grouped(
         }
         group.clear();
         let (w0, _y0) = sets[i];
-        let key = (w0.ty, w0.layout, w0.cols, w0.row_bytes);
+        let key = (w0.ty, w0.layout, w0.cols, w0.row_bytes, w0.reduction);
         for j in i..sets.len() {
             if done[j] {
                 continue;
             }
             let (wj, yj) = sets[j];
-            if (wj.ty, wj.layout, wj.cols, wj.row_bytes) == key {
+            if (wj.ty, wj.layout, wj.cols, wj.row_bytes, wj.reduction) == key {
                 done[j] = true;
                 group.push((wj, yj));
                 if group.len() == 4 {

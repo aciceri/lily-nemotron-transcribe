@@ -428,7 +428,9 @@ impl Qwen4ExpGraphExec {
         }
         self.draft_gate
             && drafts < CONCURRENT_ROWS_MAX
-            && (self.cfg.gguf_down_cols.is_none() || self.g16_row_invariant)
+            && (self.cfg.gguf_down_cols.is_none()
+                || self.g16_row_invariant
+                || self.hybrid_reduction)
     }
 
     fn has_drafter(&self) -> bool {
@@ -731,7 +733,7 @@ impl Qwen4ExpGraphExec {
         gate_step: Option<usize>,
     ) -> Result<Tensor> {
         let vocab = self.cfg.vocab_size;
-        let head = mtp.head(&self.lm_head);
+        let head = mtp.head(self.draft_lm_head());
         let narrow = sp.draft_logits.as_ref().filter(|_| !wide && !head.has_lora());
         let Some(out) = narrow else {
             let logits = sp.logits.view(0, &[1, vocab])?;
@@ -2214,7 +2216,7 @@ impl Qwen4ExpGraphExec {
                 &pass,
                 dst,
                 dsc,
-                &self.lm_head,
+                self.draft_lm_head(),
                 self.draft_wide(state),
                 &dsc.block_ids,
                 Pos::host(state.pos),
@@ -2385,7 +2387,7 @@ impl Qwen4ExpGraphExec {
                     &pass,
                     dst,
                     dsc,
-                    &self.lm_head,
+                    self.draft_lm_head(),
                     self.draft_wide(state),
                     &dsc.block_ids,
                     base_pos,
@@ -2408,7 +2410,7 @@ impl Qwen4ExpGraphExec {
                     &pass,
                     dst,
                     dsc,
-                    &self.lm_head,
+                    self.draft_lm_head(),
                     self.draft_wide(state),
                     &dsc.block_ids,
                     base_pos,
@@ -2430,7 +2432,7 @@ impl Qwen4ExpGraphExec {
                     &pass,
                     dst,
                     dsc,
-                    &self.lm_head,
+                    self.draft_lm_head(),
                     self.draft_wide(state),
                     &dsc.block_ids,
                     base_pos,

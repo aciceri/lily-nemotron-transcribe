@@ -114,9 +114,10 @@ use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::ple;
 use crate::kernels::qsa::{self, INDEXER_D, SparseAttnRoute, SparseSplitScratch};
 use crate::kernels::qwen_gguf::{
-    GEMV_MAX_ROWS, GEMV_MAX_ROWS_WIDE, HcInjectTarget, QWeight, dequant_bf16,
-    g16_verify_enabled, gemv_supports_wide, hc_read_gguf, moe_verify_grouped_supports,
-    use_g16_kernels, use_g16_moe,
+    GEMV_MAX_ROWS, GEMV_MAX_ROWS_WIDE, GemvReduction, HcInjectTarget, QWeight,
+    cm8_reads_weight, dequant_bf16, g16_verify_enabled, gemv_supports_wide,
+    hc_read_gguf, moe_verify_grouped_supports, trunk_gemv_reduction, use_g16_kernels,
+    use_g16_moe,
 };
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
@@ -822,6 +823,60 @@ struct LayerW {
     ffn: Box<MoeWeights>,
 }
 
+impl LayerW {
+    /// The layer's weights that GEMVs project through. The hyper-connection
+    /// reads and the routed experts have kernels of their own.
+    fn gemv_weights_mut(&mut self) -> Vec<&mut LinearWeights> {
+        let mut out = Vec::new();
+        if let Some(ple) = &mut self.ple {
+            out.extend([&mut ple.key_proj, &mut ple.value_proj]);
+        }
+        match &mut self.mixer {
+            MixerW::Gdn(g) => out.extend([
+                &mut g.in_proj,
+                &mut g.in_proj_qkv,
+                &mut g.in_proj_z,
+                &mut g.in_proj_a,
+                &mut g.in_proj_b,
+                &mut g.out_proj,
+            ]),
+            MixerW::Attn(a) => out.extend([
+                &mut a.qkv_proj,
+                &mut a.q_proj,
+                &mut a.k_proj,
+                &mut a.v_proj,
+                &mut a.o_proj,
+                &mut a.indexer.qk_proj,
+            ]),
+        }
+        let f = &mut *self.ffn;
+        out.extend([
+            &mut f.gate,
+            &mut f.shared_gate,
+            &mut f.shared.gate_up_proj,
+            &mut f.shared.gate_proj,
+            &mut f.shared.up_proj,
+            &mut f.shared.down_proj,
+        ]);
+        // The next layer's router shares a dispatch with this layer's.
+        out.extend(f.ahead.as_mut().map(|(gate, _)| gate));
+        out
+    }
+}
+
+/// Gives the parts of `w` the `Cm8F32` kernels can read the reduction
+/// `reduction`; the others have only one. Returns whether there were any.
+fn set_reduction(w: &mut LinearWeights, reduction: GemvReduction) -> bool {
+    let mut any = false;
+    if let LinearWeights::Gguf(g) = w {
+        for p in g.parts.iter_mut().filter(|p| cm8_reads_weight(p)) {
+            p.reduction = reduction;
+            any = true;
+        }
+    }
+    any
+}
+
 struct MtpW {
     norm_embedding: Tensor,
     norm_hidden: Tensor,
@@ -877,6 +932,9 @@ pub(crate) struct Qwen4ExpGraphExec {
     embed_tokens: LinearWeights,
     embed_paged: Option<Arc<PagedEmbed>>,
     lm_head: LinearWeights,
+    /// `lm_head` for the drafts, which keep [`GemvReduction::Standard`]: the
+    /// same buffer, set only in a session whose trunk takes `Cm8F32`.
+    draft_lm_head: Option<LinearWeights>,
     final_mixer: HcW,
     layers: Vec<LayerW>,
     mtp: Option<Box<MtpW>>,
@@ -915,6 +973,15 @@ pub(crate) struct Qwen4ExpGraphExec {
     g16_row_invariant: bool,
     mtp_wide_row_invariant: bool,
     wide_row_invariant: bool,
+    /// Whether the trunk verifies [`GEMV_MAX_ROWS_WIDE`] rows in one pass. It
+    /// sizes batched drafts and, unlike `wide_row_invariant`, says nothing
+    /// about bits.
+    wide_verify: bool,
+    /// Whether trunk weights take [`GemvReduction::Cm8F32`], so that a row's
+    /// bits depend on the rows of its pass. The three `row_invariant` flags are
+    /// then false, but the confidence gate may still cut a chain: the output
+    /// depends on the row counts with or without it.
+    hybrid_reduction: bool,
     hc_unfused: bool,
     hc_prefill_unfused: bool,
     hc_fuse_inj: bool,
@@ -931,6 +998,11 @@ pub(crate) struct Qwen4ExpGraphExec {
 }
 
 impl Qwen4ExpGraphExec {
+    /// The trunk's LM head as the draft passes read it.
+    fn draft_lm_head(&self) -> &LinearWeights {
+        self.draft_lm_head.as_ref().unwrap_or(&self.lm_head)
+    }
+
     pub(in crate::graph_ir) fn decode_limits(
         &self,
     ) -> crate::graph_ir::engine::DecodeLimits {
@@ -1496,3 +1568,7 @@ mod burst_copy_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/graph_ir/qwen4exp_layer_major.rs"]
 mod layer_major_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_trunk_reduction.rs"]
+mod trunk_reduction_tests;

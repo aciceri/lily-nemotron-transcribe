@@ -18,7 +18,9 @@ prefill GEMMs, 8-lanes/row decode GEMVs (32 lanes/row for `Q5_K` and `Q6_K` with
 `Q8_0` / parallel-epilogue `K`-quant hyper-connection reads, and automatic
 Linux `accel/ane` ABI v3 `dma-buf` + `SYNC_FD` dense prefill offload on
 H16/H17 ANE devices, all with zero `BFloat16TypeKHR` or
-`CooperativeMatrixKHR` SPIR-V capabilities).
+`CooperativeMatrixKHR` SPIR-V capabilities; only the
+[`Cm8F32` GEMVs](#cm8f32-gemvs-in-speculative-sessions) of a speculative session
+on M1 to M4 declare `CooperativeMatrixKHR`).
 
 ## Architecture
 
@@ -233,6 +235,7 @@ Unset or unrecognized values keep the defaults.
 | `LILY_FUSED_PRODUCER_I8_PREP` | On | Quantize activations inside gated RMSNorm or attention gating before eligible affine Q4/Q8 output projections. |
 | `LILY_FUSED_PRODUCER_I8_G64` | Off | Use groups of 64 for those fused producers. Lily ignores this setting and omits it from the log if either of the preceding two switches is off. |
 | `LILY_FUSED_MIXER_HC_WIDE` | On | Extend mixer hyper-connection fusion from 8 to 16 rows. |
+| `LILY_QG_CM8` | On | Use the `Cm8F32` GEMVs for 4 to 8 rows in the target trunk of a speculative session on M1 to M4 ([below](#cm8f32-gemvs-in-speculative-sessions)). Only `0` turns it off, and it is not logged. |
 
 Fused producers default to groups of 32 to preserve greedy output. In the
 [original M5 Ultra comparison](https://github.com/aurora-silicon/aurora-lily/pull/325)
@@ -328,6 +331,32 @@ GGUF SSD expert streaming (`src/experts/expert_store.rs`, `expert_cache.rs`,
 `lily-qwen38 selfcheck` on the full 40-layer model at stock `gpu_mem_limit_pct=0`
 passed with zero flags (argmax `271 == 271`, KL `6.09e-3`, finite, 0 stale reads,
 0 timed-out waits).
+
+### `Cm8F32` GEMVs in speculative sessions
+
+With drafts on (`--mtp-drafts` / `--drafts` above 0), the target trunk's `Q5_K`
+and `Q6_K` GEMVs on M1 to M4 take `qg_cm8_gemv_*` (`qwen_gguf_cm8_gemv.comp`) for
+4 to 8 rows: 8x8x8 F32 cooperative matrices. They do the same work at every row
+count, while the standard kernels (`qg_g16_gemv_*`) do more with each row, so 1
+to 3 rows stay on those. A verify pass has one row more than drafts: a single
+stream at `--mtp-drafts 2` stays on the standard kernels, while deeper drafts,
+copied drafts and batched verify can take `Cm8F32`. The split at 4 rows has not
+been timed against the standard kernels yet, nor has the mode end to end.
+
+The mode is chosen once, when the model loads. It needs `shaderInt8`, the F32
+8x8x8 subgroup shape, and a startup probe that finds the matrix elements in the
+lanes the shader expects; otherwise the session stays on the standard kernels.
+So do sessions with `--drafts 0`, the MTP layer, the draft head, and GPUs with
+matrix units (M5), which skip the probe. `--kernel-profile` shows which kernels
+ran.
+
+**Parity:** both paths compute in F32 but round at different places, so logits
+differ in the last bits and a near tie can pick another token. A row's bits
+depend on whether its pass had fewer than 4 rows, so greedy output and digests
+are no longer guaranteed to match `--drafts 0` or another `--mtp-drafts`. The M1
+and M4 digest matches in this document were measured before this mode.
+`LILY_QG_CM8=0` turns it off together with its probe, and gives the other arm of
+an A/B on one binary.
 
 ### ANE prefill A/B (M4 Air, `H16` `/dev/accel/accel0`, `int8`, `dma-buf` + `SYNC_FD`)
 

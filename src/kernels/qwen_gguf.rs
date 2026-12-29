@@ -22,7 +22,7 @@ use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
-pub use crate::kernels::glm53::QWeight;
+pub use crate::kernels::glm53::{GemvReduction, QWeight};
 
 /// GLSL only (Linux): the Metal versions do not exist.
 const SOURCE: &str = "";
@@ -606,6 +606,88 @@ fn g16_k4_i8_eligible(
         && matches!(ty, GgmlType::Q5K | GgmlType::Q6K)
 }
 
+/// The reduction a session's target trunk takes ([`GemvReduction`]), chosen
+/// once when the model loads. Only a speculative session verifies enough rows
+/// at a time for `Cm8F32` ([`CM8_MIN_ROWS`]); without drafts every step is one
+/// row. `LILY_QG_CM8=0` keeps `Standard` in both, and so do GPUs with matrix
+/// units, where [`MetalContext::matrix8_f32`] is false.
+pub fn trunk_gemv_reduction(ctx: &MetalContext, speculative: bool) -> GemvReduction {
+    let cm8 =
+        speculative && !ctx.matrix_units() && ctx.shader_int8() && ctx.matrix8_f32();
+    if cm8 { GemvReduction::Cm8F32 } else { GemvReduction::Standard }
+}
+
+/// Whether rows of `ty` that start `offset` bytes into their buffer, `row_bytes`
+/// apart, are aligned to what the `Cm8F32` kernels load at once. That is 16 bytes
+/// for `Q5_K`, whose superblocks take 176, and 2 for `Q6_K`, whose superblocks
+/// take 210. No other type has such a kernel.
+fn cm8_rows_aligned(ty: GgmlType, offset: usize, row_bytes: usize) -> bool {
+    let align = match ty {
+        GgmlType::Q5K => 16,
+        GgmlType::Q6K => 2,
+        _ => return false,
+    };
+    offset.is_multiple_of(align) && row_bytes.is_multiple_of(align)
+}
+
+/// Whether the `Cm8F32` GEMVs can read `w`.
+pub fn cm8_reads_weight(w: &QWeight) -> bool {
+    cm8_rows_aligned(w.ty, w.t.binding().1, w.row_bytes)
+        && w.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+        && w.cols > 0
+        && w.cols.is_multiple_of(256)
+}
+
+/// Fewest rows a [`GemvReduction::Cm8F32`] weight takes its own kernels for.
+/// They do the work of eight rows at every row count, while the `Standard`
+/// kernels do less for fewer rows.
+const CM8_MIN_ROWS: usize = 4;
+
+/// The `Cm8F32` kernel for sets that all carry that reduction, with its rows
+/// per threadgroup and threads. `None` leaves them to the `Standard` kernels:
+/// fewer than [`CM8_MIN_ROWS`] rows, more than eight, an `x` that is not bfloat16
+/// or is off 16 bytes, or a weight [`cm8_reads_weight`] refuses. The trunk's
+/// activation rows are whole tensors of `cols % 256 == 0` bfloats and its weights
+/// were checked when they got their reduction, so for them only the row count
+/// decides.
+fn cm8_select(
+    ctx: &MetalContext,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    x_row_stride: usize,
+) -> Option<(&'static str, usize, usize)> {
+    macro_rules! rows4_8 {
+        ($t:literal) => {
+            [
+                concat!("qg_cm8_gemv_", $t, "_m4"),
+                concat!("qg_cm8_gemv_", $t, "_m5"),
+                concat!("qg_cm8_gemv_", $t, "_m6"),
+                concat!("qg_cm8_gemv_", $t, "_m7"),
+                concat!("qg_cm8_gemv_", $t, "_m8"),
+            ]
+        };
+    }
+    const KERNELS: usize = GEMV_MAX_ROWS_WIDE - CM8_MIN_ROWS + 1;
+    const Q5_K: [&str; KERNELS] = rows4_8!("q5_k");
+    const Q6_K: [&str; KERNELS] = rows4_8!("q6_k");
+    let w0 = sets.first()?.0;
+    let names = if w0.ty == GgmlType::Q5K { &Q5_K } else { &Q6_K };
+    let name = *names.get(m.checked_sub(CM8_MIN_ROWS)?)?;
+    let ok = sets.iter().all(|(w, _)| {
+        w.reduction == GemvReduction::Cm8F32
+            && cm8_reads_weight(w)
+            && w.ty == w0.ty
+            && w.cols == w0.cols
+    }) && ctx.matrix8_f32()
+        && ctx.shader_int8()
+        && x.dtype() == DType::BF16
+        && x.binding().1.is_multiple_of(16)
+        && (x_row_stride * DType::BF16.size()).is_multiple_of(16);
+    // Two subgroups of 16 output rows.
+    ok.then_some((name, 32, 64))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn g16_gemv_name(
     ty: GgmlType,
@@ -1062,7 +1144,9 @@ pub fn gemv_sets_groups_x(
         && !(mixed_q8_bf16 || mixed_q8_f32)
         && total_rows >= 16;
     let k4_i8_ok = g16_k4_i8_eligible(sel_ty, k, ctx.shader_int8(), ctx.matrix_units());
-    let g16_sel = if g16_kernels_enabled()
+    let g16_sel = if let Some(cm8) = cm8_select(ctx, sets, x, m, x_row_stride) {
+        Some(cm8)
+    } else if g16_kernels_enabled()
         && (split == 1 || r4_q8_ok || k4_i8_ok)
         && (total_rows >= 32 || r4_q8_ok || k4_i8_ok || m > GEMV_MAX_ROWS)
         && ctx.max_workgroup_invocations() >= 256
@@ -1611,7 +1695,9 @@ fn gemv_sets_inner(
     let r4_q8_ok =
         sel_ty == GgmlType::Q8_0 && ctx.shader_int8() && !mixed_q8 && total_rows >= 16;
     let k4_i8_ok = g16_k4_i8_eligible(sel_ty, k, ctx.shader_int8(), ctx.matrix_units());
-    let g16_sel = if g16_kernels_enabled()
+    let g16_sel = if let Some(cm8) = cm8_select(ctx, sets, x, m, x_row_stride) {
+        Some(cm8)
+    } else if g16_kernels_enabled()
         && (split == 1 || r4_q8_ok || k4_i8_ok)
         && (total_rows >= 32 || r4_q8_ok || k4_i8_ok || m > GEMV_MAX_ROWS)
         && ctx.max_workgroup_invocations() >= 256
@@ -1653,6 +1739,7 @@ fn gemv_sets_inner(
             w.cols == k && (w.ty == w0.ty || mixed_q8),
             "GEMV sets of different types or widths"
         );
+        ensure!(w.reduction == w0.reduction, "GEMV sets of different reductions");
         let stride = y_row_stride.unwrap_or(w.rows);
         ensure!(y.numel() >= (m - 1) * stride + w.rows, "GEMV output of {}", y.numel());
         match y.dtype() {

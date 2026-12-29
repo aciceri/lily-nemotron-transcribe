@@ -227,6 +227,7 @@ impl Gemma4GraphExec {
                 layout: QWeightLayout::RowMajor,
                 mlx: None,
                 lora: None,
+                reduction: Default::default(),
             })
         };
         let h = cfg.hidden;
