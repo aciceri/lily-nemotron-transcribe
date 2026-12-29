@@ -13,7 +13,8 @@ grouped-MoE dequant, subgroup gated RMSNorm, spill-free tiled PLE conv1d,
 128B-coalesced decode GEMVs, 1-row `Q8_0` / fused BF16 hyper-connection reads,
 and register-resident 256-TG GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using direct-FP16
 half-block fused-dequant dense prefill GEMMs, single-pass 32×128 grouped-MoE
-prefill GEMMs, 8-lanes/row decode GEMVs, shared-LUT IQ MoE decode, 2-row
+prefill GEMMs, 8-lanes/row decode GEMVs (32 lanes/row for `Q5_K` and `Q6_K` with
+`shaderInt8`), shared-LUT IQ MoE decode, 2-row
 `Q8_0` / parallel-epilogue `K`-quant hyper-connection reads, and automatic
 Linux `accel/ane` ABI v3 `dma-buf` + `SYNC_FD` dense prefill offload on
 H16/H17 ANE devices, all with zero `BFloat16TypeKHR` or
