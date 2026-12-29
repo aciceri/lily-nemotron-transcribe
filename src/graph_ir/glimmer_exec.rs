@@ -2424,7 +2424,7 @@ impl GlimmerGraphExec {
             for run in runs {
                 let (k, v) = run.state.core.row_major_kv(i)?;
                 let window = if l.is_local { l.window } else { 0 };
-                let width = if is_blocks {
+                let width = if is_blocks && !attn::small_matrices(ctx) {
                     attn::run_width(
                         run.state.pos(),
                         run.len,
@@ -2459,7 +2459,7 @@ impl GlimmerGraphExec {
                         sub.len,
                         sub.state.pos() + within,
                         window,
-                        sub.len > VERIFY && ctx.matrix_units(),
+                        sub.len > VERIFY,
                     )?;
                 }
             }

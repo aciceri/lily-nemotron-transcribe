@@ -1,0 +1,208 @@
+#version 460
+// Attention of a prompt's rows for Muse Glimmer on GPUs without matrix units,
+// through 8x8 matrices (32 query heads on 2 K/V heads of 128 channels).
+//
+// A subgroup takes eight query heads of one row and goes through the keys eight
+// at a time: scores = Q Kt, a running softmax, out += P V. The eight heads of a
+// row see the same keys, so there is no mask but at the last keys. Nothing is
+// shared with other subgroups and nothing is packed before.
+//
+// A lane holds the elements (row8, 2 pair) and (row8, 2 pair + 1) of a matrix,
+// whatever its use, so the scores of a block are already the left operand for
+// the values. The order of the channels within Q Kt is free: channel 16 r + j
+// is row r of the j-th block, and each lane loads channels that lie together.
+//
+// `glimmer_attn_m8` is for the many rows of a prompt. For the few rows of a
+// decoding step, `glimmer_attn_m8_few` deals a row's keys out to four subgroups,
+// which meet in shared memory. How they are dealt out depends on the row alone, so
+// its result has the same bits in a step of any size. `glimmer_attn_m8_tree` does
+// that for the nodes of a draft tree. The keys of a node are the text and its
+// ancestors in order, so an accepted node, too, has the bits it has without a tree.
+// Many keys go to several groups, whose sums `glimmer_attn_m8_join` puts together.
+//
+// Buffers: 0 q f32 [m][32][128], 1 k f16 [slots][2][128], 2 v the same,
+//          3 out f32 [m][32][128], 4 gate f32 [m][32][128],
+//          5 the nodes on each node's path, a bit each, itself included (tree),
+//          6 the groups' sums (few, tree, join).
+// Params:  7 position of the first row (the root), 8 m, 9 slots, 10 window (0: all keys),
+//          11 the eights of heads that q, out and gate hold, 12 the first of them,
+//          13 the most groups of a row, 14 keys to a group, 15 whether there is a tree.
+// Grid:    for each row and eight heads, (m, eights), a group of 32 or, for few rows,
+//          the most groups of 128.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#define MatA coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer F16x4A { f16vec4 v[]; };
+#define UNROLL [[unroll]]
+#define BLOCKS 16u     // of eight channels
+#define MOST 16u       // groups for a row
+#define INFINITY (1.0 / 0.0)
+
+// How many groups share the keys of a row.
+uint groups_of(uint count) { return clamp(count / arg_u32(14), 1u, MOST); }
+// A lane's part of a group's sums.
+struct Sums { vec2 top; vec2 o[BLOCKS]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer SumsA { Sums v[]; };
+
+// Gives eight heads of a row their sums' weighted means, times their gates.
+void put(const vec2 o[BLOCKS], float sum, uint at) {
+    sum += subgroupShuffleXor(sum, 1u);
+    sum += subgroupShuffleXor(sum, 8u);
+    UNROLL for (uint i = 0; i < 8; ++i) {
+        const uint e = i / 4, j = i % 4 * 4;
+        const vec4 heads = vec4(o[j][e], o[j + 1][e], o[j + 2][e], o[j + 3][e]) / sum;
+        F32x4(arg(3)).v[at + i] = heads / (1.0 + exp(-F32x4(arg(4)).v[at + i]));
+    }
+}
+
+#if defined(KERNEL_glimmer_attn_m8)
+#define PARTS 1
+#elif defined(KERNEL_glimmer_attn_m8_few)
+#define PARTS 4
+#elif defined(KERNEL_glimmer_attn_m8_tree)
+#define PARTS 4
+#define TREE
+#elif defined(KERNEL_glimmer_attn_m8_join)
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row8 = (lane >> 1 & 3u) | (lane >> 2 & 4u), pair = (lane & 1u) | (lane >> 2 & 2u);
+    const uint row = gl_WorkGroupID.x, eights = arg_u32(11), eight = gl_WorkGroupID.y, window = arg_u32(10);
+    const uint end = arg_u32(7) + (arg_u32(15) != 0u ? bitCount(U32(arg(5)).v[row]) : row + 1u);
+    const uint groups = groups_of(window != 0u ? min(end, window) : end);
+    if (groups == 1u) return;
+    const uint from = ((row * eights + eight) * arg_u32(13)) * 32u + lane;
+    float top = -INFINITY, sum = 0.0;
+    vec2 o[BLOCKS];
+    UNROLL for (uint j = 0; j < BLOCKS; ++j) o[j] = vec2(0.0);
+    [[dont_unroll]] for (uint g = 0; g < groups; ++g) top = max(top, SumsA(arg(6)).v[from + g * 32u].top.x);
+    [[dont_unroll]] for (uint g = 0; g < groups; ++g) {
+        const vec2 t = SumsA(arg(6)).v[from + g * 32u].top;
+        const float keep = exp(t.x - top);
+        sum = fma(t.y, keep, sum);
+        UNROLL for (uint j = 0; j < BLOCKS; ++j) o[j] = fma(SumsA(arg(6)).v[from + g * 32u].o[j], vec2(keep), o[j]);
+    }
+    put(o, sum, ((row * eights + eight) * 8u + row8) * 32u + pair * 8u);
+}
+#endif
+
+#ifdef PARTS
+#if PARTS > 1
+shared vec2 part_out[PARTS][32][BLOCKS];
+shared vec2 part_top[PARTS][32];
+#endif
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row8 = (lane >> 1 & 3u) | (lane >> 2 & 4u), pair = (lane & 1u) | (lane >> 2 & 2u);
+    const uint pos = arg_u32(7), m = arg_u32(8), slots = arg_u32(9), window = arg_u32(10);
+    const uint row = m - 1u - gl_WorkGroupID.x;                 // the longest first
+    const uint eights = arg_u32(11), eight = gl_WorkGroupID.y, kv = (arg_u32(12) + eight) >> 1;
+#ifdef TREE
+    uint path = U32(arg(5)).v[row];
+    const uint end = pos + bitCount(path);
+    uvec2 nodes = uvec2(0u);                                    // four bits each
+    for (uint i = 0; path != 0u; ++i) {
+        nodes[i / 8u] |= uint(findLSB(path)) << (i % 8u * 4u);
+        path &= path - 1u;
+    }
+#else
+    const uint end = pos + row + 1u;
+#endif
+    const uint first = window != 0u && end > window ? end - window : 0u, count = end - first;
+    const uint start = first % slots, blocks = (count + 7u) / 8u;
+#if PARTS > 1
+    const uint groups = groups_of(count), group = gl_WorkGroupID.z, part = gl_SubgroupID;
+    if (group >= groups) return;
+    const uint share = group * uint(PARTS) + part, shares = groups * uint(PARTS);
+#else
+    const uint share = 0u, shares = 1u;
+#endif
+    const uint begin = blocks * share / shares, stop = blocks * (share + 1u) / shares;
+    const uint at = ((row * eights + eight) * 8u + row8) * 32u + pair * 8u;
+
+    MatA Q[BLOCKS];
+    {
+        vec4 q[8];
+        UNROLL for (uint i = 0; i < 8; ++i) q[i] = F32x4(arg(0)).v[at + i] * inversesqrt(128.0);
+        UNROLL for (uint j = 0; j < BLOCKS; ++j) {
+            Q[j][0] = float16_t(q[j / 4][j % 4]);
+            Q[j][1] = float16_t(q[4 + j / 4][j % 4]);
+        }
+    }
+    MatC O[BLOCKS];
+    UNROLL for (uint j = 0; j < BLOCKS; ++j) O[j] = MatC(0.0);
+    float top = -INFINITY, sum = 0.0;
+
+    [[dont_unroll]] for (uint block = begin; block < stop; ++block) {
+        const uint k = block * 8u;
+        MatC S = MatC(0.0);
+        const uvec2 key = k + pair * 2u + uvec2(0, 1);
+        // The slots of the lane's two keys and of its row of values.
+        uvec3 slot = min(uvec3(key, k + row8), uvec3(count - 1u));
+#ifdef TREE
+        if (first + k + 8u > pos) UNROLL for (uint i = 0; i < 3; ++i) {
+            const uint node = first + slot[i] - pos;
+            if (first + slot[i] >= pos) slot[i] = pos - first + (nodes[node / 8u] >> (node % 8u * 4u) & 15u);
+        }
+#endif
+        slot += start;
+        slot -= mix(uvec3(0u), uvec3(slots), greaterThanEqual(slot, uvec3(slots)));
+        {
+            const uvec2 a = slot.xy * 64u + kv * 32u + row8 * 4u;
+            f16vec4 x[4], y[4];
+            UNROLL for (uint i = 0; i < 4; ++i) { x[i] = F16x4A(arg(1)).v[a.x + i]; y[i] = F16x4A(arg(1)).v[a.y + i]; }
+            UNROLL for (uint j = 0; j < BLOCKS; ++j) {
+                MatB B; B[0] = x[j / 4][j % 4]; B[1] = y[j / 4][j % 4];
+                S = coopMatMulAdd(Q[j], B, S);
+            }
+        }
+        const vec2 s = mix(vec2(-INFINITY), vec2(S[0], S[1]), lessThan(key, uvec2(count)));
+        float most = max(s.x, s.y);
+        most = max(most, subgroupShuffleXor(most, 1u));
+        most = max(max(most, subgroupShuffleXor(most, 8u)), top);
+        const float keep = block == begin ? 0.0 : exp(top - most);
+        const vec2 p = exp(s - most);
+        top = most;
+        sum = fma(sum, keep, p.x + p.y);
+        MatA P; P[0] = float16_t(p.x); P[1] = float16_t(p.y);
+        {
+            const uint a = slot.z * 64u + kv * 32u + pair * 8u;
+            f16vec4 x[8];
+            UNROLL for (uint i = 0; i < 8; ++i) x[i] = F16x4A(arg(2)).v[a + i];
+            UNROLL for (uint j = 0; j < BLOCKS; ++j) {
+                MatB B; B[0] = x[j / 4][j % 4]; B[1] = x[4 + j / 4][j % 4];
+                O[j][0] *= keep; O[j][1] *= keep;
+                O[j] = coopMatMulAdd(P, B, O[j]);
+            }
+        }
+    }
+
+    vec2 o[BLOCKS];
+    UNROLL for (uint j = 0; j < BLOCKS; ++j) o[j] = vec2(O[j][0], O[j][1]);
+#if PARTS > 1
+    UNROLL for (uint j = 0; j < BLOCKS; ++j) part_out[part][lane][j] = o[j];
+    part_top[part][lane] = vec2(top, sum);
+    barrier();
+    if (part != 0u) return;
+    UNROLL for (uint i = 1; i < PARTS; ++i) top = max(top, part_top[i][lane].x);
+    UNROLL for (uint i = 0; i < PARTS; ++i) {
+        // A part without keys has no top, and there is always one with keys.
+        const vec2 t = part_top[i][lane];
+        const float keep = t.x == -INFINITY ? 0.0 : exp(t.x - top);
+        sum = i == 0u ? t.y * keep : fma(t.y, keep, sum);
+        UNROLL for (uint j = 0; j < BLOCKS; ++j) o[j] = i == 0u ? o[j] * keep : fma(part_out[i][lane][j], vec2(keep), o[j]);
+    }
+    if (groups > 1u) {
+        const uint to = ((row * eights + eight) * arg_u32(13) + group) * 32u + lane;
+        SumsA(arg(6)).v[to].top = vec2(top, sum);
+        UNROLL for (uint j = 0; j < BLOCKS; ++j) SumsA(arg(6)).v[to].o[j] = o[j];
+        return;
+    }
+#endif
+    put(o, sum, at);
+}
+#endif

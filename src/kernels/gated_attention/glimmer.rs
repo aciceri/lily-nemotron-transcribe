@@ -45,6 +45,80 @@ fn prefill_attn_r() -> usize {
     })
 }
 
+/// Whether the 8x8 matrices of `glimmer_attn_m8.comp` do the attention. The result
+/// of a row then depends on no other row of the pass.
+pub(crate) fn small_matrices(ctx: &MetalContext) -> bool {
+    cfg!(target_os = "linux")
+        && !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && ctx.max_workgroup_invocations() >= 128
+        && ctx.max_workgroup_shared_memory() >= 17_408
+}
+
+/// Keys of a decoded row to a group of `glimmer_attn_m8.comp`, and the most groups.
+/// With all keys in one group, one row takes 1.21 ms a layer behind 32,768 tokens and
+/// 4.78 behind 131,072, eight rows 2.20 and 8.70; so 0.35 and 1.24, 1.93 and 7.37
+/// (G16G, 2026-12-28).
+#[cfg(target_os = "linux")]
+const SPAN: usize = 512;
+#[cfg(target_os = "linux")]
+const MOST: usize = 16;
+
+/// Floats that [`attention_m8`] needs besides its output.
+#[cfg(target_os = "linux")]
+pub(crate) fn part_scratch(rows: usize, heads: usize) -> usize {
+    rows * heads / 8 * MOST * 32 * 34
+}
+
+/// `inputs`: queries, keys, values, output, gate, the tree's paths, and scratch.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn attention_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    kernel: &'static str,
+    inputs: [&Tensor; 7],
+    rows: usize,
+    pos: usize,
+    window: usize,
+) -> Result<()> {
+    const HEADS: usize = 32;
+    let slots = inputs[1].shape()[0];
+    let end = pos + rows;
+    let keys = if window == 0 { end } else { end.min(window) };
+    let (width, groups) = if kernel == "glimmer_attn_m8" {
+        (32, 1)
+    } else {
+        ensure!(
+            inputs[6].byte_len() >= 4 * part_scratch(rows, HEADS),
+            "Glimmer attention scratch too small"
+        );
+        (128, (keys / SPAN).clamp(1, MOST))
+    };
+    let tree = kernel == "glimmer_attn_m8_tree";
+    let params =
+        [pos, rows, slots, window, HEADS / 8, 0, groups, SPAN, usize::from(tree)];
+    let params = params.map(u32_bytes);
+    let params: Vec<&[u8]> = params.iter().map(|p| p.as_slice()).collect();
+    let run = |kernel, groups, width| {
+        pass.dispatch_at(
+            &ctx.pipeline(kernel, "", MslVersion::V3_1)?,
+            &inputs.map(Tensor::binding),
+            &params,
+            Grid::Threadgroups {
+                groups: (rows, HEADS / 8, groups),
+                threadgroup: (width, 1, 1),
+            },
+        )
+    };
+    run(kernel, groups, width)?;
+    if groups > 1 {
+        pass.memory_barrier()?;
+        run("glimmer_attn_m8_join", 1, 32)?;
+    }
+    Ok(())
+}
+
 /// `u32` elements per verify row for tree-masked Ozaki `Q` tiles
 /// (`2 KV heads * 512 uvec4 = 16 KB/row`).
 pub(crate) const TREE_Q_PACK_U32_PER_ROW: usize = 2 * 512 * 4;
@@ -79,6 +153,18 @@ pub(crate) fn attention_tree(
         partial.numel() >= rows * 32 * ATTN_SPLIT_MAX_CHUNKS * 130,
         "Glimmer tree split scratch too small"
     );
+    if small_matrices(ctx) && out.dtype() == DType::F32 {
+        let inputs = [q, k, v, out, gate, tree_masks, partial];
+        return attention_m8(
+            ctx,
+            pass,
+            "glimmer_attn_m8_tree",
+            inputs,
+            rows,
+            pos,
+            window,
+        );
+    }
     if window == 0
         && out.dtype() == DType::F32
         && ctx.matrix_units()
@@ -206,14 +292,19 @@ pub(crate) fn attention(
     rows: usize,
     pos: usize,
     window: usize,
-    mu: bool,
+    prompt: bool,
 ) -> Result<()> {
     let slots = k.shape()[0];
     ensure!(
         if window == 0 { slots >= pos + rows } else { slots >= window + rows - 1 },
         "Glimmer cache too small"
     );
-    if mu {
+    if small_matrices(ctx) && out.dtype() == DType::F32 {
+        let kernel = if prompt { "glimmer_attn_m8" } else { "glimmer_attn_m8_few" };
+        let inputs = [q, k, v, out, gate, gate, partial];
+        return attention_m8(ctx, pass, kernel, inputs, rows, pos, window);
+    }
+    if prompt && ctx.matrix_units() {
         let prefill_r = prefill_attn_r();
         if window == 0
             && out.dtype() == DType::F32

@@ -69,9 +69,12 @@ turn and end of text stop generation. Raw completions keep the wire format.
   A request can resume speculation without replaying its history. Between
   speculative turns each request keeps its proposals and their probabilities.
 * Prefill uses chunks up to 512 tokens and matrix units where available.
-  Decode and verification share matrix-vector kernels. Projections with
-  matching weight types can run in a single dispatch. A fused kernel
-  applies the post-projection norm, residual add and next input norm.
+  On Linux GPUs without 16x16 matrix units that support 8x8 FP16 subgroup
+  matrices, attention uses 8x8 subgroup-matrix kernels with multi-group key
+  splitting for long-context decode. Decode and verification share
+  matrix-vector kernels. Projections with matching weight types can run in a
+  single dispatch. A fused kernel applies the post-projection norm, residual
+  add and next input norm.
 * With DFlash2 loaded, Linux GPUs with matrix units use a wide Q8_0
   kernel for target projections and the shared vocabulary head. It
   shares activation loads across four weight rows. The choice stays

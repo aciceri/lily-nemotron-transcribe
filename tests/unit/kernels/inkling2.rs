@@ -574,7 +574,10 @@ fn glimmer_split_tail_matches_cpu_and_single_rows() {
     for (value, g) in expected.iter_mut().zip(gate) {
         *value /= 1.0 + (-g).exp();
     }
-    assert_close(&actual, &expected, 1e-5, 1e-5);
+    // The 8x8 matrices take halves.
+    let small = crate::kernels::gated_attention::glimmer::small_matrices(&ctx);
+    let (absolute, relative) = if small { (2e-4, 1e-3) } else { (1e-5, 1e-5) };
+    assert_close(&actual, &expected, absolute, relative);
     for r in 0..rows {
         let (single, result) = dispatch(r, 1);
         for (i, x) in single.iter().enumerate() {
@@ -590,6 +593,193 @@ fn glimmer_split_tail_matches_cpu_and_single_rows() {
                 actual[r * width + i].to_bits(),
                 "row {r} output {i}"
             );
+        }
+    }
+}
+
+/// K or V rows of `count` positions, the last `slots` of them in a ring.
+#[cfg(target_os = "linux")]
+fn glimmer_cache(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    count: usize,
+    slots: usize,
+) -> (Vec<f32>, Tensor) {
+    let width = 2 * 128;
+    let rows: Vec<f32> = f32s(rng, count * width, -1.0, 1.0)
+        .into_iter()
+        .map(|v| half::f16::from_f32(v).to_f32())
+        .collect();
+    let mut ring = vec![half::f16::ZERO; slots * width];
+    for (i, row) in rows.chunks_exact(width).enumerate() {
+        for (to, v) in ring[i % slots * width..].iter_mut().zip(row) {
+            *to = half::f16::from_f32(*v);
+        }
+    }
+    let ring = Tensor::from_bytes(
+        ctx,
+        bytemuck::cast_slice(&ring),
+        &[slots, width],
+        DType::F16,
+    );
+    (rows, ring.unwrap())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_prompt_attention_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(20261228);
+    let width = 32 * 128;
+    // Global, then windows: not full yet, full, and wrapped around the ring.
+    for (rows, pos, window, slots) in [
+        (64, 0, 0, 64),
+        (37, 300, 0, 400),
+        (64, 100, 256, 320),
+        (64, 250, 256, 320),
+        (30, 700, 256, 320),
+        (8, 0, 0, 64),
+        (5, 130, 0, 400),
+        (8, 700, 256, 320),
+    ] {
+        let (k, tk) = glimmer_cache(&ctx, &mut rng, pos + rows, slots);
+        let (v, tv) = glimmer_cache(&ctx, &mut rng, pos + rows, slots);
+        // Scores of a few units, as real ones: the softmax has to matter.
+        let q = f32s(&mut rng, rows * width, -4.0, 4.0);
+        let gate = f32s(&mut rng, rows * width, -2.0, 2.0);
+        let tq = Tensor::from_f32(&ctx, &q, &[rows, width]).unwrap();
+        let tg = Tensor::from_f32(&ctx, &gate, &[rows, width]).unwrap();
+        let shape = [rows, 32, ATTN_SPLIT_MAX_CHUNKS, 130];
+        let partial = Tensor::zeros(&ctx, &shape, DType::F32).unwrap();
+        let q_pack = Tensor::zeros(
+            &ctx,
+            &[rows * crate::kernels::gated_attention::glimmer::TREE_Q_PACK_U32_PER_ROW],
+            DType::U32,
+        )
+        .unwrap();
+        let out = Tensor::zeros(&ctx, &[rows, width], DType::F32).unwrap();
+        run(&ctx, |p| {
+            glimmer_attention(
+                &ctx,
+                p,
+                &tq,
+                &tk,
+                &tv,
+                &tg,
+                &out,
+                &partial,
+                &q_pack,
+                rows,
+                pos,
+                window,
+                rows > 8,
+            )
+            .unwrap();
+        });
+        let scaled: Vec<_> = q.iter().map(|x| x / 128f32.sqrt()).collect();
+        let bounds: Vec<_> = (pos + 1..=pos + rows)
+            .flat_map(|end| {
+                let first = if window > 0 { end.saturating_sub(window) } else { 0 };
+                [first as u32, end as u32]
+            })
+            .collect();
+        let mut expected =
+            crate::cpu_ref::eg2_attention(&scaled, &k, &v, &bounds, 32, 2, 128, 0);
+        for (value, g) in expected.iter_mut().zip(gate) {
+            *value /= 1.0 + (-g).exp();
+        }
+        assert_close(&out.to_f32().unwrap(), &expected, 2e-3, 1e-3);
+    }
+}
+
+/// A node of a draft tree gets the bits that it gets as the last row of its path.
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_tree_attention_matches_plain_rows() {
+    use crate::kernels::gated_attention::glimmer::{attention_tree, small_matrices};
+    let ctx = ctx();
+    if !small_matrices(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261229);
+    let (width, kv) = (32 * 128, 2 * 128);
+    let parents: [usize; 8] = [0, 0, 0, 1, 1, 2, 3, 6];
+    let nodes = parents.len();
+    let mut masks = vec![1u32; nodes];
+    let mut depths = vec![0u32; nodes];
+    for n in 1..nodes {
+        masks[n] = masks[parents[n]] | 1 << n;
+        depths[n] = depths[parents[n]] + 1;
+    }
+    let words = |w: &[u32]| {
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(w), &[nodes], DType::U32).unwrap()
+    };
+    let (tm, td) = (words(&masks), words(&depths));
+    let short = [(0, 0, 64), (301, 0, 400), (700, 256, 320)];
+    // Around where the keys go to more groups.
+    let long = [(1021, 0, 1100), (1533, 0, 1600), (2600, 2048, 2200)];
+    for (pos, window, slots) in short.into_iter().chain(long) {
+        let (k, tk) = glimmer_cache(&ctx, &mut rng, pos + nodes, slots);
+        let (v, tv) = glimmer_cache(&ctx, &mut rng, pos + nodes, slots);
+        let q = f32s(&mut rng, nodes * width, -4.0, 4.0);
+        let tq = Tensor::from_f32(&ctx, &q, &[nodes, width]).unwrap();
+        let shape = [nodes, 32, ATTN_SPLIT_MAX_CHUNKS, 130];
+        let partial = Tensor::zeros(&ctx, &shape, DType::F32).unwrap();
+        let out = Tensor::zeros(&ctx, &[nodes, width], DType::F32).unwrap();
+        run(&ctx, |p| {
+            attention_tree(
+                &ctx, p, &tq, &tk, &tv, &tq, &out, &partial, &tq, &td, &tm, nodes, pos,
+                window,
+            )
+            .unwrap();
+        });
+        let tree = out.to_f32().unwrap();
+        for n in 0..nodes {
+            // The path as plain text: its rows one behind the other.
+            let path: Vec<usize> =
+                (0..nodes).filter(|i| masks[n] >> i & 1 == 1).collect();
+            let count = pos + path.len();
+            let ring = |rows: &[f32]| {
+                let mut ring = vec![half::f16::ZERO; slots * kv];
+                for i in 0..count {
+                    let from = if i < pos { i } else { pos + path[i - pos] };
+                    for (to, x) in
+                        ring[i % slots * kv..].iter_mut().zip(&rows[from * kv..][..kv])
+                    {
+                        *to = half::f16::from_f32(*x);
+                    }
+                }
+                let bytes = bytemuck::cast_slice(&ring);
+                Tensor::from_bytes(&ctx, bytes, &[slots, kv], DType::F16).unwrap()
+            };
+            let (pk, pv) = (ring(&k), ring(&v));
+            let row = tq.view(n * width, &[1, width]).unwrap();
+            let one = Tensor::zeros(&ctx, &[1, width], DType::F32).unwrap();
+            run(&ctx, |p| {
+                glimmer_attention(
+                    &ctx,
+                    p,
+                    &row,
+                    &pk,
+                    &pv,
+                    &row,
+                    &one,
+                    &partial,
+                    &tq,
+                    1,
+                    count - 1,
+                    window,
+                    false,
+                )
+                .unwrap();
+            });
+            let same = one
+                .to_f32()
+                .unwrap()
+                .iter()
+                .zip(&tree[n * width..][..width])
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "node {n} at {pos}, window {window}");
         }
     }
 }
