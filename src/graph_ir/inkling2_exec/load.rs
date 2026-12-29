@@ -42,6 +42,43 @@ pub(super) fn pack_expert_slots(
     }
 }
 
+/// Rows a prompt chunk widens to under a memory limit on GPUs with 8x8 but no
+/// 16x16 matrices, where every expert is resident: at 256 rows an expert
+/// averages 16 pairs, half a tile of the grouped GEMMs.
+const RESIDENT_PREFILL_ROWS: usize = 512;
+
+/// The prompt chunk that `raw`, the value of `LILY_PREFILL_CHUNK`, asks for: a
+/// power of two from 32 to [`PREFILL_CHUNK`]. Other values keep the default, as
+/// other models read the variable with other bounds.
+pub(super) fn requested_prefill_rows(raw: Option<&str>) -> Option<usize> {
+    let rows: usize = raw?.trim().parse().ok()?;
+    (rows.is_power_of_two() && (32..=PREFILL_CHUNK).contains(&rows)).then_some(rows)
+}
+
+/// Widens `fit`, the `(rows, allocated bytes, context)` chosen from `start_rows`
+/// down, to [`RESIDENT_PREFILL_ROWS`] where that costs a session no context:
+/// `probe` gives the bytes and context of the wider chunk, and only context up
+/// to `max_seq` counts. A fit that had to narrow stays, and so does one whose
+/// wider probe fails.
+pub(super) fn widen_prefill_rows(
+    fit: (usize, u64, usize),
+    start_rows: usize,
+    max_seq: usize,
+    probe: impl FnOnce(usize) -> Result<(u64, usize)>,
+) -> (usize, u64, usize) {
+    let (rows, _, context) = fit;
+    if rows != start_rows || rows >= RESIDENT_PREFILL_ROWS {
+        return fit;
+    }
+    let usable = |context: usize| context.min(max_seq.max(1));
+    match probe(RESIDENT_PREFILL_ROWS) {
+        Ok((allocated, wide)) if usable(wide) >= usable(context) => {
+            (RESIDENT_PREFILL_ROWS, allocated, wide)
+        }
+        _ => fit,
+    }
+}
+
 fn view_f32(mapped: &Mapped, name: &str) -> Result<Tensor> {
     let (buf, at, info) = mapped.get(name)?;
     ensure!(info.ty == GgmlType::F32, "tensor {name} expected F32, got {:?}", info.ty);
@@ -2784,7 +2821,13 @@ impl Inkling2GraphExec {
         dflash2_dir: Option<PathBuf>,
         mmproj_path: Option<PathBuf>,
     ) -> Result<()> {
-        if !ctx.matrix_units() {
+        // An explicit chunk is honored as far as the limit allows, at the cost
+        // of context or expert slots.
+        let requested_rows =
+            requested_prefill_rows(std::env::var("LILY_PREFILL_CHUNK").ok().as_deref());
+        if let Some(rows) = requested_rows {
+            self.prefill_rows = rows;
+        } else if !ctx.matrix_units() {
             self.prefill_rows =
                 plan::prefill_rows_for_limit(self.prefill_rows, self.memory_limit);
         }
@@ -3009,23 +3052,36 @@ impl Inkling2GraphExec {
         // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
         if let Some(limit) = self.memory_limit {
             let start_rows = self.prefill_rows;
+            let widen = requested_rows.is_none()
+                && ctx.matrix8_f16()
+                && !ctx.matrix_units()
+                && self.expert_cache.is_none();
             let (rows, allocated, ctx_len) = fit_with_ane_fallback(
                 self,
                 "inkling2 ane",
                 |m| {
                     let before = ctx.current_allocated();
                     let resident = (before + m.ane_non_vulkan_bytes()) as u64;
-                    select_prefill_rows_for_limit(
+                    let probe = |rows: usize| -> Result<u64> {
+                        let scratch = plan::scratch_bytes(ctx, before, || {
+                            Inkling2GraphBatchScratch::new_with_rows(ctx, m, rows)
+                        })?;
+                        Ok(resident + scratch)
+                    };
+                    let fit = select_prefill_rows_for_limit(
                         start_rows,
                         limit,
-                        |rows| {
-                            let scratch = plan::scratch_bytes(ctx, before, || {
-                                Inkling2GraphBatchScratch::new_with_rows(ctx, m, rows)
-                            })?;
-                            Ok(resident + scratch)
-                        },
+                        probe,
                         |allocated| m.fit_context(limit, allocated, checkpoints),
-                    )
+                    )?;
+                    if !widen {
+                        return Ok(fit);
+                    }
+                    Ok(widen_prefill_rows(fit, start_rows, max_seq, |rows| {
+                        let allocated = probe(rows)?;
+                        let context = m.fit_context(limit, allocated, checkpoints)?;
+                        Ok((allocated, context))
+                    }))
                 },
                 |m, _| {
                     let mut dropped = false;

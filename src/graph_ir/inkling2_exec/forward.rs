@@ -3,6 +3,49 @@
 
 use super::*;
 
+/// [`linear_bx`] for an attention projection: prompt runs over IQ4_XS weights
+/// take the cooperative-matrix GEMM where the GPU has 8x8x8 matrices only.
+pub(super) fn project_bx(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    xb: Option<&Tensor>,
+    y: &Tensor,
+    rows: usize,
+) -> Result<()> {
+    if ik::gemm_iq4_xs_m8_supported(ctx, w, x, y, rows) {
+        ik::gemm_iq4_xs_m8(ctx, pass, w, x, y, rows)?;
+        return crate::lora::apply_lora_qweight_sets(ctx, pass, &[(w, y)], x, rows);
+    }
+    linear_bx(ctx, pass, w, x, xb, y, rows)
+}
+
+/// [`linear_multi_bx`] with the choice of [`project_bx`] for each weight.
+pub(super) fn project_multi_bx(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    xb: Option<&Tensor>,
+    sets: &[(&QWeight, &Tensor)],
+    rows: usize,
+) -> Result<()> {
+    let m8 = |&(w, y): &(&QWeight, &Tensor)| {
+        ik::gemm_iq4_xs_m8_supported(ctx, w, x, y, rows)
+    };
+    if !sets.iter().any(m8) {
+        return linear_multi_bx(ctx, pass, x, xb, sets, rows);
+    }
+    let (taken, rest): (Vec<_>, Vec<_>) = sets.iter().copied().partition(m8);
+    if !rest.is_empty() {
+        linear_multi_bx(ctx, pass, x, xb, &rest, rows)?;
+    }
+    for &(w, y) in &taken {
+        ik::gemm_iq4_xs_m8(ctx, pass, w, x, y, rows)?;
+    }
+    crate::lora::apply_lora_qweight_sets(ctx, pass, &taken, x, rows)
+}
+
 impl Inkling2GraphExec {
     #[allow(clippy::too_many_arguments)]
     fn forward_rows_prefill_with_aux(
@@ -1074,7 +1117,7 @@ impl Inkling2GraphExec {
                         |p, sub_idx, n_subs| {
                             if n_subs == 1 {
                                 if layer.is_swa && !has_msg {
-                                    linear_multi_bx(
+                                    project_multi_bx(
                                         ctx,
                                         p,
                                         inp_q,
@@ -1088,7 +1131,7 @@ impl Inkling2GraphExec {
                                         rows,
                                     )
                                 } else {
-                                    linear_multi_bx(
+                                    project_multi_bx(
                                         ctx,
                                         p,
                                         inp_q,
@@ -1106,7 +1149,7 @@ impl Inkling2GraphExec {
                                         &layer.attn_k_conv_proj,
                                         &layer.attn_v_conv_proj,
                                     ) {
-                                        linear_multi_bx(
+                                        project_multi_bx(
                                             ctx,
                                             p,
                                             inp_k,
@@ -1120,7 +1163,7 @@ impl Inkling2GraphExec {
                                         {
                                             p.memory_barrier()?;
                                         }
-                                        linear_multi_bx(
+                                        project_multi_bx(
                                             ctx,
                                             p,
                                             inp_v,
@@ -1129,7 +1172,7 @@ impl Inkling2GraphExec {
                                             rows,
                                         )
                                     } else {
-                                        linear_bx(
+                                        project_bx(
                                             ctx, p, &layer.wk, inp_k, xb, &sc.k_raw,
                                             rows,
                                         )?;
@@ -1139,7 +1182,7 @@ impl Inkling2GraphExec {
                                         {
                                             p.memory_barrier()?;
                                         }
-                                        linear_bx(
+                                        project_bx(
                                             ctx, p, &layer.wv, inp_v, xb, &sc.v_raw,
                                             rows,
                                         )
@@ -1147,7 +1190,7 @@ impl Inkling2GraphExec {
                                 }
                             } else if sub_idx == 0 {
                                 if layer.is_swa && !has_msg {
-                                    linear_multi_bx(
+                                    project_multi_bx(
                                         ctx,
                                         p,
                                         inp_q,
@@ -1160,7 +1203,7 @@ impl Inkling2GraphExec {
                                         rows,
                                     )
                                 } else {
-                                    linear_multi_bx(
+                                    project_multi_bx(
                                         ctx,
                                         p,
                                         inp_q,
@@ -1175,7 +1218,7 @@ impl Inkling2GraphExec {
                                         p.memory_barrier()?;
                                     }
                                     if let Some(kp) = &layer.attn_k_conv_proj {
-                                        linear_multi_bx(
+                                        project_multi_bx(
                                             ctx,
                                             p,
                                             inp_k,
@@ -1184,7 +1227,7 @@ impl Inkling2GraphExec {
                                             rows,
                                         )
                                     } else {
-                                        linear_bx(
+                                        project_bx(
                                             ctx, p, &layer.wk, inp_k, xb, &sc.k_raw,
                                             rows,
                                         )
@@ -1192,7 +1235,7 @@ impl Inkling2GraphExec {
                                 }
                             } else if sub_idx == 1 {
                                 if let Some(vp) = &layer.attn_v_conv_proj {
-                                    linear_multi_bx(
+                                    project_multi_bx(
                                         ctx,
                                         p,
                                         inp_v,
@@ -1201,7 +1244,7 @@ impl Inkling2GraphExec {
                                         rows,
                                     )
                                 } else {
-                                    linear_bx(
+                                    project_bx(
                                         ctx, p, &layer.wv, inp_v, xb, &sc.v_raw, rows,
                                     )
                                 }
@@ -1271,7 +1314,7 @@ impl Inkling2GraphExec {
                     }
                 }
             } else if layer.is_swa && !has_msg {
-                linear_multi_bx(
+                project_multi_bx(
                     ctx,
                     cp,
                     inp_q,
@@ -1287,7 +1330,7 @@ impl Inkling2GraphExec {
                     rows,
                 )?;
             } else {
-                linear_multi_bx(
+                project_multi_bx(
                     ctx,
                     cp,
                     inp_q,
@@ -1306,7 +1349,7 @@ impl Inkling2GraphExec {
                 if let (Some(kp), Some(vp)) =
                     (&layer.attn_k_conv_proj, &layer.attn_v_conv_proj)
                 {
-                    linear_multi_bx(
+                    project_multi_bx(
                         ctx,
                         cp,
                         inp_k,
@@ -1317,7 +1360,7 @@ impl Inkling2GraphExec {
                     if rows > 16 && ctx.matrix_units() && xb.is_some() {
                         cp.memory_barrier()?;
                     }
-                    linear_multi_bx(
+                    project_multi_bx(
                         ctx,
                         cp,
                         inp_v,
@@ -1326,11 +1369,11 @@ impl Inkling2GraphExec {
                         rows,
                     )?;
                 } else {
-                    linear_bx(ctx, cp, &layer.wk, inp_k, xb, &sc.k_raw, rows)?;
+                    project_bx(ctx, cp, &layer.wk, inp_k, xb, &sc.k_raw, rows)?;
                     if rows > 16 && ctx.matrix_units() && xb.is_some() {
                         cp.memory_barrier()?;
                     }
-                    linear_bx(ctx, cp, &layer.wv, inp_v, xb, &sc.v_raw, rows)?;
+                    project_bx(ctx, cp, &layer.wv, inp_v, xb, &sc.v_raw, rows)?;
                 }
             }
             if !ane_q_gate_done {
@@ -1883,7 +1926,7 @@ impl Inkling2GraphExec {
                             let x_slice =
                                 sc.attn_out.view(start * q_w, &[count, q_w])?;
                             let y_slice = sc.wo_out.view(start * h, &[count, h])?;
-                            linear_bx(ctx, p, &layer.wo, &x_slice, xb, &y_slice, count)
+                            project_bx(ctx, p, &layer.wo, &x_slice, xb, &y_slice, count)
                         },
                     )
                 })?;
@@ -1963,7 +2006,7 @@ impl Inkling2GraphExec {
                     )?;
                     cp.memory_barrier()?;
                 } else {
-                    linear_bx(ctx, cp, &layer.wo, &sc.attn_out, xb, &sc.wo_out, rows)?;
+                    project_bx(ctx, cp, &layer.wo, &sc.attn_out, xb, &sc.wo_out, rows)?;
                     cp.memory_barrier()?;
                 }
                 if parallel_sconv {

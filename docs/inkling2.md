@@ -153,6 +153,11 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   `2080`-slot ring so `UD-IQ2_XXS` + DFlash2 fit resident under
   `--memory-limit-gb 8.8` (`--checkpoints-per-session 1`) with bit-exact
   target logits.
+- On GPUs with 8x8 FP16 matrices but no 16x16 matrix units, that 256-row chunk
+  widens to 512 rows when every expert is resident and the usable context stays
+  the same. `LILY_PREFILL_CHUNK=<rows>` (a power of two from 32 to 1024) asks for
+  another chunk on any GPU, with or without a memory limit. Under a limit it can
+  cost context or expert slots, and the limit can still narrow it.
 - On GPUs without matrix units, Inkling 2 defaults to `q8` K/V caches
   (`--kv-cache q8` / `LILY_KV_CACHE=q8`): 32-value `i8` groups with `f16`
   scales (`17/32` of F16 size: `1.0625` vs `2` bytes/value) across `kv_prep`,
@@ -164,7 +169,8 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
 - `src/kernels/inkling2.rs` and the `inkling2` Vulkan compute shaders in
   `src/kernels/vulkan/` (`inkling2_norm_mix.comp`, `inkling2_attn.comp`,
   `inkling2_gemm.comp`, `inkling2_moe_decode.comp`, `inkling2_ctrl_dspark.comp`,
-  etc.):
+  `inkling2_sgemm_m8.comp` for `IQ4_XS` projections and `IQ3_XXS` experts in
+  prefill, etc.):
   RMSNorm, per-head L2 clip with log-scale `tau`, vectorized block
   attention-residual mix with optional fused RMSNorm, rank-64 F32/BF16 cross-pass
   loop controllers, static and dynamic causal short convolutions (parallel

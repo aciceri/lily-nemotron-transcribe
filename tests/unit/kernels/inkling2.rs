@@ -4849,6 +4849,9 @@ fn random_moe_m8_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8
             | GgmlType::Iq2Xs
             | GgmlType::Iq1S
             | GgmlType::Q2_0 => put_f16(blk, 0, rng.gen_range(0.001..0.01)),
+            // Group scales of up to 31 (IQ4_XS) and 7.75 (IQ3_XXS) come on top.
+            GgmlType::Iq4Xs => put_f16(blk, 0, rng.gen_range(0.0002..0.002)),
+            GgmlType::Iq3Xxs => put_f16(blk, 0, rng.gen_range(0.0001..0.001)),
             GgmlType::Iq1M => {
                 let d_bits = half::f16::from_f32(rng.gen_range(0.001..0.01)).to_bits();
                 for s in 0..4 {
@@ -4883,7 +4886,7 @@ fn moe_grouped_sgemm_m8_matches_cpu_for_32_and_64_row_tiles() {
     let (beta, lb) = (2.0f32, 0.0f32);
     // Exercises partial N % 128 != 0 (down output H = 320 / 576), both 32-row
     // tiles and 64-row fallback chunking (66 routed pairs to expert 0), and all
-    // 14 supported sgemm_moe_*_m8 quant types.
+    // 15 supported sgemm_moe_*_m8 quant types.
     for (gu_ty, dn_ty, h, ff) in [
         (GgmlType::Nvfp4, GgmlType::Nvfp4, 320usize, 128usize),
         (GgmlType::Mxfp4, GgmlType::Q8_0, 320, 128),
@@ -4892,6 +4895,7 @@ fn moe_grouped_sgemm_m8_matches_cpu_for_32_and_64_row_tiles() {
         (GgmlType::Iq4Nl, GgmlType::Bf16, 320, 128),
         (GgmlType::Iq2Xxs, GgmlType::Iq2S, 512, 256),
         (GgmlType::Iq2Xs, GgmlType::Iq1S, 512, 256),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3Xxs, 512, 256),
         (GgmlType::Iq1M, GgmlType::Q2_0, 512, 192),
         (GgmlType::Iq1M, GgmlType::Iq1M, 512, 256),
         (GgmlType::Q2_0, GgmlType::Q2_0, 320, 128),
@@ -5008,6 +5012,255 @@ fn moe_grouped_sgemm_m8_matches_cpu_for_32_and_64_row_tiles() {
                 }
             }
             assert_close(&t_out.to_f32().unwrap(), &want, 2e-2, 2e-2);
+        }
+    }
+}
+
+/// A value a cooperative-matrix GEMM computed again in FP32, against the exact
+/// dot product. The bound is FP32 rounding over the sum of magnitudes.
+fn assert_replayed(got: f32, w: &[f32], x: &[f32], what: &str) {
+    let terms = || w.iter().zip(x).map(|(&a, &b)| f64::from(a) * f64::from(b));
+    let want: f64 = terms().sum();
+    let bound = 1e-5 * terms().map(f64::abs).sum::<f64>();
+    assert!(
+        (f64::from(got) - want).abs() <= bound,
+        "{what}: got {got}, want {want} within {bound}"
+    );
+}
+
+/// IQ4_XS projections through both tile sizes against CPU dot products over
+/// FP16-rounded operands: partial tiles in rows and columns and an odd column
+/// count. Then one activation and one weight scale outside FP16, whose tiles
+/// the kernel has to compute again in FP32.
+#[test]
+fn gemm_iq4_xs_m8_matches_cpu_and_replays_fp16_overflow() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let ty = GgmlType::Iq4Xs;
+    let mut rng = StdRng::seed_from_u64(0x1945_0408);
+    let hf = |v: f32| half::f16::from_f32(v).to_f32();
+    // 32 x 64 tiles, then 64 x 64 ones (17 * 2 >= 32 workgroups; 32 x 64 on M1).
+    for (rows, n, k) in [(37usize, 101usize, 512usize), (67, 2049, 256)] {
+        let raw = random_moe_m8_blocks(&mut rng, ty, n * k);
+        let x = f32s(&mut rng, rows * k, -1.0, 1.0);
+        let project = |raw: &[u8], x: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let mut cpu = vec![0.0f32; n * k];
+            dequantize(ty, raw, &mut cpu).unwrap();
+            let w = QWeight::from_bytes(&ctx, raw, ty, k, n).unwrap();
+            let tx = Tensor::from_f32(&ctx, x, &[rows, k]).unwrap();
+            let y = Tensor::zeros(&ctx, &[rows, n], DType::F32).unwrap();
+            assert!(!gemm_iq4_xs_m8_supported(&ctx, &w, &tx, &y, 16));
+            assert!(gemm_iq4_xs_m8_supported(&ctx, &w, &tx, &y, 17));
+            run(&ctx, |p| gemm_iq4_xs_m8(&ctx, p, &w, &tx, &y, rows).unwrap());
+            (y.to_f32().unwrap(), cpu)
+        };
+
+        let (got, cpu) = project(&raw, &x);
+        let wh: Vec<f32> = cpu.iter().map(|&v| hf(v)).collect();
+        let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
+        let mut want = Vec::with_capacity(rows * n);
+        for xr in xh.chunks_exact(k) {
+            for wr in wh.chunks_exact(k) {
+                want.push(wr.iter().zip(xr).map(|(&a, &b)| a * b).sum::<f32>());
+            }
+        }
+        assert_close(&got, &want, 1e-3, 1e-3);
+
+        // The last row's activation leaves FP16: every tile of the last rows
+        // (from row 32 or 64 on in either tile size).
+        let mut x_big = x.clone();
+        x_big[(rows - 1) * k + 5] = 70_000.0;
+        let (got, _) = project(&raw, &x_big);
+        for r in (rows - 1) / 32 * 32..rows {
+            for c in 0..n {
+                assert_replayed(
+                    got[r * n + c],
+                    &cpu[c * k..][..k],
+                    &x_big[r * k..][..k],
+                    &format!("activation overflow, row {r} column {c}"),
+                );
+            }
+        }
+
+        // The last weight row's first scale leaves FP16: 1000 * (63 - 32).
+        let mut raw_big = raw.clone();
+        let blk = &mut raw_big[(n - 1) * (k / 256) * 136..][..136];
+        blk[..2].copy_from_slice(&half::f16::from_f32(1000.0).to_bits().to_le_bytes());
+        blk[2] |= 0x03;
+        blk[4] |= 0x0f;
+        let (got, cpu) = project(&raw_big, &x);
+        for r in 0..rows {
+            for c in (n - 1) / 64 * 64..n {
+                assert_replayed(
+                    got[r * n + c],
+                    &cpu[c * k..][..k],
+                    &x[r * k..][..k],
+                    &format!("scale overflow, row {r} column {c}"),
+                );
+            }
+        }
+    }
+}
+
+/// The tile of the IQ4_XS GEMM on both sides of each edge. No GPU.
+#[test]
+fn gemm_iq4_xs_m8_tile_edges() {
+    let small = ("inkling2_sgemm_iq4_xs_m8_small", 32usize, 128usize);
+    let wide = ("inkling2_sgemm_iq4_xs_m8_t64", 64usize, 256usize);
+    for (n, rows, want) in [
+        // 32 steps of 128 columns: only the row count decides.
+        (3969usize, 32usize, small),
+        (3969, 33, wide),
+        // 31 steps x 1, against 32 x 1.
+        (3968, 33, small),
+        // 17 steps x 1 up to 64 rows, x 2 from 65.
+        (2049, 32, small),
+        (2049, 33, small),
+        (2049, 64, small),
+        (2049, 65, wide),
+        // 15 steps x 2, against 16 x 2.
+        (1920, 65, small),
+        (1921, 65, wide),
+    ] {
+        assert_eq!(iq4_xs_m8_tile(false, n, rows), want, "{n} columns, {rows} rows");
+        assert_eq!(
+            iq4_xs_m8_tile(true, n, rows),
+            small,
+            "M1, {n} columns, {rows} rows"
+        );
+    }
+}
+
+/// The IQ4_XS GEMM and the SGEMM it replaces on both sides of the route's edge
+/// (16 and 17 rows) and of the tile's edges. The new kernel is held to the CPU
+/// sums over FP16-rounded operands. `sgemm.comp` adds 32 products at a time in
+/// FP16, each addition off by at most 2^-11 of the magnitudes, so it is held to
+/// a 64th of their sum.
+#[test]
+fn gemm_iq4_xs_m8_agrees_with_sgemm_at_its_edges() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let ty = GgmlType::Iq4Xs;
+    let mut rng = StdRng::seed_from_u64(0x1617_3233);
+    let hf = |v: f32| half::f16::from_f32(v).to_f32();
+    let k = 256usize;
+    for (n, edges) in [
+        (130usize, &[16usize, 17][..]),
+        (2049, &[32, 33, 64, 65][..]),
+        (3969, &[32, 33][..]),
+    ] {
+        let raw = random_moe_m8_blocks(&mut rng, ty, n * k);
+        let mut cpu = vec![0.0f32; n * k];
+        dequantize(ty, &raw, &mut cpu).unwrap();
+        let wh: Vec<f32> = cpu.iter().map(|&v| hf(v)).collect();
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        // One input for all row counts, so the runs of an edge share their rows.
+        let most = edges[edges.len() - 1];
+        let x = f32s(&mut rng, most * k, -1.0, 1.0);
+        let tx = Tensor::from_f32(&ctx, &x, &[most, k]).unwrap();
+        let mut want = Vec::with_capacity(most * n);
+        let mut loose = Vec::with_capacity(most * n);
+        for xr in x.chunks_exact(k) {
+            let xh: Vec<f32> = xr.iter().map(|&v| hf(v)).collect();
+            for wr in wh.chunks_exact(k) {
+                let terms = || wr.iter().zip(&xh).map(|(&a, &b)| a * b);
+                want.push(terms().sum::<f32>());
+                loose.push(1e-3 + terms().map(f32::abs).sum::<f32>() / 64.0);
+            }
+        }
+        for &rows in edges {
+            let old = Tensor::zeros(&ctx, &[rows, n], DType::F32).unwrap();
+            run(&ctx, |p| {
+                crate::kernels::glm53::gemm(&ctx, p, &w, &tx, &old, rows).unwrap()
+            });
+            for (i, got) in old.to_f32().unwrap().iter().enumerate() {
+                assert!(
+                    (got - want[i]).abs() <= loose[i],
+                    "sgemm, {n} columns, {rows} rows, value {i}: got {got}, want {} \
+                     within {}",
+                    want[i],
+                    loose[i]
+                );
+            }
+            let new = Tensor::zeros(&ctx, &[rows, n], DType::F32).unwrap();
+            assert_eq!(gemm_iq4_xs_m8_supported(&ctx, &w, &tx, &new, rows), rows > 16);
+            if rows > 16 {
+                run(&ctx, |p| gemm_iq4_xs_m8(&ctx, p, &w, &tx, &new, rows).unwrap());
+                assert_close(&new.to_f32().unwrap(), &want[..rows * n], 1e-3, 1e-3);
+            }
+        }
+    }
+}
+
+/// An IQ3_XXS expert whose block scale leaves FP16, over a tile of 40 rows (a
+/// full chunk of 32 and a narrow one of 8) and 130 weight rows (a second tile
+/// of two columns): the tile that holds the block is computed again in FP32,
+/// the other one keeps the FP16 path.
+#[test]
+fn sgemm_moe_iq3_xxs_m8_replays_fp16_overflow() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let ty = GgmlType::Iq3Xxs;
+    let mut rng = StdRng::seed_from_u64(0x0318_0062);
+    let hf = |v: f32| half::f16::from_f32(v).to_f32();
+    let (k, n, rows) = (256usize, 130usize, 40usize);
+    let mut raw = random_moe_m8_blocks(&mut rng, ty, n * k);
+    // 5000 * (0.5 + 15) * 0.5 = 38750, times grid magnitudes of up to 62.
+    let blk = &mut raw[7 * 98..][..98];
+    blk[..2].copy_from_slice(&half::f16::from_f32(5000.0).to_bits().to_le_bytes());
+    blk[66 + 3] |= 0xf0;
+    let mut cpu = vec![0.0f32; n * k];
+    dequantize(ty, &raw, &mut cpu).unwrap();
+    let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+    let x = f32s(&mut rng, rows * k, -1.0, 1.0);
+    let tx = Tensor::from_f32(&ctx, &x, &[rows, k]).unwrap();
+    let u32s = |v: &[u32]| {
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(v), &[v.len()], DType::U32)
+            .unwrap()
+    };
+    let pairs = u32s(&(0..rows as u32).collect::<Vec<_>>());
+    let tiles = u32s(&[0, 0, rows as u32]);
+    let count = u32s(&[1]);
+    let y = Tensor::zeros(&ctx, &[rows, n], DType::F32).unwrap();
+    let pipe =
+        ctx.pipeline(sgemm_moe_m8_name(ty).unwrap(), "", MslVersion::V3_1).unwrap();
+    run(&ctx, |p| {
+        p.dispatch_at(
+            &pipe,
+            &[
+                tx.binding(),
+                w.t.binding(),
+                y.binding(),
+                pairs.binding(),
+                tiles.binding(),
+                count.binding(),
+            ],
+            &[&u32_bytes(n), &u32_bytes(k), &u32_bytes(w.row_bytes), &u32_bytes(0)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(128), 1, 1),
+                threadgroup: (256, 1, 1),
+            },
+        )
+        .unwrap();
+    });
+    let got = y.to_f32().unwrap();
+    for r in 0..rows {
+        let xr = &x[r * k..][..k];
+        for c in 0..n {
+            let wr = &cpu[c * k..][..k];
+            if c < 128 {
+                let what = format!("row {r} column {c}");
+                assert_replayed(got[r * n + c], wr, xr, &what);
+            } else {
+                let want: f32 = wr.iter().zip(xr).map(|(&a, &b)| hf(a) * hf(b)).sum();
+                assert_close(&[got[r * n + c]], &[want], 1e-3, 1e-3);
+            }
         }
     }
 }

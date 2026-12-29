@@ -92,3 +92,122 @@ fn tiered_expert_placement_respects_bytes_visits_and_minimum_residency() {
     assert_eq!(place([26, 26, 16]), [26, 26, 16]);
     assert_eq!(place([32, 32, 16]), [32, 32, 16]);
 }
+
+#[test]
+fn requested_prefill_rows_takes_powers_of_two_from_32_to_1024() {
+    for (raw, rows) in [
+        ("32", 32),
+        ("64", 64),
+        ("128", 128),
+        ("256", 256),
+        ("512", 512),
+        ("1024", 1024),
+        (" 512\n", 512),
+    ] {
+        assert_eq!(load::requested_prefill_rows(Some(raw)), Some(rows), "{raw:?}");
+    }
+    for raw in [
+        "0", "1", "16", "31", "33", "48", "500", "1000", "1025", "2048", "-256",
+        "256.0", "0x100", "256 rows", "all", " ", "",
+    ] {
+        assert_eq!(load::requested_prefill_rows(Some(raw)), None, "{raw:?}");
+    }
+    assert_eq!(load::requested_prefill_rows(None), None);
+}
+
+/// A fit of 256 rows with 1 000 bytes, against a wider chunk of 2 000.
+#[test]
+fn resident_prefill_widens_to_512_rows_only_at_the_same_usable_context() {
+    let widen = |context: usize, max_seq: usize, wide: usize| {
+        load::widen_prefill_rows((256, 1_000, context), 256, max_seq, |rows| {
+            assert_eq!(rows, 512);
+            Ok((2_000, wide))
+        })
+    };
+    assert_eq!(widen(8_192, 32_768, 8_192), (512, 2_000, 8_192), "same context");
+    assert_eq!(widen(8_192, 32_768, 8_191), (256, 1_000, 8_192), "one token less");
+    // Context past `max_seq` is of no use to a session.
+    assert_eq!(widen(8_192, 4_096, 4_096), (512, 2_000, 4_096), "all of max_seq");
+    assert_eq!(widen(8_192, 4_096, 4_095), (256, 1_000, 8_192), "below max_seq");
+}
+
+#[test]
+fn resident_prefill_keeps_the_fit_without_a_wider_probe() {
+    let failed = load::widen_prefill_rows((256, 1_000, 8_192), 256, 8_192, |_| {
+        bail!("ERROR_OUT_OF_DEVICE_MEMORY")
+    });
+    assert_eq!(failed, (256, 1_000, 8_192), "failed probe");
+    for (fit, start_rows) in [
+        // The limit already narrowed the chunk.
+        ((128, 1_000, 8_192), 256),
+        // Nothing to widen.
+        ((512, 1_000, 8_192), 512),
+        ((1024, 1_000, 8_192), 1024),
+    ] {
+        let kept = load::widen_prefill_rows(fit, start_rows, 8_192, |rows| {
+            panic!("probed {rows} rows for a fit of {fit:?}")
+        });
+        assert_eq!(kept, fit);
+    }
+}
+
+/// The attention projections change kernel between 16 and 17 rows, alone and
+/// beside a weight of another type. A wrong route gives other bits: `sgemm.comp`
+/// sums in FP16, `inkling2_sgemm_m8.comp` in FP32.
+#[test]
+fn iq4_xs_projections_change_kernel_past_16_rows() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return Ok(());
+    }
+    let (cols, n) = (256usize, 130usize);
+    // Arbitrary codes under a block scale of 0.001.
+    let weight = |ty: GgmlType| -> Result<QWeight> {
+        let mut raw: Vec<u8> =
+            (0..n * ty.row_bytes(cols)?).map(|i| (i * i / 7 + i) as u8).collect();
+        for block in raw.chunks_exact_mut(ty.block_bytes()) {
+            block[..2].copy_from_slice(&f16::from_f32(0.001).to_bits().to_le_bytes());
+        }
+        QWeight::from_bytes(&ctx, &raw, ty, cols, n)
+    };
+    let (iq4, q8) = (weight(GgmlType::Iq4Xs)?, weight(GgmlType::Q8_0)?);
+    let x: Vec<f32> = (0..17 * cols).map(|i| (i as f32 * 0.37).sin()).collect();
+    let x = Tensor::from_f32(&ctx, &x, &[17, cols])?;
+    let bits = |rows: usize,
+                encode: &dyn Fn(&ComputePass<'_>, &Tensor) -> Result<()>|
+     -> Result<Vec<u32>> {
+        let y = Tensor::zeros(&ctx, &[rows, n], DType::F32)?;
+        let pass = ctx.begin()?;
+        encode(&pass, &y)?;
+        pass.commit_wait()?;
+        Ok(y.to_f32()?.iter().map(|v| v.to_bits()).collect())
+    };
+    for rows in [16usize, 17] {
+        let old = bits(rows, &|p, y| linear_bx(&ctx, p, &iq4, &x, None, y, rows))?;
+        let want = if rows == 16 {
+            old
+        } else {
+            let new =
+                bits(rows, &|p, y| ik::gemm_iq4_xs_m8(&ctx, p, &iq4, &x, y, rows))?;
+            assert!(
+                new != old,
+                "both kernels give the same bits, the test sees no route"
+            );
+            new
+        };
+        let one =
+            bits(rows, &|p, y| forward::project_bx(&ctx, p, &iq4, &x, None, y, rows))?;
+        assert!(one == want, "project_bx, {rows} rows");
+
+        let other = Tensor::zeros(&ctx, &[rows, n], DType::F32)?;
+        let beside = bits(rows, &|p, y| {
+            let sets = [(&q8, &other), (&iq4, y)];
+            forward::project_multi_bx(&ctx, p, &x, None, &sets, rows)
+        })?;
+        assert!(beside == want, "project_multi_bx, {rows} rows");
+        let q8_want = bits(rows, &|p, y| linear_bx(&ctx, p, &q8, &x, None, y, rows))?;
+        let q8_got: Vec<u32> = other.to_f32()?.iter().map(|v| v.to_bits()).collect();
+        assert!(q8_got == q8_want, "the Q8_0 weight beside it, {rows} rows");
+    }
+    Ok(())
+}
