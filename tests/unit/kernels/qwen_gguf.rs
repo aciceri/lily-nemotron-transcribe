@@ -3369,6 +3369,127 @@ fn g16_verify_grouped_moe_iq2_s_is_bit_exact_with_ungrouped() {
     assert_g16_verify_grouped_moe_bit_exact(&[(GgmlType::Iq2S, GgmlType::Iq2S, 130)]);
 }
 
+/// One workgroup of the IQ4_XS down kernel holds 64 rows in passes of four:
+/// below one pass, a pass short of a workgroup, exactly one, two rows into the
+/// next, and two workgroups with a tail. (Even sizes only, because the helper
+/// views per-row BF16 slices at 4-byte alignment; odd tails are covered in
+/// `g16_moe_down_grouped_iq4_xs_matches_cpu`.)
+#[test]
+fn g16_verify_grouped_moe_iq4_xs_is_bit_exact_with_ungrouped() {
+    assert_g16_verify_grouped_moe_bit_exact(&[
+        (GgmlType::Iq4Xs, GgmlType::Iq4Xs, 2),
+        (GgmlType::Iq4Xs, GgmlType::Iq4Xs, 60),
+        (GgmlType::Iq4Xs, GgmlType::Iq4Xs, 64),
+        (GgmlType::Iq4Xs, GgmlType::Iq4Xs, 66),
+        (GgmlType::Iq4Xs, GgmlType::Iq4Xs, 130),
+    ]);
+}
+
+/// Every output of the grouped IQ4_XS down kernel against the CPU decoder. The
+/// grouped and ungrouped kernels do the same arithmetic, so a fault they share
+/// passes the bit-exact tests. Sixteen lanes split a row into groups of 32
+/// weights: `ff = 256` leaves half of the lanes idle, 512 gives each lane one
+/// group, and 768 gives the first eight a second one. The tiles hold one to
+/// four slots, and the last three rows start a second workgroup. The second
+/// run skips an expert and must overwrite what the first run left in its slots.
+#[test]
+fn g16_moe_down_grouped_iq4_xs_matches_cpu() {
+    let ctx = ctx();
+    if !use_g16_kernels(&ctx) {
+        return;
+    }
+    const SKIPPED: usize = 3;
+    let mut rng = StdRng::seed_from_u64(7141);
+    let ty = GgmlType::Iq4Xs;
+    let (k, h, experts, used) = (256usize, 67usize, 10usize, 8usize);
+    let mut slot_of: Vec<u32> = (0..experts as u32).collect();
+    slot_of[SKIPPED] = u32::MAX;
+    let tslot = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&slot_of),
+        &[experts],
+        DType::U32,
+    )
+    .unwrap();
+    for ff in [256usize, 512, 768] {
+        let raw_g = random_blocks(&mut rng, ty, experts * ff * k);
+        let raw_u = random_blocks(&mut rng, ty, experts * ff * k);
+        let raw_d = random_blocks(&mut rng, ty, experts * h * ff);
+        let wg = QWeight::from_bytes(&ctx, &raw_g, ty, k, experts * ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, ty, k, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &raw_d, ty, ff, experts * h).unwrap();
+        let down = decode(ty, &raw_d);
+        for m in [2usize, 4] {
+            let pairs = m * used;
+            let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+            let sel: Vec<u32> =
+                (0..pairs).map(|i| ((i / used + i % used) % experts) as u32).collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[pairs],
+                DType::U32,
+            )
+            .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &vec![0.1f32; pairs], &[pairs]).unwrap();
+            let tsg = Tensor::from_f32(&ctx, &vec![0.0f32; m], &[m]).unwrap();
+            let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+            for slots in [None, Some(&tslot)] {
+                run(&ctx, |p| {
+                    moe_verify_grouped(
+                        &ctx,
+                        p,
+                        &wg,
+                        &wu,
+                        &wd,
+                        ff,
+                        h,
+                        &tx,
+                        &tsel,
+                        &tsc,
+                        SharedAdd { out: &tsh, gate: &tsg },
+                        &out,
+                        &sc,
+                        slots,
+                        m,
+                        used,
+                        experts,
+                    )
+                    .unwrap();
+                });
+                // The activations are read back, so only the down kernel counts.
+                let act = sc.act.to_f32().unwrap();
+                let got = sc.down.to_f32().unwrap();
+                for (slot, &e) in sel.iter().enumerate() {
+                    let e = e as usize;
+                    let x = &act[slot * ff..(slot + 1) * ff];
+                    for r in 0..h {
+                        let got = got[slot * h + r];
+                        let case = format!("ff={ff} m={m} slot={slot} row={r}");
+                        if slots.is_some() && e == SKIPPED {
+                            assert_eq!(got, 0.0, "{case}: skipped expert");
+                            continue;
+                        }
+                        let w = &down[(e * h + r) * ff..(e * h + r + 1) * ff];
+                        let want = round_bf16(dot(w, x));
+                        // One BF16 step, and F32 rounding relative to the terms
+                        // because they nearly cancel in some rows.
+                        let terms: f32 =
+                            w.iter().zip(x).map(|(w, x)| (w * x).abs()).sum();
+                        let tol = want.abs() / 128.0 + 2e-6 * terms;
+                        assert!(
+                            (got - want).abs() <= tol,
+                            "{case}: got {got}, want {want} (tol {tol})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Slot-table indirection (`qg_moe_group_slots`) in `moe_verify_grouped` and
 /// `moe_grouped_sgemm` matches resident weights bit-for-bit even when the slab
 /// has more slots than `experts` (shuffled into high slot indices).
