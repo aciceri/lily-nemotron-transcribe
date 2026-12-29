@@ -484,7 +484,7 @@ pub(crate) fn use_g16_moe(ctx: &MetalContext) -> bool {
 }
 
 /// Whether exact-F32 grouped verify MoE (`moe_verify_grouped`) is active:
-/// non-matrix-unit GPUs (M1/M4) running IQ2/IQ1 MoE weights where LUT-decoded
+/// non-matrix-unit GPUs (M1/M4) running IQ3/IQ2/IQ1 MoE weights where LUT-decoded
 /// expert reads benefit from deduplication.
 pub(crate) fn use_verify_grouped_moe(ctx: &MetalContext) -> bool {
     qwen_use_verify_grouped_moe(GpuCaps::from_ctx(ctx))
@@ -2034,6 +2034,8 @@ pub fn moe_gate_up_slotted(
             GgmlType::Iq2Xs => Some("qg_g16_moe_gate_up_iq2_xs"),
             GgmlType::Iq2S => Some("qg_g16_moe_gate_up_iq2_s"),
             GgmlType::Iq1S => Some("qg_g16_moe_gate_up_iq1_s"),
+            GgmlType::Iq3Xxs => Some("qg_g16_moe_gate_up_iq3_xxs"),
+            GgmlType::Iq3S => Some("qg_g16_moe_gate_up_iq3_s"),
             _ => None,
         }
     } else {
@@ -2088,6 +2090,7 @@ pub fn moe_gate_up_slotted(
             (GgmlType::Iq4Xs, false) => "qg_moe_gate_up_iq4_xs",
             (GgmlType::Iq4Nl, false) => "qg_moe_gate_up_iq4_nl",
             (GgmlType::Iq3Xxs, false) => "qg_moe_gate_up_iq3_xxs",
+            (GgmlType::Iq3S, false) => "qg_moe_gate_up_iq3_s",
             (GgmlType::Iq2S, false) => "qg_moe_gate_up_iq2_s",
             (GgmlType::Iq2Xs, false) => "qg_moe_gate_up_iq2_xs",
             (GgmlType::Iq1M, false) => "qg_moe_gate_up_iq1_m",
@@ -2101,6 +2104,7 @@ pub fn moe_gate_up_slotted(
             (GgmlType::Iq4Xs, true) => "qg_moe_gate_up2_iq4_xs",
             (GgmlType::Iq4Nl, true) => "qg_moe_gate_up2_iq4_nl",
             (GgmlType::Iq3Xxs, true) => "qg_moe_gate_up2_iq3_xxs",
+            (GgmlType::Iq3S, true) => "qg_moe_gate_up2_iq3_s",
             (GgmlType::Iq2S, true) => "qg_moe_gate_up2_iq2_s",
             (GgmlType::Iq2Xs, true) => "qg_moe_gate_up2_iq2_xs",
             (GgmlType::Iq1M, true) => "qg_moe_gate_up2_iq1_m",
@@ -2252,12 +2256,20 @@ pub fn moe_down_slotted(
     let (name, packed, rows_per_group, tg_threads, inline_slot) = if use_g16_moe(ctx)
         && ff.is_multiple_of(256)
         && m <= 4
-        && matches!(down.ty, GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S)
-    {
+        && matches!(
+            down.ty,
+            GgmlType::Iq2Xxs
+                | GgmlType::Iq2Xs
+                | GgmlType::Iq2S
+                | GgmlType::Iq3Xxs
+                | GgmlType::Iq3S
+        ) {
         let n = match down.ty {
             GgmlType::Iq2Xxs => "qg_g16_moe_down_iq2_xxs",
             GgmlType::Iq2Xs => "qg_g16_moe_down_iq2_xs",
             GgmlType::Iq2S => "qg_g16_moe_down_iq2_s",
+            GgmlType::Iq3Xxs => "qg_g16_moe_down_iq3_xxs",
+            GgmlType::Iq3S => "qg_g16_moe_down_iq3_s",
             _ => unreachable!(),
         };
         (n, true, 16, 256, false)
@@ -2323,6 +2335,7 @@ pub fn moe_down_slotted(
             GgmlType::Iq4Xs => "qg_moe_down2_iq4_xs",
             GgmlType::Iq4Nl => "qg_moe_down2_iq4_nl",
             GgmlType::Iq3Xxs => "qg_moe_down2_iq3_xxs",
+            GgmlType::Iq3S => "qg_moe_down2_iq3_s",
             GgmlType::Iq2S => "qg_moe_down2_iq2_s",
             GgmlType::Iq2Xs => "qg_moe_down2_iq2_xs",
             GgmlType::Iq2Xxs => "qg_moe_down2_iq2_xxs",
@@ -2341,6 +2354,7 @@ pub fn moe_down_slotted(
             GgmlType::Iq4Xs => "qg_moe_down_iq4_xs",
             GgmlType::Iq4Nl => "qg_moe_down_iq4_nl",
             GgmlType::Iq3Xxs => "qg_moe_down_iq3_xxs",
+            GgmlType::Iq3S => "qg_moe_down_iq3_s",
             GgmlType::Iq2S => "qg_moe_down_iq2_s",
             GgmlType::Iq2Xs => "qg_moe_down_iq2_xs",
             GgmlType::Iq2Xxs => "qg_moe_down_iq2_xxs",
@@ -2962,6 +2976,7 @@ fn sgemm_moe_gate_up_name(ty: GgmlType) -> Option<&'static str> {
         GgmlType::Iq4Nl => "qg_sgemm_moe_gate_up_iq4_nl",
         GgmlType::Iq4Xs => "qg_sgemm_moe_gate_up_iq4_xs",
         GgmlType::Iq3Xxs => "qg_sgemm_moe_gate_up_iq3_xxs",
+        GgmlType::Iq3S => "qg_sgemm_moe_gate_up_iq3_s",
         GgmlType::Bf16 => "qg_sgemm_moe_gate_up_bf16",
         _ => return None,
     })
@@ -2980,6 +2995,7 @@ fn sgemm_moe_down_name(ty: GgmlType) -> Option<&'static str> {
         GgmlType::Iq4Nl => "qg_sgemm_moe_down_iq4_nl",
         GgmlType::Iq4Xs => "qg_sgemm_moe_down_iq4_xs",
         GgmlType::Iq3Xxs => "qg_sgemm_moe_down_iq3_xxs",
+        GgmlType::Iq3S => "qg_sgemm_moe_down_iq3_s",
         GgmlType::Mxfp4 => "qg_sgemm_moe_down_mxfp4",
         GgmlType::Bf16 => "qg_sgemm_moe_down_bf16",
         _ => return None,
@@ -2990,6 +3006,8 @@ fn sgemm_moe_gate_up_m8_name(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
         GgmlType::Iq4Nl => "qg_sgemm_moe_gate_up_iq4_nl_m8",
         GgmlType::Iq4Xs => "qg_sgemm_moe_gate_up_iq4_xs_m8",
+        GgmlType::Iq3Xxs => "qg_sgemm_moe_gate_up_iq3_xxs_m8",
+        GgmlType::Iq3S => "qg_sgemm_moe_gate_up_iq3_s_m8",
         GgmlType::Q4K => "qg_sgemm_moe_gate_up_q4_k_m8",
         GgmlType::Q5K => "qg_sgemm_moe_gate_up_q5_k_m8",
         GgmlType::Q6K => "qg_sgemm_moe_gate_up_q6_k_m8",
@@ -3003,6 +3021,8 @@ fn sgemm_moe_down_m8_name(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
         GgmlType::Iq4Nl => "qg_sgemm_moe_down_iq4_nl_m8",
         GgmlType::Iq4Xs => "qg_sgemm_moe_down_iq4_xs_m8",
+        GgmlType::Iq3Xxs => "qg_sgemm_moe_down_iq3_xxs_m8",
+        GgmlType::Iq3S => "qg_sgemm_moe_down_iq3_s_m8",
         GgmlType::Q4K => "qg_sgemm_moe_down_q4_k_m8",
         GgmlType::Q5K => "qg_sgemm_moe_down_q5_k_m8",
         GgmlType::Q6K => "qg_sgemm_moe_down_q6_k_m8",
@@ -3017,6 +3037,8 @@ fn sgemm_moe_gate_up_bm8_name(ty: GgmlType, tile_64: bool) -> Option<&'static st
     Some(match (ty, tile_64) {
         (GgmlType::Iq4Nl, false) => "qg_sgemm_moe_gate_up_iq4_nl_bm8",
         (GgmlType::Iq4Xs, false) => "qg_sgemm_moe_gate_up_iq4_xs_bm8",
+        (GgmlType::Iq3Xxs, false) => "qg_sgemm_moe_gate_up_iq3_xxs_bm8",
+        (GgmlType::Iq3S, false) => "qg_sgemm_moe_gate_up_iq3_s_bm8",
         (GgmlType::Q4K, false) => "qg_sgemm_moe_gate_up_q4_k_bm8",
         (GgmlType::Q5K, false) => "qg_sgemm_moe_gate_up_q5_k_bm8",
         (GgmlType::Q6K, false) => "qg_sgemm_moe_gate_up_q6_k_bm8",
@@ -3024,6 +3046,7 @@ fn sgemm_moe_gate_up_bm8_name(ty: GgmlType, tile_64: bool) -> Option<&'static st
         (GgmlType::Bf16, false) => "qg_sgemm_moe_gate_up_bf16_bm8",
         (GgmlType::Iq4Nl, true) => "qg_sgemm_moe_gate_up_iq4_nl_bm8_64",
         (GgmlType::Iq4Xs, true) => "qg_sgemm_moe_gate_up_iq4_xs_bm8_64",
+        (GgmlType::Iq3Xxs, true) => "qg_sgemm_moe_gate_up_iq3_xxs_bm8_64",
         (GgmlType::Q4K, true) => "qg_sgemm_moe_gate_up_q4_k_bm8_64",
         (GgmlType::Q5K, true) => "qg_sgemm_moe_gate_up_q5_k_bm8_64",
         (GgmlType::Q6K, true) => "qg_sgemm_moe_gate_up_q6_k_bm8_64",
@@ -3037,6 +3060,8 @@ fn sgemm_moe_down_bm8_name(ty: GgmlType, tile_64: bool) -> Option<&'static str> 
     Some(match (ty, tile_64) {
         (GgmlType::Iq4Nl, false) => "qg_sgemm_moe_down_iq4_nl_bm8",
         (GgmlType::Iq4Xs, false) => "qg_sgemm_moe_down_iq4_xs_bm8",
+        (GgmlType::Iq3Xxs, false) => "qg_sgemm_moe_down_iq3_xxs_bm8",
+        (GgmlType::Iq3S, false) => "qg_sgemm_moe_down_iq3_s_bm8",
         (GgmlType::Q4K, false) => "qg_sgemm_moe_down_q4_k_bm8",
         (GgmlType::Q5K, false) => "qg_sgemm_moe_down_q5_k_bm8",
         (GgmlType::Q6K, false) => "qg_sgemm_moe_down_q6_k_bm8",
@@ -3045,6 +3070,7 @@ fn sgemm_moe_down_bm8_name(ty: GgmlType, tile_64: bool) -> Option<&'static str> 
         (GgmlType::Bf16, false) => "qg_sgemm_moe_down_bf16_bm8",
         (GgmlType::Iq4Nl, true) => "qg_sgemm_moe_down_iq4_nl_bm8_64",
         (GgmlType::Iq4Xs, true) => "qg_sgemm_moe_down_iq4_xs_bm8_64",
+        (GgmlType::Iq3Xxs, true) => "qg_sgemm_moe_down_iq3_xxs_bm8_64",
         (GgmlType::Q4K, true) => "qg_sgemm_moe_down_q4_k_bm8_64",
         (GgmlType::Q5K, true) => "qg_sgemm_moe_down_q5_k_bm8_64",
         (GgmlType::Q6K, true) => "qg_sgemm_moe_down_q6_k_bm8_64",
@@ -3166,14 +3192,18 @@ pub fn moe_grouped_sgemm_routed_with_steps<'a>(
         && experts.checked_mul(48).is_some_and(|t| pairs >= t)
         && sgemm_moe_gate_up_bm8_name(gate.ty, true).is_some()
         && sgemm_moe_down_bm8_name(down.ty, true).is_some();
+    // 32-row tiles take the BF16 kernels for IQ3 only; other types keep `_m8`.
+    let use_bm8 = |ty: GgmlType| {
+        can_bm8 && (use_tile_64 || matches!(ty, GgmlType::Iq3Xxs | GgmlType::Iq3S))
+    };
     let tile_rows = if use_tile_64 { 64 } else { 32 };
     let max_tiles = dispatch_moe_group(
         ctx, &pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, false,
     )?;
     pass.memory_barrier()?;
     pass = on_stage(pass)?;
-    let gu_name = use_tile_64
-        .then(|| sgemm_moe_gate_up_bm8_name(gate.ty, true))
+    let gu_name = use_bm8(gate.ty)
+        .then(|| sgemm_moe_gate_up_bm8_name(gate.ty, use_tile_64))
         .flatten()
         .or_else(|| can_m8.then(|| sgemm_moe_gate_up_m8_name(gate.ty)).flatten())
         .or_else(|| sgemm_moe_gate_up_name(gate.ty))
@@ -3235,8 +3265,8 @@ pub fn moe_grouped_sgemm_routed_with_steps<'a>(
     )?;
     pass.memory_barrier()?;
     pass = on_stage(pass)?;
-    let down_name = use_tile_64
-        .then(|| sgemm_moe_down_bm8_name(down.ty, true))
+    let down_name = use_bm8(down.ty)
+        .then(|| sgemm_moe_down_bm8_name(down.ty, use_tile_64))
         .flatten()
         .or_else(|| can_m8.then(|| sgemm_moe_down_m8_name(down.ty)).flatten())
         .or_else(|| sgemm_moe_down_name(down.ty))
@@ -3646,6 +3676,8 @@ fn verify_grouped_gate_up_spec(ty: GgmlType) -> Option<(&'static str, usize)> {
         GgmlType::Iq2S => ("qg_g16_moe_gate_up_grouped_iq2_s", 32),
         GgmlType::Iq1M => ("qg_g16_moe_gate_up_grouped_iq1_m", 32),
         GgmlType::Iq1S => ("qg_g16_moe_gate_up_grouped_iq1_s", 32),
+        GgmlType::Iq3Xxs => ("qg_g16_moe_gate_up_grouped_iq3_xxs", 32),
+        GgmlType::Iq3S => ("qg_g16_moe_gate_up_grouped_iq3_s", 32),
         GgmlType::Iq4Xs => ("qg_g16_moe_gate_up_grouped_iq4_xs", 16),
         GgmlType::Q4K => ("qg_g16_moe_gate_up_grouped_q4_k", 16),
         GgmlType::Q5K => ("qg_g16_moe_gate_up_grouped_q5_k", 16),
@@ -3660,6 +3692,8 @@ fn verify_grouped_down_spec(ty: GgmlType) -> Option<(&'static str, usize)> {
         GgmlType::Iq2Xxs => ("qg_g16_moe_down_grouped_iq2_xxs", 64),
         GgmlType::Iq2Xs => ("qg_g16_moe_down_grouped_iq2_xs", 64),
         GgmlType::Iq2S => ("qg_g16_moe_down_grouped_iq2_s", 64),
+        GgmlType::Iq3Xxs => ("qg_g16_moe_down_grouped_iq3_xxs", 64),
+        GgmlType::Iq3S => ("qg_g16_moe_down_grouped_iq3_s", 64),
         GgmlType::Iq4Xs => ("qg_g16_moe_down_grouped_iq4_xs", 16),
         GgmlType::Q4K => ("qg_g16_moe_down_grouped_q4_k", 16),
         GgmlType::Q5K => ("qg_g16_moe_down_grouped_q5_k", 16),
@@ -3688,8 +3722,9 @@ pub fn moe_verify_grouped_supports_ctx(
 
 /// Minimum verified row count `m` at which [`moe_verify_grouped`] beats the
 /// ungrouped decode kernels (`moe_gate_up` + `moe_down`): LUT-heavy 2-bit/1-bit
-/// experts win at `m = 2`, bandwidth-heavy 8-bit (`Q8_0`) experts win from
-/// `m = 3`, and 4/5-bit experts with `qg_g16_moe_down2_*` switch at `m >= 5`.
+/// experts win at `m = 2` and the LUT-heavy 3-bit ones (`IQ3_XXS`, `IQ3_S`) share
+/// that threshold, bandwidth-heavy 8-bit (`Q8_0`) experts win from `m = 3`, and
+/// 4/5-bit experts with `qg_g16_moe_down2_*` switch at `m >= 5`.
 pub fn moe_verify_grouped_min_rows(gate: GgmlType, down: GgmlType) -> usize {
     if matches!(
         gate,
@@ -3698,8 +3733,16 @@ pub fn moe_verify_grouped_min_rows(gate: GgmlType, down: GgmlType) -> usize {
             | GgmlType::Iq2S
             | GgmlType::Iq1M
             | GgmlType::Iq1S
-    ) || matches!(down, GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S)
-    {
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
+    ) || matches!(
+        down,
+        GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
+    ) {
         2
     } else if gate == GgmlType::Q8_0 || down == GgmlType::Q8_0 {
         3

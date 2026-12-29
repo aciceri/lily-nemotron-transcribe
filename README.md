@@ -571,8 +571,8 @@ Tests that need weights are ignored by default and take `LILY_MODEL_DIR_FLASH` (
   draft loop and Inkling 2's DSpark drafter), and the reference Qwen3.6 and
   Gemma 4 are scored against; **ggml** for the GGUF block formats (Q8_0, Q5_1,
   Q4_0, Q4_K, Q5_K, Q6_K, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
-  IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, NVFP4), which lily's decoders reproduce bit
-  for bit, and the reference quantizers lily's converter ports.
+  IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4), which lily's decoders reproduce
+  bit for bit, and the reference quantizers lily's converter ports.
 
 ## License
 

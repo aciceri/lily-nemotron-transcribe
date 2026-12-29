@@ -54,6 +54,7 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
             GgmlType::Iq4Nl
             | GgmlType::Iq4Xs
             | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
             | GgmlType::Iq2S
             | GgmlType::Iq2Xs
             | GgmlType::Iq1S => put_f16(blk, 0, rng.gen_range(0.001..0.01)),
@@ -1655,6 +1656,7 @@ fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
         GgmlType::Iq4Xs,
         GgmlType::Iq4Nl,
         GgmlType::Iq3Xxs,
+        GgmlType::Iq3S,
         GgmlType::Iq2S,
         GgmlType::Iq2Xs,
         GgmlType::Iq2Xxs,
@@ -1712,6 +1714,7 @@ fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
         GgmlType::Iq4Xs,
         GgmlType::Iq4Nl,
         GgmlType::Iq3Xxs,
+        GgmlType::Iq3S,
         GgmlType::Iq2S,
         GgmlType::Iq2Xs,
         GgmlType::Iq2Xxs,
@@ -2110,6 +2113,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_sgemm_moe_gate_up_iq4_nl",
         "qg_sgemm_moe_gate_up_iq4_xs",
         "qg_sgemm_moe_gate_up_iq3_xxs",
+        "qg_sgemm_moe_gate_up_iq3_s",
         "qg_sgemm_moe_gate_up_bf16",
         "qg_sgemm_moe_down_iq2_xxs",
         "qg_sgemm_moe_down_iq2_xs",
@@ -2122,6 +2126,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_sgemm_moe_down_iq4_nl",
         "qg_sgemm_moe_down_iq4_xs",
         "qg_sgemm_moe_down_iq3_xxs",
+        "qg_sgemm_moe_down_iq3_s",
         "qg_sgemm_moe_down_mxfp4",
         "qg_sgemm_moe_down_bf16",
         "rmsnorm_bf16",
@@ -2564,6 +2569,8 @@ fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
         (GgmlType::Iq2S, GgmlType::Iq2Xxs, ff),
         (GgmlType::Iq1S, GgmlType::Mxfp4, ff),
         (GgmlType::Iq3Xxs, GgmlType::Iq3Xxs, ff),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3S, ff),
+        (GgmlType::Iq3S, GgmlType::Iq3Xxs, ff),
         (GgmlType::Q4K, GgmlType::Q2K, ff + 256),
         (GgmlType::Q5K, GgmlType::Q4K, ff),
         (GgmlType::Q6K, GgmlType::Q5K, ff),
@@ -3116,25 +3123,14 @@ fn fp16_gemm_and_moe_fall_back_to_f32_on_out_of_range_inputs_and_weights() {
     assert_close(&got_iq, &want_iq, 1e-2, 1e-2);
 }
 
-#[test]
-fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
+fn assert_g16_verify_grouped_moe_bit_exact(cases: &[(GgmlType, GgmlType, usize)]) {
     let ctx = ctx();
     if !use_g16_kernels(&ctx) {
         return;
     }
     let mut rng = StdRng::seed_from_u64(7135);
     let (k, ff, experts, used) = (512usize, 512usize, 10usize, 8usize);
-    for (gu_ty, down_ty, h) in [
-        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs, 130usize),
-        (GgmlType::Iq1M, GgmlType::Iq2S, 130usize),
-        (GgmlType::Iq2S, GgmlType::Iq2Xxs, 130usize),
-        (GgmlType::Iq2Xs, GgmlType::Iq2Xxs, 130usize),
-        (GgmlType::Iq1S, GgmlType::Iq2S, 130usize),
-        (GgmlType::Iq4Xs, GgmlType::Q4K, 130usize),
-        (GgmlType::Q4K, GgmlType::Q5K, 130usize),
-        (GgmlType::Q5K, GgmlType::Iq4Xs, 130usize),
-        (GgmlType::Q8_0, GgmlType::Q8_0, 130usize),
-    ] {
+    for &(gu_ty, down_ty, h) in cases {
         if (gu_ty == GgmlType::Q8_0 || down_ty == GgmlType::Q8_0) && !ctx.shader_int8()
         {
             continue;
@@ -3241,8 +3237,16 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                     "verify grouped {gu_ty:?}/{down_ty:?} m={m} vs m=1 ungrouped"
                 ),
             );
-            let two_scales =
-                |ty| matches!(ty, GgmlType::Iq1M | GgmlType::Iq2S | GgmlType::Iq2Xs);
+            let two_scales = |ty| {
+                matches!(
+                    ty,
+                    GgmlType::Iq1M
+                        | GgmlType::Iq2S
+                        | GgmlType::Iq2Xs
+                        | GgmlType::Iq3Xxs
+                        | GgmlType::Iq3S
+                )
+            };
             if m == 4 && (two_scales(gu_ty) || two_scales(down_ty)) {
                 // Expert 3 occurs in all four rows. Check both projections
                 // independently of decode, including the two conditional rows.
@@ -3316,6 +3320,31 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
             }
         }
     }
+}
+
+#[test]
+fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
+    assert_g16_verify_grouped_moe_bit_exact(&[
+        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs, 130),
+        (GgmlType::Iq1M, GgmlType::Iq2S, 130),
+        (GgmlType::Iq2S, GgmlType::Iq2Xxs, 130),
+        (GgmlType::Iq2Xs, GgmlType::Iq2Xxs, 130),
+        (GgmlType::Iq1S, GgmlType::Iq2S, 130),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3S, 130),
+        (GgmlType::Iq3S, GgmlType::Iq3Xxs, 130),
+        (GgmlType::Iq4Xs, GgmlType::Q4K, 130),
+        (GgmlType::Q4K, GgmlType::Q5K, 130),
+        (GgmlType::Q5K, GgmlType::Iq4Xs, 130),
+        (GgmlType::Q8_0, GgmlType::Q8_0, 130),
+    ]);
+}
+
+#[test]
+fn g16_verify_grouped_moe_iq3_is_bit_exact_with_ungrouped() {
+    assert_g16_verify_grouped_moe_bit_exact(&[
+        (GgmlType::Iq3Xxs, GgmlType::Iq3S, 130),
+        (GgmlType::Iq3S, GgmlType::Iq3Xxs, 130),
+    ]);
 }
 
 /// Slot-table indirection (`qg_moe_group_slots`) in `moe_verify_grouped` and
@@ -4666,7 +4695,7 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let scores: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.1..0.9)).collect();
     let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
 
-    // 1. All 8 supported quant types across gate_up + down, including partial
+    // 1. All 10 supported quant types across gate_up + down, including partial
     //    N % 128 != 0 (ff = 132 / 260, hidden = 260 / 320) and skipped expert
     //    slot_of = 0xffffffffu zeroing.
     for (gu_ty, dn_ty, ff, hidden, down_cols) in [
@@ -4675,6 +4704,8 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
         (GgmlType::Q4K, GgmlType::Q5K, 256, 256, 256),
         (GgmlType::Q6K, GgmlType::Q8_0, 256, 256, 256),
         (GgmlType::Bf16, GgmlType::Bf16, 132, 288, 160),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3S, 132, 256, 256),
+        (GgmlType::Iq3S, GgmlType::Iq3Xxs, 132, 256, 256),
     ] {
         let gate_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
         let up_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
@@ -6180,6 +6211,7 @@ fn moe_grouped_sgemm_bm8_64_covers_all_types_skipped_expert_and_overflow() {
         (GgmlType::Q4K, GgmlType::Q5K, 256, 256, 256),
         (GgmlType::Q6K, GgmlType::Q8_0, 256, 256, 256),
         (GgmlType::Bf16, GgmlType::Bf16, 132, 288, 160),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3Xxs, 132, 256, 256),
     ] {
         let gate_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
         let up_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
@@ -6436,16 +6468,20 @@ fn moe_grouped_sgemm_routed_with_steps_matches_bm8_64() {
     }
     let mut rng = StdRng::seed_from_u64(0x51e7_64b8_u64);
     let (m, used, experts, ff, hidden) = (70usize, 2usize, 2usize, 256usize, 256usize);
-    let pairs = m * used; // 140 >= 48 * 2 -> selects 64-row _bm8_64 path
+    // 140 >= 48 * 2 -> selects the 64-row _bm8_64 path, except for IQ3_S, which
+    // has no 64-row kernel and keeps its pair on the 32-row _bm8 path.
+    let pairs = m * used;
     let (_, tx) = bf16_input(&ctx, &mut rng, m * hidden);
     let sel: Vec<u32> = (0..pairs).map(|i| ((i * 7 + 1) % experts) as u32).collect();
     let tsel =
         Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
             .unwrap();
 
-    for (gu_ty, dn_ty) in
-        [(GgmlType::Iq4Xs, GgmlType::Q4K), (GgmlType::Q8_0, GgmlType::Q8_0)]
-    {
+    for (gu_ty, dn_ty) in [
+        (GgmlType::Iq4Xs, GgmlType::Q4K),
+        (GgmlType::Q8_0, GgmlType::Q8_0),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3S),
+    ] {
         let g_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
         let u_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
         let d_raw = random_blocks(&mut rng, dn_ty, experts * hidden * ff);
@@ -6495,7 +6531,7 @@ fn moe_grouped_sgemm_routed_with_steps_matches_bm8_64() {
         assert_eq!(
             sc_step.down.to_f32().unwrap(),
             want_down,
-            "routed_with_steps must match routed on 64-row _bm8_64 ({gu_ty:?}/{dn_ty:?})"
+            "routed_with_steps must match routed on BF16 tiles ({gu_ty:?}/{dn_ty:?})"
         );
     }
 }

@@ -17,6 +17,7 @@ pub(super) fn gguf_moe_gate_up_supports(ty: GgmlType) -> bool {
             | GgmlType::Iq4Xs
             | GgmlType::Iq4Nl
             | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
             | GgmlType::Iq2S
             | GgmlType::Iq2Xs
             | GgmlType::Iq1M
@@ -37,6 +38,7 @@ pub(super) fn gguf_moe_down_supports(ty: GgmlType) -> bool {
             | GgmlType::Iq4Xs
             | GgmlType::Iq4Nl
             | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
             | GgmlType::Iq2S
             | GgmlType::Iq2Xs
             | GgmlType::Iq2Xxs

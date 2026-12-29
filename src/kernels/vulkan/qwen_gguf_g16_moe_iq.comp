@@ -15,12 +15,20 @@
 #endif
 #if defined(KERNEL_qg_g16_moe_down_grouped_iq2_xs) || \
     defined(KERNEL_qg_g16_moe_down_iq2_xs) || \
+    defined(KERNEL_qg_g16_moe_down_grouped_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_down_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_down_grouped_iq3_s) || \
+    defined(KERNEL_qg_g16_moe_down_iq3_s) || \
     defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_m) || \
     defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_s) || \
     defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_xs) || \
+    defined(KERNEL_qg_g16_moe_gate_up_grouped_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_gate_up_grouped_iq3_s) || \
     defined(KERNEL_qg_g16_moe_gate_up_iq1_m) || \
     defined(KERNEL_qg_g16_moe_gate_up_iq1_s) || \
-    defined(KERNEL_qg_g16_moe_gate_up_iq2_xs)
+    defined(KERNEL_qg_g16_moe_gate_up_iq2_xs) || \
+    defined(KERNEL_qg_g16_moe_gate_up_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_gate_up_iq3_s)
 #define GLM53_INKLING_TYPES
 #endif
 #include "qwen_gguf_g16_common.glsl"
@@ -65,6 +73,17 @@ void qg_iq2_unpack(uvec4 mag, uint si, out vec4 wa, out vec4 wb) {
 // can swap halves when the third and fourth rows are conditional.
 float qg_iq2_dot8(vec4 wa, vec4 wb, uvec4 x) {
     const vec4 a = qg16_bf16_vec4(x.xy), b = qg16_bf16_vec4(x.zw);
+    precise float s = wb.w * b.w;
+    s = fma(wb.z, b.z, s);
+    s = fma(wb.y, b.y, s);
+    s = fma(wb.x, b.x, s);
+    s = fma(wa.w, a.w, s);
+    s = fma(wa.z, a.z, s);
+    s = fma(wa.y, a.y, s);
+    return qg16_pfma(wa.x, a.x, s);
+}
+
+float qg_iq3_dot8_ab(vec4 wa, vec4 wb, vec4 a, vec4 b) {
     precise float s = wb.w * b.w;
     s = fma(wb.z, b.z, s);
     s = fma(wb.y, b.y, s);
@@ -291,6 +310,129 @@ void qg_iq_dot_sub_multi(
     }
     qg_iq_accumulate(acc, d, scale0, scale1, s0, s1);
 }
+#elif defined(KERNEL_qg_g16_moe_gate_up_iq3_xxs) || defined(KERNEL_qg_g16_moe_down_iq3_xxs) || \
+      defined(KERNEL_qg_g16_moe_gate_up_grouped_iq3_xxs) || defined(KERNEL_qg_g16_moe_down_grouped_iq3_xxs)
+shared uvec2 qg_sh_iq3xxs_grid[256];
+void qg_init_iq_lut() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    const uint g = glm53_iq3xxs_grid[li];
+    qg_sh_iq3xxs_grid[li] = uvec2(
+        packHalf2x16(vec2(float(g & 0xffu), float((g >> 8u) & 0xffu))),
+        packHalf2x16(vec2(float((g >> 16u) & 0xffu), float(g >> 24u)))
+    );
+    barrier();
+}
+vec4 qg_iq3_unpack4(uvec2 mag, uint s4) {
+    const uvec2 w = mag + ((uvec2(s4) * uvec2(0x40008000u, 0x10002000u)) & 0x80008000u);
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+    const uint64_t b = row + uint64_t(sb) * 98u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
+    const uint aux = pack32(QgU16x2(b + 66u + 4u * ib).v[0]);
+    const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+    float s = 0.0;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint s7 = (aux >> (7u * l)) & 0x7fu;
+        const uint s4_hi = (s7 >> 4u) | ((uint(bitCount(s7)) & 1u) << 3u);
+        const uint pair = uint(qv[l]);
+        const vec4 wa = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair & 0xffu], s7 & 0xfu);
+        const vec4 wb = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair >> 8u], s4_hi);
+        s += qg_iq3_dot8_ab(wa, wb, xa[l], xb[l]);
+    }
+    return db * s;
+}
+void qg_iq_dot_sub_multi(
+    uint64_t row, uint sb, uint ib, uint cnt,
+    uint64_t xb0, uint64_t xb1, uint64_t xb2, uint64_t xb3,
+    inout vec4 acc
+) {
+    const uint64_t b = row + uint64_t(sb) * 98u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
+    const uint aux = pack32(QgU16x2(b + 66u + 4u * ib).v[0]);
+    const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+    vec4 s = vec4(0.0);
+    const uint64_t sb_off = uint64_t(sb) * 512u;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint s7 = (aux >> (7u * l)) & 0x7fu;
+        const uint s4_hi = (s7 >> 4u) | ((uint(bitCount(s7)) & 1u) << 3u);
+        const uint pair = uint(qv[l]);
+        const vec4 wa = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair & 0xffu], s7 & 0xfu);
+        const vec4 wb = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair >> 8u], s4_hi);
+        const uint64_t off = sb_off + 16u * l;
+        s += qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
+    }
+    acc = qg16_pfma4(vec4(db), s, acc);
+}
+#elif defined(KERNEL_qg_g16_moe_gate_up_iq3_s) || defined(KERNEL_qg_g16_moe_down_iq3_s) || \
+      defined(KERNEL_qg_g16_moe_gate_up_grouped_iq3_s) || defined(KERNEL_qg_g16_moe_down_grouped_iq3_s)
+shared uvec2 qg_sh_iq3s_grid[512];
+void qg_init_iq_lut() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    const uint g0 = glm53_iq3s_grid[li];
+    qg_sh_iq3s_grid[li] = uvec2(
+        packHalf2x16(vec2(float(g0 & 0xffu), float((g0 >> 8u) & 0xffu))),
+        packHalf2x16(vec2(float((g0 >> 16u) & 0xffu), float(g0 >> 24u)))
+    );
+    const uint g1 = glm53_iq3s_grid[256u + li];
+    qg_sh_iq3s_grid[256u + li] = uvec2(
+        packHalf2x16(vec2(float(g1 & 0xffu), float((g1 >> 8u) & 0xffu))),
+        packHalf2x16(vec2(float((g1 >> 16u) & 0xffu), float(g1 >> 24u)))
+    );
+    barrier();
+}
+vec4 qg_iq3_unpack4(uvec2 mag, uint s4) {
+    const uvec2 w = mag + ((uvec2(s4) * uvec2(0x40008000u, 0x10002000u)) & 0x80008000u);
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+    const uint64_t b = row + uint64_t(sb) * 110u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
+    const uint qhb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
+    const uint sg = pack32(QgU16x2(b + 74u + 4u * ib).v[0]);
+    const uint scw = uint(U16(b + 106u).v[ib >> 2u]);
+    const float dl = d * float(1u + 2u * ((scw >> (4u * (ib & 3u))) & 0xfu));
+    float s = 0.0;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint signs = (sg >> (8u * l)) & 0xffu;
+        const uint pair = uint(qv[l]);
+        const uint i1 = (pair & 0xffu) | (((qhb >> (2u * l)) & 1u) << 8u);
+        const uint i2 = (pair >> 8u) | (((qhb >> (2u * l + 1u)) & 1u) << 8u);
+        const vec4 wa = qg_iq3_unpack4(qg_sh_iq3s_grid[i1], signs & 0xfu);
+        const vec4 wb = qg_iq3_unpack4(qg_sh_iq3s_grid[i2], signs >> 4u);
+        s += qg_iq3_dot8_ab(wa, wb, xa[l], xb[l]);
+    }
+    return dl * s;
+}
+void qg_iq_dot_sub_multi(
+    uint64_t row, uint sb, uint ib, uint cnt,
+    uint64_t xb0, uint64_t xb1, uint64_t xb2, uint64_t xb3,
+    inout vec4 acc
+) {
+    const uint64_t b = row + uint64_t(sb) * 110u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
+    const uint qhb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
+    const uint sg = pack32(QgU16x2(b + 74u + 4u * ib).v[0]);
+    const uint scw = uint(U16(b + 106u).v[ib >> 2u]);
+    const float dl = d * float(1u + 2u * ((scw >> (4u * (ib & 3u))) & 0xfu));
+    vec4 s = vec4(0.0);
+    const uint64_t sb_off = uint64_t(sb) * 512u;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint signs = (sg >> (8u * l)) & 0xffu;
+        const uint pair = uint(qv[l]);
+        const uint i1 = (pair & 0xffu) | (((qhb >> (2u * l)) & 1u) << 8u);
+        const uint i2 = (pair >> 8u) | (((qhb >> (2u * l + 1u)) & 1u) << 8u);
+        const vec4 wa = qg_iq3_unpack4(qg_sh_iq3s_grid[i1], signs & 0xfu);
+        const vec4 wb = qg_iq3_unpack4(qg_sh_iq3s_grid[i2], signs >> 4u);
+        const uint64_t off = sb_off + 16u * l;
+        s += qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
+    }
+    acc = qg16_pfma4(vec4(dl), s, acc);
+}
 #elif defined(KERNEL_qg_g16_moe_gate_up_iq1_m) || defined(KERNEL_qg_g16_moe_gate_up_iq1_s) || \
       defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_m) || defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_s)
 shared uint qg_sh_iq1s_p[1024];
@@ -462,7 +604,8 @@ void qg_iq_dot_sub_multi(
 // Grid (ceil(F / 64), m * used, 1), 256 threads.
 #if defined(KERNEL_qg_g16_moe_gate_up_iq2_xxs) || defined(KERNEL_qg_g16_moe_gate_up_iq2_xs) || \
     defined(KERNEL_qg_g16_moe_gate_up_iq2_s) || defined(KERNEL_qg_g16_moe_gate_up_iq1_m) || \
-    defined(KERNEL_qg_g16_moe_gate_up_iq1_s)
+    defined(KERNEL_qg_g16_moe_gate_up_iq1_s) || defined(KERNEL_qg_g16_moe_gate_up_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_gate_up_iq3_s)
 void main() {
     qg_init_iq_lut();
     const uint K = arg_u32(5);
@@ -520,7 +663,8 @@ void main() {
 // Down/Combine decode MoE: 2 output rows/subgroup (16 rows/WG), 4 slots/round
 // (8 lanes/slot), F % 256 == 0, m <= 4. Grid (ceil(H / 16), 1, 1), 256 threads.
 #if defined(KERNEL_qg_g16_moe_down_iq2_xxs) || defined(KERNEL_qg_g16_moe_down_iq2_xs) || \
-    defined(KERNEL_qg_g16_moe_down_iq2_s)
+    defined(KERNEL_qg_g16_moe_down_iq2_s) || defined(KERNEL_qg_g16_moe_down_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_down_iq3_s)
 void main() {
     qg_init_iq_lut();
     const uint F = arg_u32(7);
@@ -626,7 +770,8 @@ vec4 qg_iq_dot_row(uint64_t row, uint nb, uint ib, uint cnt,
 // Grid: (ceil(F / 32), max_tiles, 1), 256 threads.
 #if defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_xxs) || defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_xs) || \
     defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_s) || defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_m) || \
-    defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_s)
+    defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_s) || defined(KERNEL_qg_g16_moe_gate_up_grouped_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_gate_up_grouped_iq3_s)
 void main() {
     qg_init_iq_lut();
     const uint tile_id = gl_WorkGroupID.y;
@@ -719,7 +864,8 @@ void main() {
 // Params: 6 H, 7 F, 8 row_bytes, 9 ldx.
 // Grid: (ceil(H / 64), max_tiles, 1), 256 threads.
 #if defined(KERNEL_qg_g16_moe_down_grouped_iq2_xxs) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_xs) || \
-    defined(KERNEL_qg_g16_moe_down_grouped_iq2_s)
+    defined(KERNEL_qg_g16_moe_down_grouped_iq2_s) || defined(KERNEL_qg_g16_moe_down_grouped_iq3_xxs) || \
+    defined(KERNEL_qg_g16_moe_down_grouped_iq3_s)
 void main() {
     qg_init_iq_lut();
     const uint tile_id = gl_WorkGroupID.y;

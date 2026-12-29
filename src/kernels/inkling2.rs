@@ -1923,7 +1923,14 @@ fn moe_gemm_gu_name(ty: GgmlType, r128: bool) -> Result<&'static str> {
         (GgmlType::Iq1M, true) => "inkling2_gemm_moe_gu_situ_iq1_m_r128",
         (GgmlType::Iq4Xs, false) => "inkling2_gemm_moe_gu_situ_iq4_xs",
         (GgmlType::Iq4Xs, true) => "inkling2_gemm_moe_gu_situ_iq4_xs_r128",
-        (GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0, _) => {
+        (
+            GgmlType::I32
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q1_0
+            | GgmlType::Iq3S,
+            _,
+        ) => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })
@@ -1971,7 +1978,14 @@ fn moe_gemm_down_name(ty: GgmlType, r128: bool) -> Result<&'static str> {
         (GgmlType::Iq1M, true) => "inkling2_gemm_moe_down_iq1_m_r128",
         (GgmlType::Iq4Xs, false) => "inkling2_gemm_moe_down_iq4_xs",
         (GgmlType::Iq4Xs, true) => "inkling2_gemm_moe_down_iq4_xs_r128",
-        (GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0, _) => {
+        (
+            GgmlType::I32
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q1_0
+            | GgmlType::Iq3S,
+            _,
+        ) => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })
@@ -3519,7 +3533,11 @@ fn embed_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq1S => "inkling2_embed_iq1_s",
         GgmlType::Iq1M => "inkling2_embed_iq1_m",
         GgmlType::Iq4Xs => "inkling2_embed_iq4_xs",
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0 => {
+        GgmlType::I32
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q1_0
+        | GgmlType::Iq3S => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })
@@ -3547,7 +3565,11 @@ fn moe_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq1S => "inkling2_moe_iq1_s",
         GgmlType::Iq1M => "inkling2_moe_iq1_m",
         GgmlType::Iq4Xs => "inkling2_moe_iq4_xs",
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0 => {
+        GgmlType::I32
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q1_0
+        | GgmlType::Iq3S => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })
@@ -3606,7 +3628,11 @@ fn moe_gu_situ_name(ty: GgmlType, q8_i8: bool) -> Result<&'static str> {
         GgmlType::Iq1S => "inkling2_moe_gu_situ_iq1_s",
         GgmlType::Iq1M => "inkling2_moe_gu_situ_iq1_m",
         GgmlType::Iq4Xs => "inkling2_moe_gu_situ_iq4_xs",
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0 => {
+        GgmlType::I32
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q1_0
+        | GgmlType::Iq3S => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })
@@ -3635,7 +3661,11 @@ fn moe_down_sum_name(ty: GgmlType, q8_i8: bool) -> Result<&'static str> {
         GgmlType::Iq1S => "inkling2_moe_down_sum_iq1_s",
         GgmlType::Iq1M => "inkling2_moe_down_sum_iq1_m",
         GgmlType::Iq4Xs => "inkling2_moe_down_sum_iq4_xs",
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0 => {
+        GgmlType::I32
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q1_0
+        | GgmlType::Iq3S => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })
@@ -3956,7 +3986,11 @@ fn moe_gu_m4_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq1S => "inkling2_moe_gu_m4_iq1_s",
         GgmlType::Iq1M => "inkling2_moe_gu_m4_iq1_m",
         GgmlType::Iq4Xs => "inkling2_moe_gu_m4_iq4_xs",
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0 => {
+        GgmlType::I32
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q1_0
+        | GgmlType::Iq3S => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })
@@ -3984,7 +4018,11 @@ fn moe_down_m4_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq1S => "inkling2_moe_down_m4_iq1_s",
         GgmlType::Iq1M => "inkling2_moe_down_m4_iq1_m",
         GgmlType::Iq4Xs => "inkling2_moe_down_m4_iq4_xs",
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q1_0 => {
+        GgmlType::I32
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q1_0
+        | GgmlType::Iq3S => {
             anyhow::bail!("unsupported GGML type {ty:?}")
         }
     })

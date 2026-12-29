@@ -251,7 +251,7 @@ fn iq_lut_buffer_matches_gguf_tables() {
             assert_eq!(word, lo | (hi << 16));
         }
     }
-    // Raw IQ2_XS, IQ2_S, IQ3_XXS, and IQ1_S grids.
+    // Raw IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, and IQ1_S grids.
     let off_iq2xs = lut_offset("GLM53_LUT_IQ2XS_GRID");
     for (g, &entry) in crate::gguf_tables::IQ2XS_GRID.iter().enumerate() {
         assert_eq!(u64_at(off_iq2xs, g), entry);
@@ -263,6 +263,10 @@ fn iq_lut_buffer_matches_gguf_tables() {
     let off_iq3xxs = lut_offset("GLM53_LUT_IQ3XXS_GRID");
     for (g, &entry) in crate::gguf_tables::IQ3XXS_GRID.iter().enumerate() {
         assert_eq!(u32_at(off_iq3xxs, g), entry);
+    }
+    let off_iq3s = lut_offset("GLM53_LUT_IQ3S_GRID");
+    for (g, &entry) in crate::gguf_tables::IQ3S_GRID.iter().enumerate() {
+        assert_eq!(u32_at(off_iq3s, g), entry);
     }
     let off_iq1s = lut_offset("GLM53_LUT_IQ1S_GRID");
     for (g, &entry) in crate::gguf_tables::IQ1S_GRID.iter().enumerate() {
