@@ -234,19 +234,64 @@ void qg_iq_dot_sub_multi(
 #elif defined(KERNEL_qg_g16_moe_gate_up_iq2_s) || defined(KERNEL_qg_g16_moe_down_iq2_s) || \
       defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_s) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_s)
 #define QG_IQ_TWO_SCALES
-shared uint qg_sh_iq2s_p[512];
-shared u16vec4 qg_sh_iq2_4lut[256];
-u16vec4 qg_iq2_4lut_h(uint li) {
-    const uint16_t mag[4] = uint16_t[4](uint16_t(0x3c00u), uint16_t(0x4240u), uint16_t(0x4560u), uint16_t(0x0000u));
-    return u16vec4(mag[li & 3u], mag[(li >> 2u) & 3u], mag[(li >> 4u) & 3u], mag[li >> 6u]);
+// Eight 2-bit codes as FP16 magnitudes, weights k and k + 4 in word k, as
+// qg_iq2xs_mag.
+uvec4 qg_iq2s_mag(uint pattern) {
+    const uint pairs = (pattern & 0xffu) | ((pattern & 0xff00u) << 8u);
+    const uvec4 code = uvec4(pairs) >> uvec4(0u, 2u, 4u, 6u);
+    return uvec4(0x3c003c00u) + (code & 0x00010001u) * 0x640u
+                             + (code & 0x00020002u) * 0x4b0u;
 }
+// qg_iq2s_weights: the weights of grid entry g, weight k negated by bit k of
+// `signs` (< 256). IQ2_S stores all eight signs, so bit 7 is not the parity
+// bit that qg_iq2_unpack derives. Both tables decode to the same F32 values.
+#ifdef KERNEL_qg_g16_moe_down_iq2_s
+// 4 KiB: the packed patterns, and every four codes as two words of FP16
+// pairs. Three shared reads per eight weights, but a cheap fill.
+shared uint qg_sh_iq2s_p[512];
+shared uvec2 qg_sh_iq2s_half[256];
 void qg_init_iq_lut() {
     const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
     qg_sh_iq2s_p[li] = glm53_iq2s_grid_p[li];
     qg_sh_iq2s_p[256u + li] = glm53_iq2s_grid_p[256u + li];
-    qg_sh_iq2_4lut[li] = qg_iq2_4lut_h(li);
+    // With codes 1..3 as the upper byte, word k pairs code k with code k + 1.
+    qg_sh_iq2s_half[li] = qg_iq2s_mag(li | ((li & 0xfcu) << 6u)).xz;
     barrier();
 }
+vec4 qg_iq3_unpack4(uvec2 mag, uint s4) {
+    const uvec2 w = mag + ((uvec2(s4) * uvec2(0x40008000u, 0x10002000u)) & 0x80008000u);
+    return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+}
+void qg_iq2s_weights(uint g, uint signs, out vec4 wa, out vec4 wb) {
+    const uint p = qg_sh_iq2s_p[g >> 1u] >> (16u * (g & 1u));
+    wa = qg_iq3_unpack4(qg_sh_iq2s_half[p & 0xffu], signs & 0xfu);
+    wb = qg_iq3_unpack4(qg_sh_iq2s_half[(p >> 8u) & 0xffu], signs >> 4u);
+}
+#else
+// 16 KiB: all 1024 patterns expanded once per workgroup, as for IQ2_XS. One
+// shared read per eight weights.
+shared uvec4 qg_sh_iq2s_grid[1024];
+void qg_init_iq_lut() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint i = 256u * h + li;
+        const uint pp = glm53_iq2s_grid_p[i];
+        qg_sh_iq2s_grid[2u * i] = qg_iq2s_mag(pp);
+        qg_sh_iq2s_grid[2u * i + 1u] = qg_iq2s_mag(pp >> 16u);
+    }
+    barrier();
+}
+void qg_iq2s_weights(uint g, uint signs, out vec4 wa, out vec4 wb) {
+    // Sign i goes to bits 12 + i and 24 + i, so bits 12 + k and 28 + k are
+    // word k's pair. Shift-add moves them to the FP16 sign bits.
+    const uvec4 mask = uvec4(0x10001000u, 0x20002000u, 0x40004000u, 0x80008000u);
+    const uvec4 w = qg_sh_iq2s_grid[g] + ((uvec4(signs * 0x1001000u) & mask) << uvec4(3u, 2u, 1u, 0u));
+    const vec2 w04 = unpackHalf2x16(w.x), w15 = unpackHalf2x16(w.y);
+    const vec2 w26 = unpackHalf2x16(w.z), w37 = unpackHalf2x16(w.w);
+    wa = vec4(w04.x, w15.x, w26.x, w37.x);
+    wb = vec4(w04.y, w15.y, w26.y, w37.y);
+}
+#endif
 float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
     const uint64_t b = row + uint64_t(sb) * 82u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
@@ -260,17 +305,9 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint g = ((qs >> (8u * l)) & 0xffu) | ((hs << (8u - 2u * l)) & 0x300u);
         const uint signs = (sg >> (8u * l)) & 0xffu;
-        const uint p = (qg_sh_iq2s_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-        const u16vec4 slo = u16vec4(
-            uint16_t((signs & 1u) << 15u), uint16_t(((signs >> 1u) & 1u) << 15u),
-            uint16_t(((signs >> 2u) & 1u) << 15u), uint16_t(((signs >> 3u) & 1u) << 15u)
-        );
-        const u16vec4 shi = u16vec4(
-            uint16_t(((signs >> 4u) & 1u) << 15u), uint16_t(((signs >> 5u) & 1u) << 15u),
-            uint16_t(((signs >> 6u) & 1u) << 15u), uint16_t(((signs >> 7u) & 1u) << 15u)
-        );
-        const float e = dot(vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p & 0xffu] ^ slo)), xa[l])
-                      + dot(vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p >> 8u] ^ shi)), xb[l]);
+        vec4 wa, wb;
+        qg_iq2s_weights(g, signs, wa, wb);
+        const float e = dot(wa, xa[l]) + dot(wb, xb[l]);
         if (l < 2u) s0 += e; else s1 += e;
     }
     return fma(db0, s0, db1 * s1);
@@ -293,17 +330,8 @@ void qg_iq_dot_sub_multi(
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint g = ((qs >> (8u * l)) & 0xffu) | ((hs << (8u - 2u * l)) & 0x300u);
         const uint signs = (sg >> (8u * l)) & 0xffu;
-        const uint p = (qg_sh_iq2s_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-        const u16vec4 slo = u16vec4(
-            uint16_t((signs & 1u) << 15u), uint16_t(((signs >> 1u) & 1u) << 15u),
-            uint16_t(((signs >> 2u) & 1u) << 15u), uint16_t(((signs >> 3u) & 1u) << 15u)
-        );
-        const u16vec4 shi = u16vec4(
-            uint16_t(((signs >> 4u) & 1u) << 15u), uint16_t(((signs >> 5u) & 1u) << 15u),
-            uint16_t(((signs >> 6u) & 1u) << 15u), uint16_t(((signs >> 7u) & 1u) << 15u)
-        );
-        const vec4 wa = vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p & 0xffu] ^ slo));
-        const vec4 wb = vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p >> 8u] ^ shi));
+        vec4 wa, wb;
+        qg_iq2s_weights(g, signs, wa, wb);
         const uint64_t off = sb_off + 16u * l;
         const vec4 e = qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
         if (l < 2u) s0 += e; else s1 += e;
