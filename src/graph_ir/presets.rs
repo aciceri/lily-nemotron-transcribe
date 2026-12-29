@@ -2120,10 +2120,16 @@ pub fn deepseek4_spec_from_config(
     }
     let partial =
         if cfg.head_dim > 0 { cfg.n_rot as f32 / cfg.head_dim as f32 } else { 1.0 };
+    let arch_family = if cfg.is_v41() {
+        crate::deepseek4::config::ARCH_V41
+    } else {
+        crate::deepseek4::config::ARCH
+    };
+    let name = if cfg.is_v41() { "deepseek41-graph" } else { "deepseek4-graph" };
     ModelGraphSpec {
         schema_version: SCHEMA_VERSION,
-        name: "deepseek4-graph".into(),
-        arch_family: crate::deepseek4::config::ARCH.into(),
+        name: name.into(),
+        arch_family: arch_family.into(),
         dims: ModelDims {
             vocab_size: cfg.vocab,
             hidden_size: h,

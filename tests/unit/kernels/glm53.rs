@@ -62,7 +62,8 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                     *b = rng.gen_range(16..64);
                 }
             }
-            GgmlType::Q2_0
+            GgmlType::Q1_0
+            | GgmlType::Q2_0
             | GgmlType::Iq2Xs
             | GgmlType::Iq3Xxs
             | GgmlType::Iq1S
@@ -10306,4 +10307,162 @@ fn projection_f16_fallback_after_q8() -> Result<()> {
         assert_close(&yh.to_f32()?, &want, 1e-3, 1e-3);
     }
     Ok(())
+}
+
+/// DeepSeek V4.1 routed expert quant types (`Q1_0`, `IQ1_S`, `IQ1_M`, `IQ2_XS`,
+/// `IQ2_S`): per-pair `moe_gate_up` + `moe_down` against exact CPU dequant,
+/// plus grouped fused `MoeTiles::R64` and `MoeTiles::R128` (with 6 slots/row)
+/// and `Q1_0` dense `gemv` / `gemm`.
+#[test]
+fn moe_v41_quant_types_match_cpu_and_grouped() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(4101);
+    let (experts, hidden, ff, used) = (8usize, 512usize, 256usize, 6usize);
+
+    // 1. Dense Q1_0 GEMV (m=1..4) and GEMM (m=33) vs CPU reference.
+    {
+        let (rows, cols) = (128usize, 512usize);
+        let raw = random_blocks(&mut rng, GgmlType::Q1_0, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q1_0, cols, rows).unwrap();
+        let cpu = mat(GgmlType::Q1_0, &raw, rows, cols);
+        for m in [1usize, 4, 33] {
+            let x = f32s(&mut rng, m * cols, -1.5, 1.5);
+            let tx = tensor(&ctx, &x);
+            let ty = zeros(&ctx, m * rows);
+            run(&ctx, |p| {
+                if m <= 4 {
+                    gemv(&ctx, p, &w, &tx, &ty, m).unwrap();
+                } else {
+                    gemm(&ctx, p, &w, &tx, &ty, m).unwrap();
+                }
+            });
+            let want: Vec<f32> = x.chunks_exact(cols).flat_map(|xr| cpu.mv(xr)).collect();
+            let got = ty.to_f32().unwrap();
+            let tol = if m <= 4 { 1e-4 } else { 2e-2 };
+            assert_close(&got, &want, tol, tol);
+        }
+    }
+
+    // 2. Routed MoE per-pair (decode m=2) vs CPU, and grouped fused R64/R128 (prefill m=70).
+    for ty in [
+        GgmlType::Q1_0,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+    ] {
+        let g_raw = random_blocks(&mut rng, ty, experts * ff * hidden);
+        let u_raw = random_blocks(&mut rng, ty, experts * ff * hidden);
+        let d_raw = random_blocks(&mut rng, ty, experts * hidden * ff);
+        let gw = QWeight::from_bytes(&ctx, &g_raw, ty, hidden, experts * ff).unwrap();
+        let uw = QWeight::from_bytes(&ctx, &u_raw, ty, hidden, experts * ff).unwrap();
+        let dw = QWeight::from_bytes(&ctx, &d_raw, ty, ff, experts * hidden).unwrap();
+
+        let g_cpu = mat(ty, &g_raw, experts * ff, hidden);
+        let u_cpu = mat(ty, &u_raw, experts * ff, hidden);
+        let d_cpu = mat(ty, &d_raw, experts * hidden, ff);
+
+        // Decode m=2 against exact CPU reference.
+        let m_dec = 2usize;
+        let x_dec = f32s(&mut rng, m_dec * hidden, -1.5, 1.5);
+        let sel_dec: Vec<u32> = (0..m_dec)
+            .flat_map(|i| (0..used).map(move |s| ((i * 3 + s) % experts) as u32))
+            .collect();
+        let w_dec = f32s(&mut rng, m_dec * used, 0.1, 0.5);
+        let tx = tensor(&ctx, &x_dec);
+        let tsel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel_dec),
+            &[sel_dec.len()],
+            DType::U32,
+        )
+        .unwrap();
+        let tw = tensor(&ctx, &w_dec);
+        let mid = zeros(&ctx, m_dec * used * ff);
+        let out = zeros(&ctx, m_dec * hidden);
+        run(&ctx, |p| {
+            moe_gate_up(&ctx, p, &gw, &uw, ff, &tx, &tsel, &tw, &mid, m_dec, used, 10.0)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            moe_down(&ctx, p, &dw, hidden, &mid, &tsel, None, &out, m_dec, used).unwrap();
+        });
+        let mut cpu_out = vec![0f32; m_dec * hidden];
+        for i in 0..m_dec {
+            let xr = &x_dec[i * hidden..(i + 1) * hidden];
+            for s in 0..used {
+                let e = sel_dec[i * used + s] as usize;
+                let we = w_dec[i * used + s];
+                let mut mvec = vec![0f32; ff];
+                for r in 0..ff {
+                    let gv = crate::refops::dot(g_cpu.row(e * ff + r), xr);
+                    let uv = crate::refops::dot(u_cpu.row(e * ff + r), xr);
+                    mvec[r] = crate::refops::swiglu(gv, uv, 10.0) * we;
+                }
+                for r in 0..hidden {
+                    cpu_out[i * hidden + r] +=
+                        crate::refops::dot(d_cpu.row(e * hidden + r), &mvec);
+                }
+            }
+        }
+        assert_close(&out.to_f32().unwrap(), &cpu_out, 5e-4, 5e-4);
+
+        if !ctx.matrix_units() {
+            continue;
+        }
+        // Grouped fused R64 and R128 vs per-pair decode kernels on m=70, used=6.
+        let m = 70usize;
+        let x = f32s(&mut rng, m * hidden, -1.5, 1.5);
+        let sel: Vec<u32> = (0..m)
+            .flat_map(|i| (0..used).map(move |s| ((i * (s + 1) + s * s) % experts) as u32))
+            .collect();
+        let wts = f32s(&mut rng, m * used, 0.1, 0.5);
+        let shared = f32s(&mut rng, m * hidden, -0.5, 0.5);
+        let tx = tensor(&ctx, &x);
+        let tsel =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[sel.len()], DType::U32)
+                .unwrap();
+        let tw = tensor(&ctx, &wts);
+        let reference = tensor(&ctx, &shared);
+        let mid_ref = zeros(&ctx, m * used * ff);
+        run(&ctx, |p| {
+            moe_gate_up(&ctx, p, &gw, &uw, ff, &tx, &tsel, &tw, &mid_ref, m, used, 10.0)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            moe_down(
+                &ctx,
+                p,
+                &dw,
+                hidden,
+                &mid_ref,
+                &tsel,
+                Some(&reference),
+                &reference,
+                m,
+                used,
+            )
+            .unwrap();
+        });
+        let ref_v = reference.to_f32().unwrap();
+        let scale = (ref_v.iter().map(|v| v * v).sum::<f32>() / ref_v.len() as f32)
+            .sqrt()
+            .max(1e-3);
+        let gs = MoeGroupScratch::fused(&ctx, m, used, experts, ff, hidden).unwrap();
+        for tiles in [MoeTiles::R64, MoeTiles::R128] {
+            let grouped = tensor(&ctx, &shared);
+            run(&ctx, |p| {
+                moe_grouped_tiles(
+                    &ctx, p, &gw, &uw, &dw, ff, hidden, &tx, &tsel, &tw, &grouped, &gs,
+                    m, used, experts, 10.0, tiles,
+                )
+                .unwrap();
+            });
+            let got = grouped.to_f32().unwrap();
+            for (k, (a, b)) in got.iter().zip(&ref_v).enumerate() {
+                assert!(
+                    (a - b).abs() <= 4e-2 * scale,
+                    "{ty:?} {tiles:?} elem {k}: {a} vs {b} (scale {scale})"
+                );
+            }
+        }
+    }
 }

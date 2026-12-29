@@ -203,12 +203,13 @@ struct Cli {
     #[arg(long, default_value = "paged")]
     ngram_table: NgramStorage,
 
-    /// With a Qwen3.8-Flash-Next or Qwen4-35B-A3B GGUF: an engram GGUF file
-    /// (such as a standalone BF16/Q8_0/IQ4_NL engram) or a lily checkpoint
-    /// directory whose paged n-gram table is used in place of the model file's
-    /// own (default: `LILY_NGRAM_TABLE`; split 2-file GGUFs auto-discover
-    /// their sibling `*-00002-of-00002.gguf` when unset).
-    #[arg(long)]
+    /// With a Qwen3.8-Flash-Next, Qwen4-35B-A3B, or DeepSeek-V4.1 GGUF: an
+    /// engram / PLE GGUF file (such as a standalone BF16/Q8_0/IQ4_NL engram) or
+    /// a lily checkpoint directory whose paged n-gram table is used in place of
+    /// the model file's own (default: `LILY_NGRAM_TABLE`; split 2-file GGUFs
+    /// auto-discover their sibling `*-00002-of-00002.gguf` and DeepSeek-V4.1
+    /// auto-discovers a sibling `*Engram*.gguf` when unset).
+    #[arg(long, alias = "ple")]
     ngram_checkpoint: Option<PathBuf>,
 
     /// Read the whole paged n-gram table into the page cache after every load

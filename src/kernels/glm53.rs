@@ -1366,10 +1366,20 @@ fn moe_name(gate_up: bool, ty: GgmlType) -> Result<&'static str> {
         (true, GgmlType::Q4K) => "glm53_moe_gate_up_q4_k",
         (true, GgmlType::Q2K) => "glm53_moe_gate_up_q2_k",
         (true, GgmlType::Q8_0) => "glm53_moe_gate_up_q8_0",
+        (true, GgmlType::Q1_0) => "glm53_moe_gate_up_q1_0",
+        (true, GgmlType::Iq1S) => "glm53_moe_gate_up_iq1_s",
+        (true, GgmlType::Iq1M) => "glm53_moe_gate_up_iq1_m",
+        (true, GgmlType::Iq2Xs) => "glm53_moe_gate_up_iq2_xs",
+        (true, GgmlType::Iq2S) => "glm53_moe_gate_up_iq2_s",
         (false, GgmlType::Q8_0) => "glm53_moe_down_q8_0",
         (false, GgmlType::Q2K) => "glm53_moe_down_q2_k",
         (false, GgmlType::Q4K) => "glm53_moe_down_q4_k",
         (false, GgmlType::Iq2Xxs) => "glm53_moe_down_iq2_xxs",
+        (false, GgmlType::Q1_0) => "glm53_moe_down_q1_0",
+        (false, GgmlType::Iq1S) => "glm53_moe_down_iq1_s",
+        (false, GgmlType::Iq1M) => "glm53_moe_down_iq1_m",
+        (false, GgmlType::Iq2Xs) => "glm53_moe_down_iq2_xs",
+        (false, GgmlType::Iq2S) => "glm53_moe_down_iq2_s",
         _ => anyhow::bail!("no GLM expert kernel for {ty:?}"),
     })
 }
@@ -3668,6 +3678,7 @@ fn gemm_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq2S => "glm53_gemm_iq2_s",
         GgmlType::Mxfp4 => "glm53_gemm_mxfp4",
         GgmlType::Nvfp4 => "glm53_gemm_nvfp4",
+        GgmlType::Q1_0 => "glm53_gemm_q1_0",
         GgmlType::Q2_0 => "glm53_gemm_q2_0",
         GgmlType::Iq2Xs => "glm53_gemm_iq2_xs",
         GgmlType::Iq3Xxs => "glm53_gemm_iq3_xxs",
@@ -3854,6 +3865,7 @@ fn sgemm_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq2Xxs => "sgemm_iq2_xxs",
         GgmlType::Mxfp4 => "sgemm_mxfp4",
         GgmlType::Nvfp4 => "sgemm_nvfp4",
+        GgmlType::Q1_0 => "sgemm_q1_0",
         GgmlType::Q2_0 => "sgemm_q2_0",
         GgmlType::Iq2Xs => "sgemm_iq2_xs",
         GgmlType::Iq3Xxs => "sgemm_iq3_xxs",
@@ -4515,6 +4527,16 @@ fn moe_grouped_with(
                 (GgmlType::Q4K, true) => "glm53_gemm_moe_q4_k_r128",
                 (GgmlType::Q8_0, false) => "glm53_gemm_moe_q8_0",
                 (GgmlType::Q8_0, true) => "glm53_gemm_moe_q8_0_r128",
+                (GgmlType::Q1_0, false) => "glm53_gemm_moe_q1_0",
+                (GgmlType::Q1_0, true) => "glm53_gemm_moe_q1_0_r128",
+                (GgmlType::Iq1S, false) => "glm53_gemm_moe_iq1_s",
+                (GgmlType::Iq1S, true) => "glm53_gemm_moe_iq1_s_r128",
+                (GgmlType::Iq1M, false) => "glm53_gemm_moe_iq1_m",
+                (GgmlType::Iq1M, true) => "glm53_gemm_moe_iq1_m_r128",
+                (GgmlType::Iq2Xs, false) => "glm53_gemm_moe_iq2_xs",
+                (GgmlType::Iq2Xs, true) => "glm53_gemm_moe_iq2_xs_r128",
+                (GgmlType::Iq2S, false) => "glm53_gemm_moe_iq2_s",
+                (GgmlType::Iq2S, true) => "glm53_gemm_moe_iq2_s_r128",
                 (other, _) => anyhow::bail!("no grouped expert GEMM over {other:?}"),
             };
             ensure!(
@@ -4547,8 +4569,28 @@ fn moe_grouped_with(
             )
         };
     let shift = pair_row_shift(used)?;
-    let fused_q = fuse_q && matches!(gate.ty, GgmlType::Q4K | GgmlType::Q8_0);
-    if (gate.ty == GgmlType::Iq2Xxs && fuse_gate_up) || fused_q {
+    let fused_q = fuse_q
+        && matches!(
+            gate.ty,
+            GgmlType::Q4K
+                | GgmlType::Q8_0
+                | GgmlType::Q1_0
+                | GgmlType::Iq1S
+                | GgmlType::Iq1M
+                | GgmlType::Iq2Xs
+                | GgmlType::Iq2S
+        );
+    let fused_ds4 = fuse_gate_up
+        && matches!(
+            gate.ty,
+            GgmlType::Iq2Xxs
+                | GgmlType::Q1_0
+                | GgmlType::Iq1S
+                | GgmlType::Iq1M
+                | GgmlType::Iq2Xs
+                | GgmlType::Iq2S
+        );
+    if (gate.ty == up.ty) && (fused_ds4 || fused_q) {
         // Gate, up and the SwiGLU in one GEMM: a tile is 32 columns of
         // each, written as the down GEMM's bfloat operand.
         ensure!(
@@ -4561,6 +4603,16 @@ fn moe_grouped_with(
             (GgmlType::Q4K, true) => "glm53_gemm_moe_gate_up_q4_k_r128",
             (GgmlType::Q8_0, false) => "glm53_gemm_moe_gate_up_q8_0",
             (GgmlType::Q8_0, true) => "glm53_gemm_moe_gate_up_q8_0_r128",
+            (GgmlType::Q1_0, false) => "glm53_gemm_moe_gate_up_q1_0",
+            (GgmlType::Q1_0, true) => "glm53_gemm_moe_gate_up_q1_0_r128",
+            (GgmlType::Iq1S, false) => "glm53_gemm_moe_gate_up_iq1_s",
+            (GgmlType::Iq1S, true) => "glm53_gemm_moe_gate_up_iq1_s_r128",
+            (GgmlType::Iq1M, false) => "glm53_gemm_moe_gate_up_iq1_m",
+            (GgmlType::Iq1M, true) => "glm53_gemm_moe_gate_up_iq1_m_r128",
+            (GgmlType::Iq2Xs, false) => "glm53_gemm_moe_gate_up_iq2_xs",
+            (GgmlType::Iq2Xs, true) => "glm53_gemm_moe_gate_up_iq2_xs_r128",
+            (GgmlType::Iq2S, false) => "glm53_gemm_moe_gate_up_iq2_s",
+            (GgmlType::Iq2S, true) => "glm53_gemm_moe_gate_up_iq2_s_r128",
             (_, false) => "glm53_gemm_moe_gate_up_iq2_xxs",
             (_, true) => "glm53_gemm_moe_gate_up_iq2_xxs_r128",
         };
@@ -4675,6 +4727,7 @@ pub fn moe_gate_up(
     } else {
         moe_name(true, gate.ty)?
     };
+    let r = if matches!(gate.ty, GgmlType::Q1_0 | GgmlType::Iq1S) { 2usize } else { 1usize };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -4694,7 +4747,7 @@ pub fn moe_gate_up(
             &f32_bytes(limit),
         ],
         Grid::Threadgroups {
-            groups: (ff.div_ceil(8), m * used, 1),
+            groups: (ff.div_ceil(8 * r), m * used, 1),
             threadgroup: (256, 1, 1),
         },
     )
@@ -4842,11 +4895,17 @@ pub fn moe_down(
     #[cfg(target_os = "linux")]
     let (name, r) = if down.ty == GgmlType::Q2K {
         moe_down_q2_k_kernel(moe_down_q2_k_r(ctx, m))
+    } else if matches!(down.ty, GgmlType::Q1_0 | GgmlType::Iq1S | GgmlType::Iq1M) {
+        (moe_name(false, down.ty)?, 2usize)
     } else {
         (moe_name(false, down.ty)?, 1usize)
     };
     #[cfg(not(target_os = "linux"))]
-    let (name, r) = (moe_name(false, down.ty)?, 1usize);
+    let (name, r) = if matches!(down.ty, GgmlType::Q1_0 | GgmlType::Iq1S | GgmlType::Iq1M) {
+        (moe_name(false, down.ty)?, 2usize)
+    } else {
+        (moe_name(false, down.ty)?, 1usize)
+    };
     moe_down_dispatch(ctx, pass, name, r, down, hidden, mid, sel, add, out, m, used)
 }
 

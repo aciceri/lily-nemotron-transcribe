@@ -19,7 +19,9 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 use super::config::{Config, Rope};
-use crate::refops::{Mat, WeightSource, dot, hc_collapse, rmsnorm, round_f16, swiglu};
+use crate::refops::{
+    Mat, WeightSource, dot, hc_collapse, hc_split_sinkhorn, rmsnorm, round_f16, swiglu,
+};
 
 pub use crate::refops::{hc_post, sigmoid, silu};
 
@@ -446,6 +448,102 @@ pub fn route(
     (sel, w)
 }
 
+/// V4.1 Engram gated residual update on one token's HC streams `h[n_hc * hidden]`:
+/// `kv` is `[ (n_hc + 1) * hidden ]` (`key[n_hc][hidden]` followed by `value[hidden]`),
+/// `gate_w` is `[n_hc * hidden]` (`engram_gate.weight`).
+pub fn engram_apply_cpu(
+    h: &mut [f32],
+    kv: &[f32],
+    gate_w: &[f32],
+    n_hc: usize,
+    rms_eps: f32,
+) {
+    let hidden = h.len() / n_hc;
+    debug_assert_eq!(h.len(), n_hc * hidden);
+    debug_assert_eq!(kv.len(), (n_hc + 1) * hidden);
+    debug_assert_eq!(gate_w.len(), n_hc * hidden);
+    let value = &kv[n_hc * hidden..(n_hc + 1) * hidden];
+    let inv_sqrt = 1.0 / (hidden as f32).sqrt();
+    for c in 0..n_hc {
+        let hc_slice = &mut h[c * hidden..(c + 1) * hidden];
+        let key_slice = &kv[c * hidden..(c + 1) * hidden];
+        let gw = &gate_w[c * hidden..(c + 1) * hidden];
+        let x_n = rmsnorm(hc_slice, None, rms_eps);
+        let k_n = rmsnorm(key_slice, None, rms_eps);
+        let d: f32 = x_n
+            .iter()
+            .zip(&k_n)
+            .zip(gw)
+            .map(|((&a, &b), &g)| f64::from(a * b * g))
+            .sum::<f64>() as f32
+            * inv_sqrt;
+        let mag = d.abs().max(1.0e-6).sqrt();
+        let signed = if d < 0.0 { -mag } else { mag };
+        let gate = sigmoid(signed);
+        for (dst, &v) in hc_slice.iter_mut().zip(value) {
+            *dst += v * gate;
+        }
+    }
+}
+
+/// V4.1 single-pass mHC control mixes `(pre, post, comb)` from `h[n_hc * hidden]`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_mixes_cpu(
+    h: &[f32],
+    fn_w: &Mat,
+    scale: &[f32],
+    base: &[f32],
+    n_hc: usize,
+    iters: usize,
+    hc_eps: f32,
+    rms_eps: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let flat = rmsnorm(h, None, rms_eps);
+    let mix = fn_w.mv(&flat);
+    hc_split_sinkhorn(&mix, scale, base, n_hc, iters, hc_eps)
+}
+
+/// V4.1 mHC stream collapse using an explicit `pre` vector (or copy 0 when `None`).
+pub fn hc_pre_apply_cpu(h: &[f32], pre: Option<&[f32]>, n_hc: usize) -> Vec<f32> {
+    let hidden = h.len() / n_hc;
+    match pre {
+        None => h[..hidden].to_vec(),
+        Some(p) => (0..hidden)
+            .map(|d| (0..n_hc).map(|s| h[s * hidden + d] * p[s]).sum())
+            .collect(),
+    }
+}
+
+/// V4.1 level-1 candidate block selection (layer `cand_source_layer`):
+/// max-pools `scores` (`0..n_comp`) over blocks of `bs`, adds `+1e30` to the
+/// newest visible block `(n_comp - 1) / bs`, selects the top `topk_blocks`
+/// blocks (ties to lower block index), and returns a per-position mask.
+pub fn cand_blocks_cpu(scores: &[f32], bs: usize, topk_blocks: usize) -> Vec<bool> {
+    let n_comp = scores.len();
+    if n_comp == 0 {
+        return Vec::new();
+    }
+    let n_blk = n_comp.div_ceil(bs);
+    if n_blk <= topk_blocks {
+        return vec![true; n_comp];
+    }
+    let mut bmax = vec![f32::NEG_INFINITY; n_blk];
+    for (c, &s) in scores.iter().enumerate() {
+        let b = c / bs;
+        if s > bmax[b] {
+            bmax[b] = s;
+        }
+    }
+    bmax[(n_comp - 1) / bs] += 1.0e30;
+    let mut order: Vec<usize> = (0..n_blk).collect();
+    order.sort_by(|&a, &b| bmax[b].total_cmp(&bmax[a]).then(a.cmp(&b)));
+    let mut keep_blk = vec![false; n_blk];
+    for &b in &order[..topk_blocks] {
+        keep_blk[b] = true;
+    }
+    (0..n_comp).map(|c| keep_blk[c / bs]).collect()
+}
+
 /// The output head's HC collapse: per-stream weights `sigmoid(pre * scale +
 /// base) + eps` of the control projection of the normalized streams (ds4
 /// `output_hc_head_one`).
@@ -499,26 +597,50 @@ impl RefLayer {
         ];
         let mut vec_names: Vec<&'static str> =
             vec!["attn_q_a_norm.weight", "attn_kv_a_norm.weight", "attn_sinks.weight"];
-        if cfg.ratio(il) != 0 {
-            mat_names
-                .extend(["attn_compressor_kv.weight", "attn_compressor_gate.weight"]);
-            vec_names
-                .extend(["attn_compressor_ape.weight", "attn_compressor_norm.weight"]);
-        }
-        if cfg.has_indexer(il) {
-            mat_names.extend([
-                "indexer_compressor_kv.weight",
-                "indexer_compressor_gate.weight",
-                "indexer.attn_q_b.weight",
-                "indexer.proj.weight",
-            ]);
-            vec_names.extend([
-                "indexer_compressor_ape.weight",
-                "indexer_compressor_norm.weight",
-            ]);
-        }
-        if !cfg.is_hash_layer(il) {
+        if cfg.is_v41() {
+            if cfg.is_kv_source(il) {
+                mat_names.push("attn_compressor_kv.weight");
+                if cfg.ratio(il) > 1 {
+                    mat_names.push("attn_compressor_gate.weight");
+                }
+                vec_names.push("attn_compressor_norm.weight");
+                mat_names.push("indexer.attn_k.weight");
+                vec_names.push("indexer.k_norm.weight");
+            }
+            if cfg.is_topk_source(il) {
+                mat_names.extend(["indexer.attn_q_b.weight", "indexer.proj.weight"]);
+            }
+            if cfg.engram_index(il).is_some() {
+                mat_names.push("engram_kv.weight");
+                vec_names.push("engram_gate.weight");
+            }
             vec_names.push("exp_probs_b.bias");
+        } else {
+            if cfg.ratio(il) != 0 {
+                mat_names.extend([
+                    "attn_compressor_kv.weight",
+                    "attn_compressor_gate.weight",
+                ]);
+                vec_names.extend([
+                    "attn_compressor_ape.weight",
+                    "attn_compressor_norm.weight",
+                ]);
+            }
+            if cfg.has_indexer(il) {
+                mat_names.extend([
+                    "indexer_compressor_kv.weight",
+                    "indexer_compressor_gate.weight",
+                    "indexer.attn_q_b.weight",
+                    "indexer.proj.weight",
+                ]);
+                vec_names.extend([
+                    "indexer_compressor_ape.weight",
+                    "indexer_compressor_norm.weight",
+                ]);
+            }
+            if !cfg.is_hash_layer(il) {
+                vec_names.push("exp_probs_b.bias");
+            }
         }
         let mut mats = std::collections::BTreeMap::new();
         let mut vecs = std::collections::BTreeMap::new();
@@ -863,6 +985,257 @@ impl<'s> RefModel<'s> {
             c.rms_eps,
         );
         rmsnorm(&x, Some(norm), c.rms_eps)
+    }
+
+    /// Runs a full DeepSeek V4.1 forward pass over `tokens` (positions `0..`),
+    /// returning the final normalized hidden state of each token (ready for
+    /// `output.weight`). `engram_rows` provides `[module_idx][pos]` concatenated
+    /// `f32` Engram lookup rows (`n_cols * head_dim`) when Engram is configured.
+    pub fn forward_v41(
+        &self,
+        tokens: &[u32],
+        engram_rows: Option<&[Vec<Vec<f32>>]>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let cfg = &self.cfg;
+        ensure!(cfg.is_v41(), "forward_v41 requires Variant::V41");
+        let n_tok = tokens.len();
+        let mut hs = self.embed(tokens)?;
+        let mut pre_prev: Vec<Option<Vec<f32>>> = vec![None; n_tok];
+
+        // Shared compressed KV + indexer K pools owned by kv_src layers.
+        let mut comp_kv: Vec<Option<Vec<Vec<f32>>>> = vec![None; cfg.n_layer];
+        let mut comp_ik: Vec<Option<Vec<Vec<f32>>>> = vec![None; cfg.n_layer];
+        // Shared top-k masks per token owned by topk_src layers: [il][pos] -> Option<Vec<bool>>.
+        let mut topk_masks: Vec<Option<Vec<Option<Vec<bool>>>>> = vec![None; cfg.n_layer];
+        // Level-1 candidate masks per token from cand_source_layer: [pos] -> Vec<bool>.
+        let mut cand_masks: Option<Vec<Vec<bool>>> = None;
+
+        for il in 0..cfg.n_layer {
+            let l = RefLayer::load(cfg, self.src, il)?;
+            let [(afn, ascale, abase), (ffn_w, fscale, fbase)] = &l.hc;
+            let ratio = cfg.ratio(il);
+            let rope = cfg.rope(il);
+            let d = cfg.head_dim;
+
+            if let Some(e_idx) = cfg.engram_index(il)
+                && let Some(rows_by_mod) = engram_rows
+            {
+                let kv_w = l.m("engram_kv.weight");
+                let gate_w = l.v("engram_gate.weight");
+                for (pos, h) in hs.iter_mut().enumerate() {
+                    let kv = kv_w.mv(&rows_by_mod[e_idx][pos]);
+                    engram_apply_cpu(h, &kv, gate_w, cfg.n_hc, cfg.rms_eps);
+                }
+            }
+
+            let mut raw_win: Vec<Vec<f32>> = Vec::new();
+            let mut pool_kv: Vec<f32> = Vec::new();
+            let mut pool_sc: Vec<f32> = Vec::new();
+            let mut owned_ckv: Vec<Vec<f32>> = Vec::new();
+            let mut owned_cik: Vec<Vec<f32>> = Vec::new();
+            let mut owned_topk: Vec<Option<Vec<bool>>> = Vec::with_capacity(n_tok);
+            let mut owned_cand: Vec<Vec<bool>> = Vec::with_capacity(n_tok);
+
+            for (pos, h) in hs.iter_mut().enumerate() {
+                let (apre, apost, acomb) = hc_mixes_cpu(
+                    h,
+                    afn,
+                    ascale,
+                    abase,
+                    cfg.n_hc,
+                    cfg.sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_eps,
+                );
+                let x_attn = hc_pre_apply_cpu(h, pre_prev[pos].as_deref(), cfg.n_hc);
+                let xn = rmsnorm(&x_attn, Some(&l.attn_norm), cfg.rms_eps);
+
+                let qr = rmsnorm(
+                    &l.m("attn_q_a.weight").mv(&xn),
+                    Some(l.v("attn_q_a_norm.weight")),
+                    cfg.rms_eps,
+                );
+                let mut q = l.m("attn_q_b.weight").mv(&qr);
+                rope_tail(&mut q, d, &rope, pos, false);
+
+                let mut kv = rmsnorm(
+                    &l.m("attn_kv.weight").mv(&xn),
+                    Some(l.v("attn_kv_a_norm.weight")),
+                    cfg.rms_eps,
+                );
+                rope_tail(&mut kv, d, &rope, pos, false);
+                if raw_win.len() == cfg.window {
+                    raw_win.remove(0);
+                }
+                raw_win.push(kv.iter().map(|&v| round_f16(v)).collect());
+
+                if cfg.is_kv_source(il) {
+                    let skv = l.m("attn_compressor_kv.weight").mv(&xn);
+                    let emitted = if ratio == 1 {
+                        Some(skv)
+                    } else {
+                        let ssc = l.m("attn_compressor_gate.weight").mv(&xn);
+                        if pos % ratio == 0 {
+                            pool_kv = skv;
+                            pool_sc = ssc;
+                            None
+                        } else {
+                            let mut pooled = vec![0f32; d];
+                            for j in 0..d {
+                                let s0 = pool_sc[j];
+                                let s1 = ssc[j];
+                                let m = s0.max(s1);
+                                let w0 = (s0 - m).exp();
+                                let w1 = (s1 - m).exp();
+                                pooled[j] = (w0 * pool_kv[j] + w1 * skv[j]) / (w0 + w1);
+                            }
+                            Some(pooled)
+                        }
+                    };
+                    if let Some(pooled) = emitted {
+                        let comp_latent = rmsnorm(
+                            &pooled,
+                            Some(l.v("attn_compressor_norm.weight")),
+                            cfg.rms_eps,
+                        );
+                        let comp_pos = pos + 1 - ratio;
+                        let mut ik = rmsnorm(
+                            &l.m("indexer.attn_k.weight").mv(&comp_latent),
+                            Some(l.v("indexer.k_norm.weight")),
+                            cfg.rms_eps,
+                        );
+                        rope_tail(&mut ik, cfg.indexer_dim, &rope, comp_pos, false);
+                        let mut comp = comp_latent;
+                        rope_tail(&mut comp, d, &rope, comp_pos, false);
+                        owned_ckv.push(comp.into_iter().map(round_f16).collect());
+                        owned_cik.push(ik.into_iter().map(round_f16).collect());
+                    }
+                }
+
+                let mut rows: Vec<&[f32]> =
+                    raw_win.iter().map(|r| r.as_slice()).collect();
+                if let Some(kv_src) = cfg.kv_source(il) {
+                    let ckv_pool = if kv_src == il {
+                        &owned_ckv
+                    } else {
+                        comp_kv[kv_src].as_ref().expect("kv_src ran before consumer")
+                    };
+                    let cik_pool = if kv_src == il {
+                        &owned_cik
+                    } else {
+                        comp_ik[kv_src].as_ref().expect("kv_src ran before consumer")
+                    };
+                    let n_vis = (pos + 1) / ratio;
+                    let topk_src = cfg.topk_source(il).expect("topk_src for compressed");
+                    let allowed_ref: Option<&[bool]>;
+                    if topk_src == il {
+                        let allowed = if n_vis == 0 {
+                            Some(Vec::new())
+                        } else {
+                            let mut iq = l.m("indexer.attn_q_b.weight").mv(&qr);
+                            rope_tail(&mut iq, cfg.indexer_dim, &rope, pos, false);
+                            let s = 1.0
+                                / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+                            let w: Vec<f32> = l
+                                .m("indexer.proj.weight")
+                                .mv(&xn)
+                                .iter()
+                                .map(|&v| v * s)
+                                .collect();
+                            let keys: Vec<f32> = cik_pool[..n_vis]
+                                .iter()
+                                .flat_map(|r| r.iter().copied())
+                                .collect();
+                            let mut scores =
+                                indexer_scores(&iq, &w, &keys, cfg.indexer_dim);
+                            if cfg.cand_source_layer == Some(il) {
+                                owned_cand.push(cand_blocks_cpu(
+                                    &scores,
+                                    cfg.cand_block_size,
+                                    cfg.cand_topk_blocks,
+                                ));
+                            } else if let Some(cs) = cfg.cand_source_layer
+                                && il > cs
+                                && let Some(ref cands) = cand_masks
+                            {
+                                for (c, &keep) in cands[pos].iter().enumerate() {
+                                    if !keep {
+                                        scores[c] = f32::NEG_INFINITY;
+                                    }
+                                }
+                            }
+                            if n_vis <= cfg.indexer_top_k {
+                                None
+                            } else {
+                                let mut order: Vec<usize> = (0..n_vis).collect();
+                                order.sort_by(|&a, &b| {
+                                    scores[b].total_cmp(&scores[a]).then(a.cmp(&b))
+                                });
+                                let mut mask = vec![false; n_vis];
+                                for &c in &order[..cfg.indexer_top_k] {
+                                    mask[c] = true;
+                                }
+                                Some(mask)
+                            }
+                        };
+                        owned_topk.push(allowed);
+                        allowed_ref = owned_topk.last().unwrap().as_deref();
+                    } else {
+                        allowed_ref = topk_masks[topk_src].as_ref().unwrap()[pos]
+                            .as_deref();
+                    }
+                    for (c, r) in ckv_pool[..n_vis].iter().enumerate() {
+                        if allowed_ref.is_none_or(|m| m[c]) {
+                            rows.push(r);
+                        }
+                    }
+                }
+
+                let mut heads = sink_attention(&q, &rows, l.v("attn_sinks.weight"), d);
+                rope_tail(&mut heads, d, &rope, pos, true);
+                let low = l.m("attn_output_a.weight").mv_grouped(&heads, cfg.o_lora);
+                let a = l.m("attn_output_b.weight").mv(&low);
+
+                let h1 = hc_post(h, &a, &apost, &acomb, cfg.n_hc);
+                let (fpre, fpost, fcomb) = hc_mixes_cpu(
+                    &h1,
+                    ffn_w,
+                    fscale,
+                    fbase,
+                    cfg.n_hc,
+                    cfg.sinkhorn_iters,
+                    cfg.hc_eps,
+                    cfg.rms_eps,
+                );
+                let x_ffn = hc_pre_apply_cpu(&h1, Some(&apre), cfg.n_hc);
+                let fx = rmsnorm(&x_ffn, Some(&l.ffn_norm), cfg.rms_eps);
+                let mut tr = Trace::default();
+                let f = ffn(cfg, &l, self.src, &fx, None, &mut tr)?;
+                *h = hc_post(&h1, &f, &fpost, &fcomb, cfg.n_hc);
+                pre_prev[pos] = Some(fpre);
+            }
+
+            if cfg.is_kv_source(il) {
+                comp_kv[il] = Some(owned_ckv);
+                comp_ik[il] = Some(owned_cik);
+            }
+            if cfg.is_topk_source(il) {
+                topk_masks[il] = Some(owned_topk);
+            }
+            if cfg.cand_source_layer == Some(il) {
+                cand_masks = Some(owned_cand);
+            }
+        }
+
+        let out_norm = Mat::load(self.src, "output_norm.weight")?.w;
+        Ok(hs
+            .iter()
+            .zip(&pre_prev)
+            .map(|(h, pre)| {
+                let x = hc_pre_apply_cpu(h, pre.as_deref(), cfg.n_hc);
+                rmsnorm(&x, Some(&out_norm), cfg.rms_eps)
+            })
+            .collect())
     }
 }
 

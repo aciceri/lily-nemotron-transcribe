@@ -377,19 +377,52 @@ pub fn indexer_scores(
     pos0: usize,
     scale: f32,
 ) -> Result<()> {
+    indexer_scores_ratio(ctx, pass, q, w, keys, scores, m, heads, cap, pos0, scale, 4)
+}
+
+/// [`indexer_scores`] with an explicit compression `ratio` (4 for V4; 2 or 1 for V4.1).
+#[allow(clippy::too_many_arguments)]
+pub fn indexer_scores_ratio(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    w: &Tensor,
+    keys: &Tensor,
+    scores: &Tensor,
+    m: usize,
+    heads: usize,
+    cap: usize,
+    pos0: usize,
+    scale: f32,
+    ratio: usize,
+) -> Result<()> {
     check(&[q, w, scores], DType::F32)?;
     check(&[keys], DType::F16)?;
-    let n = (pos0 + m) / 4;
+    ensure!(ratio > 0, "indexer_scores_ratio: ratio 0");
+    let n = (pos0 + m) / ratio;
+    if n == 0 {
+        return Ok(());
+    }
     ensure!(n <= cap && scores.numel() >= m * cap, "indexer scores of {cap}");
     ensure!(keys.numel() >= n * 128, "indexer keys");
-    if m > ATTEND_MU_ABOVE && heads == 64 {
+    if m > ATTEND_MU_ABOVE && (heads == 64 || heads == 32) {
         // A prompt run: the matrix-unit kernel, a threadgroup a row.
-        let pipeline =
-            ctx.pipeline("ds4_indexer_scores_mu", SOURCE, MslVersion::V3_1)?;
+        let name = if heads == 32 {
+            "ds41_indexer_scores_mu"
+        } else {
+            "ds4_indexer_scores_mu"
+        };
+        let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
             &pipeline,
             &[q.binding(), w.binding(), keys.binding(), scores.binding()],
-            &[&u32_bytes(cap), &u32_bytes(pos0), &f32_bytes(scale), &u32_bytes(heads)],
+            &[
+                &u32_bytes(cap),
+                &u32_bytes(pos0),
+                &f32_bytes(scale),
+                &u32_bytes(heads),
+                &u32_bytes(ratio),
+            ],
             Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (256, 1, 1) },
         );
     }
@@ -397,7 +430,13 @@ pub fn indexer_scores(
     pass.dispatch_at(
         &pipeline,
         &[q.binding(), w.binding(), keys.binding(), scores.binding()],
-        &[&u32_bytes(cap), &u32_bytes(pos0), &f32_bytes(scale), &u32_bytes(heads)],
+        &[
+            &u32_bytes(cap),
+            &u32_bytes(pos0),
+            &f32_bytes(scale),
+            &u32_bytes(heads),
+            &u32_bytes(ratio),
+        ],
         Grid::Threadgroups { groups: (n.div_ceil(8), m, 1), threadgroup: (256, 1, 1) },
     )
 }
@@ -416,14 +455,40 @@ pub fn topk(
     pos0: usize,
     k: usize,
 ) -> Result<()> {
+    topk_ratio(ctx, pass, scores, sel, count, m, cap, pos0, k, 4, 1)
+}
+
+/// [`topk`] with explicit compression `ratio` and optional block pooling size
+/// `block_size` (`1` for compressed rows, `8` for V4.1 level-1 candidate blocks).
+#[allow(clippy::too_many_arguments)]
+pub fn topk_ratio(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    scores: &Tensor,
+    sel: &Tensor,
+    count: &Tensor,
+    m: usize,
+    cap: usize,
+    pos0: usize,
+    k: usize,
+    ratio: usize,
+    block_size: usize,
+) -> Result<()> {
     check(&[scores], DType::F32)?;
     check(&[sel, count], DType::U32)?;
+    ensure!(ratio > 0 && block_size > 0, "topk_ratio: ratio/bs must be > 0");
     ensure!(sel.numel() >= m * k && count.numel() >= m, "selection");
     let pipeline = ctx.pipeline("ds4_topk", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[scores.binding(), sel.binding(), count.binding()],
-        &[&u32_bytes(cap), &u32_bytes(pos0), &u32_bytes(k)],
+        &[
+            &u32_bytes(cap),
+            &u32_bytes(pos0),
+            &u32_bytes(k),
+            &u32_bytes(ratio),
+            &u32_bytes(block_size),
+        ],
         Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (1024, 1, 1) },
     )
 }
@@ -506,6 +571,7 @@ pub fn attend_with(
 ) -> Result<()> {
     attend_inner(
         ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix, None,
+        true,
     )
 }
 
@@ -554,6 +620,7 @@ pub fn attend_prompt(
         RawWindow::MODEL,
         true,
         Some(fuse),
+        true,
     )
 }
 
@@ -601,6 +668,30 @@ pub fn attend_fused_with(
     fuse: PromptFuse<'_>,
     matrix: bool,
 ) -> Result<()> {
+    attend_fused_with_qnorm(
+        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, fuse, matrix, true,
+    )
+}
+
+/// [`attend_fused_with`] with explicit `q_norm` control (`true` for V4; `false`
+/// for V4.1 which applies RoPE to Q without per-head RMSNorm).
+#[allow(clippy::too_many_arguments)]
+pub fn attend_fused_with_qnorm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    kv_run: &Tensor,
+    ring: &Tensor,
+    comp: CompRows<'_>,
+    sinks: &Tensor,
+    out: &Tensor,
+    m: usize,
+    heads: usize,
+    pos0: usize,
+    fuse: PromptFuse<'_>,
+    matrix: bool,
+    q_norm: bool,
+) -> Result<()> {
     attend_inner(
         ctx,
         pass,
@@ -616,6 +707,7 @@ pub fn attend_fused_with(
         RawWindow::MODEL,
         matrix,
         Some(fuse),
+        q_norm,
     )
 }
 
@@ -654,6 +746,7 @@ pub fn attend_fused_raw(
         raw,
         matrix,
         Some(fuse),
+        true,
     )
 }
 
@@ -673,6 +766,7 @@ fn attend_inner(
     raw: RawWindow,
     matrix: bool,
     fuse: Option<PromptFuse<'_>>,
+    q_norm: bool,
 ) -> Result<()> {
     ensure!(
         !matrix || (raw.at.is_none() && heads.is_multiple_of(16)),
@@ -714,7 +808,11 @@ fn attend_inner(
     check(&[cache], DType::F16)?;
     let scale = 1.0 / (KV_DIM as f32).sqrt();
     let (table, t0, eps) = fuse.map_or((q, 0, 0.0), |f| (f.table, f.t0, f.eps));
-    let flags = if fuse.is_some() { 3 } else { 0 };
+    let flags = match (fuse.is_some(), q_norm) {
+        (false, _) => 0,
+        (true, true) => 3,
+        (true, false) => 6,
+    };
     if matrix {
         let pipeline = ctx.pipeline("ds4_attend_mu", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
@@ -796,7 +894,7 @@ pub fn router(
 ) -> Result<()> {
     check(&[logits, weights], DType::F32)?;
     check(&[sel], DType::U32)?;
-    ensure!(n_expert <= 256 && k <= 32, "router of {n_expert} experts, top {k}");
+    ensure!(n_expert <= 384 && k <= 32, "router of {n_expert} experts, top {k}");
     ensure!(bias.is_some() != hash.is_some(), "router takes a bias or a hash table");
     if let Some(h) = hash {
         ensure!(h.ty == crate::gguf::GgmlType::I32 && h.cols == k, "hash table");
@@ -904,6 +1002,411 @@ pub fn markov_prep(
         &[w1.t.binding(), tokens.binding(), hid.binding(), features.binding()],
         &[&u32_bytes(hidden), &u32_bytes(w1.cols), &u32_bytes(at)],
         Grid::Threads { grid: (hidden + w1.cols, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Broadcasts F32 `[m][hidden]` into four HC streams `[m][4][hidden]`.
+pub fn hc_broadcast(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &Tensor,
+    dst: &Tensor,
+    m: usize,
+    hidden: usize,
+) -> Result<()> {
+    check(&[src, dst], DType::F32)?;
+    ensure!(src.numel() >= m * hidden && dst.numel() >= m * 4 * hidden, "hc_broadcast");
+    let pipeline = ctx.pipeline("ds4_hc_broadcast", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[src.binding(), dst.binding()],
+        &[&u32_bytes(hidden)],
+        Grid::Threads { grid: (hidden, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// V4.1 single-pass mHC: collapses `streams` (`[m][4][hidden]`) with `pre_prev`
+/// (if `use_pre`, else copy 0) and RMSNorms with `norm` into `xn_out`. When
+/// `do_split` is true, also runs Sinkhorn on `mix` (`[m][24]`) + `scale`/`base`,
+/// writing `split_out` (`[m][24]`) and updating `pre_prev` (`[m][4]`) in place.
+/// Split-K count for `ds41_hc_pre_mix_f32` (3 output groups × 16 splits = 48 WGs at m=1).
+pub const HC41_PRE_MIX_SPLITS: usize = 16;
+
+/// V4.1 fused decode mHC control projection + sum-of-squares (`F32` weights `[24, K]`):
+/// writes `partial[m][splits][25]` (consumed directly by [`hc41_split_collapse_norm_with_splits`]).
+#[allow(clippy::too_many_arguments)]
+pub fn hc41_pre_mix_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    streams: &Tensor,
+    w: &QWeight,
+    partial: &Tensor,
+    m: usize,
+    k: usize,
+    splits: usize,
+) -> Result<()> {
+    check(&[streams, partial], DType::F32)?;
+    ensure!(
+        w.ty == crate::gguf::GgmlType::F32 && w.rows == 24 && w.cols == k,
+        "hc41_pre_mix_f32 weight"
+    );
+    ensure!(k.is_multiple_of(4) && (1..=255).contains(&splits), "hc41_pre_mix_f32 shape");
+    ensure!(streams.numel() >= m * k && partial.numel() >= m * splits * 25, "hc41_pre_mix_f32 bufs");
+    let pipeline = ctx.pipeline("ds41_hc_pre_mix_f32", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[streams.binding(), w.t.binding(), partial.binding()],
+        &[&u32_bytes(k), &u32_bytes(splits)],
+        Grid::Threadgroups { groups: (3, splits, m), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// V4.1 fused prefill mHC control projection + rmsnorm scale (`F32` weights `[24, K]`,
+/// BF16 cooperative matrix): writes `out_mix[m][24]` directly in 16-row tiles.
+#[allow(clippy::too_many_arguments)]
+pub fn hc41_pre_mix_f32_mu(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    streams: &Tensor,
+    w: &QWeight,
+    out_mix: &Tensor,
+    m: usize,
+    k: usize,
+    rms_eps: f32,
+) -> Result<()> {
+    check(&[streams, out_mix], DType::F32)?;
+    ensure!(
+        w.ty == crate::gguf::GgmlType::F32 && w.rows == 24 && w.cols == k,
+        "hc41_pre_mix_f32_mu weight"
+    );
+    ensure!(k.is_multiple_of(64), "hc41_pre_mix_f32_mu k {k} must be multiple of 64");
+    ensure!(streams.numel() >= m * k && out_mix.numel() >= m * 24, "hc41_pre_mix_f32_mu bufs");
+    let pipeline = ctx.pipeline("ds41_hc_pre_mix_f32_mu", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[streams.binding(), w.t.binding(), out_mix.binding()],
+        &[&u32_bytes(m), &u32_bytes(k), &f32_bytes(rms_eps)],
+        Grid::Threadgroups { groups: (m.div_ceil(16), 1, 1), threadgroup: (128, 1, 1) },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hc41_split_collapse_norm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    mix: &Tensor,
+    scale: &Tensor,
+    base: &Tensor,
+    streams: &Tensor,
+    pre_prev: &Tensor,
+    norm: &Tensor,
+    split_out: &Tensor,
+    xn_out: &Tensor,
+    m: usize,
+    hidden: usize,
+    iters: usize,
+    hc_eps: f32,
+    rms_eps: f32,
+    use_pre: bool,
+    do_split: bool,
+) -> Result<()> {
+    hc41_split_collapse_norm_with_splits(
+        ctx, pass, mix, scale, base, streams, pre_prev, norm, split_out, xn_out, m, hidden,
+        iters, hc_eps, rms_eps, use_pre, do_split, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hc41_split_collapse_norm_with_splits(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    mix: &Tensor,
+    scale: &Tensor,
+    base: &Tensor,
+    streams: &Tensor,
+    pre_prev: &Tensor,
+    norm: &Tensor,
+    split_out: &Tensor,
+    xn_out: &Tensor,
+    m: usize,
+    hidden: usize,
+    iters: usize,
+    hc_eps: f32,
+    rms_eps: f32,
+    use_pre: bool,
+    do_split: bool,
+    splits: usize,
+) -> Result<()> {
+    check(&[mix, scale, base, streams, pre_prev, norm, split_out, xn_out], DType::F32)?;
+    ensure!(hidden.is_multiple_of(4), "hc41 hidden {hidden} must be multiple of 4");
+    ensure!(splits <= 255, "hc41 splits {splits} > 255");
+    ensure!(streams.numel() >= m * 4 * hidden && xn_out.numel() >= m * hidden, "hc41 shapes");
+    ensure!(pre_prev.numel() >= m * 4, "hc41 pre_prev");
+    if do_split {
+        let need_mix = if splits > 0 { m * splits * 25 } else { m * 24 };
+        ensure!(mix.numel() >= need_mix && split_out.numel() >= m * 24, "hc41 split shapes");
+    }
+    let flags = usize::from(use_pre) | (usize::from(do_split) << 1) | (splits << 8);
+    let pipeline = ctx.pipeline("ds41_hc_split_collapse_norm", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            mix.binding(),
+            scale.binding(),
+            base.binding(),
+            streams.binding(),
+            pre_prev.binding(),
+            norm.binding(),
+            split_out.binding(),
+            xn_out.binding(),
+        ],
+        &[
+            &u32_bytes(hidden),
+            &u32_bytes(iters),
+            &f32_bytes(hc_eps),
+            &f32_bytes(rms_eps),
+            &u32_bytes(flags),
+        ],
+        Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Dequantizes staged raw Engram rows (`[m * n_cols * row_bytes]`) to F32
+/// `[m][n_cols * head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn engram_dequant(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    raw: &Tensor,
+    out: &Tensor,
+    m: usize,
+    n_cols: usize,
+    head_dim: usize,
+    row_bytes: usize,
+    ty: crate::gguf::GgmlType,
+) -> Result<()> {
+    use crate::gguf::GgmlType;
+    check(&[out], DType::F32)?;
+    ensure!(
+        matches!(ty, GgmlType::Iq4Nl | GgmlType::Q8_0 | GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16),
+        "unsupported Engram table type {ty:?}"
+    );
+    ensure!(
+        raw.byte_len() >= m * n_cols * row_bytes && out.numel() >= m * n_cols * head_dim,
+        "engram_dequant buffer too small"
+    );
+    let pipeline = ctx.pipeline("ds41_dequant_engram", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[raw.binding(), out.binding()],
+        &[
+            &u32_bytes(n_cols),
+            &u32_bytes(head_dim),
+            &u32_bytes(row_bytes),
+            &u32_bytes(ty as usize),
+        ],
+        Grid::Threadgroups { groups: (n_cols, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Applies V4.1 Engram gated residual to `streams` (`[m][4][hidden]`) in place.
+#[allow(clippy::too_many_arguments)]
+pub fn engram_apply(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    streams: &Tensor,
+    kv: &Tensor,
+    gate_w: &Tensor,
+    m: usize,
+    hidden: usize,
+    rms_eps: f32,
+) -> Result<()> {
+    check(&[streams, kv, gate_w], DType::F32)?;
+    ensure!(hidden.is_multiple_of(4), "engram hidden must be multiple of 4");
+    ensure!(
+        streams.numel() >= m * 4 * hidden
+            && kv.numel() >= m * 5 * hidden
+            && gate_w.numel() >= 4 * hidden,
+        "engram_apply shapes"
+    );
+    let pipeline = ctx.pipeline("ds41_engram_apply", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[streams.binding(), kv.binding(), gate_w.binding()],
+        &[&u32_bytes(hidden), &f32_bytes(rms_eps)],
+        Grid::Threadgroups { groups: (4, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// V4.1 raw KV store: RoPE tail only (no FP8 QAT) -> F32 `kv` and F16 `kv_run`.
+pub fn kv_store_v41(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    kv: &Tensor,
+    kv_run: &Tensor,
+    table: &Tensor,
+    t0: usize,
+    m: usize,
+) -> Result<()> {
+    check(&[kv, table], DType::F32)?;
+    check(&[kv_run], DType::F16)?;
+    ensure!(kv.numel() >= m * KV_DIM && kv_run.numel() >= m * KV_DIM, "kv rows");
+    ensure!(table.numel() >= (t0 + m) * 64, "RoPE table");
+    let pipeline = ctx.pipeline("ds41_kv_store", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[kv.binding(), kv_run.binding(), table.binding()],
+        &[&u32_bytes(t0)],
+        Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// V4.1 ratio-2 non-overlapping softmax pool (no APE) + RMSNorm -> RoPE-free
+/// F32 `latent_out` (`[n_blocks][512]`).
+#[allow(clippy::too_many_arguments)]
+pub fn comp_pool_r2(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    kv_proj: &Tensor,
+    sc_proj: &Tensor,
+    ring_kv: &Tensor,
+    ring_sc: &Tensor,
+    norm: &Tensor,
+    latent_out: &Tensor,
+    pos0: usize,
+    m: usize,
+    eps: f32,
+) -> Result<(usize, usize)> {
+    check(&[kv_proj, sc_proj, ring_kv, ring_sc, norm, latent_out], DType::F32)?;
+    let (e0, n) = window_ends(2, pos0, m);
+    if n == 0 {
+        return Ok((0, 0));
+    }
+    let b0 = (e0 + 1) / 2 - 1;
+    ensure!(latent_out.numel() >= n * KV_DIM, "comp_pool_r2 latent_out");
+    let pipeline = ctx.pipeline("ds41_comp_pool_r2", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            kv_proj.binding(),
+            sc_proj.binding(),
+            ring_kv.binding(),
+            ring_sc.binding(),
+            norm.binding(),
+            latent_out.binding(),
+        ],
+        &[&u32_bytes(pos0), &u32_bytes(e0), &f32_bytes(eps)],
+        Grid::Threadgroups { groups: (n, 1, 1), threadgroup: (KV_DIM, 1, 1) },
+    )?;
+    Ok((b0, n))
+}
+
+/// V4.1 RoPE + F16 store of `n_blocks` compressed KV (`[n_blocks][512]`) and
+/// indexer K (`[n_blocks][128]`) rows into `comp_cache` and `ik_cache` at `b0..`.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_store_f16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    comp_latent: &Tensor,
+    ik_buf: &Tensor,
+    table: &Tensor,
+    comp_cache: &Tensor,
+    ik_cache: &Tensor,
+    b0: usize,
+    n_blocks: usize,
+    ratio: usize,
+    table_lo: usize,
+) -> Result<()> {
+    if n_blocks == 0 {
+        return Ok(());
+    }
+    check(&[comp_latent, ik_buf, table], DType::F32)?;
+    check(&[comp_cache, ik_cache], DType::F16)?;
+    ensure!(comp_latent.numel() >= n_blocks * KV_DIM && ik_buf.numel() >= n_blocks * 128);
+    ensure!(
+        comp_cache.numel() >= (b0 + n_blocks) * KV_DIM
+            && ik_cache.numel() >= (b0 + n_blocks) * 128,
+        "rope_store_f16 cache capacity"
+    );
+    let pipeline = ctx.pipeline("ds41_rope_store_f16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            comp_latent.binding(),
+            ik_buf.binding(),
+            table.binding(),
+            comp_cache.binding(),
+            ik_cache.binding(),
+        ],
+        &[&u32_bytes(b0), &u32_bytes(ratio), &u32_bytes(table_lo)],
+        Grid::Threadgroups { groups: (n_blocks, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// V4.1 level-1 candidate block max-pool + `+1e30` pin on newest visible block.
+#[allow(clippy::too_many_arguments)]
+pub fn cand_block_max(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    scores: &Tensor,
+    bscores: &Tensor,
+    m: usize,
+    score_cap: usize,
+    blk_cap: usize,
+    pos0: usize,
+    ratio: usize,
+    bs: usize,
+) -> Result<()> {
+    check(&[scores, bscores], DType::F32)?;
+    let max_nv = ((pos0 + m) / ratio).min(score_cap);
+    let max_blk = max_nv.div_ceil(bs).min(blk_cap);
+    if max_blk == 0 {
+        return Ok(());
+    }
+    let pipeline = ctx.pipeline("ds41_cand_block_max", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[scores.binding(), bscores.binding()],
+        &[
+            &u32_bytes(score_cap),
+            &u32_bytes(blk_cap),
+            &u32_bytes(pos0),
+            &u32_bytes(ratio),
+            &u32_bytes(bs),
+        ],
+        Grid::Threads { grid: (max_blk, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// V4.1 level-2 candidate block mask on `scores` (`[m][score_cap]`).
+#[allow(clippy::too_many_arguments)]
+pub fn cand_mask(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    scores: &Tensor,
+    cand_sel: &Tensor,
+    cand_count: &Tensor,
+    m: usize,
+    score_cap: usize,
+    k_blocks: usize,
+    pos0: usize,
+    ratio: usize,
+    bs: usize,
+) -> Result<()> {
+    check(&[scores], DType::F32)?;
+    check(&[cand_sel, cand_count], DType::U32)?;
+    let pipeline = ctx.pipeline("ds41_cand_mask", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[scores.binding(), cand_sel.binding(), cand_count.binding()],
+        &[
+            &u32_bytes(score_cap),
+            &u32_bytes(k_blocks),
+            &u32_bytes(pos0),
+            &u32_bytes(ratio),
+            &u32_bytes(bs),
+        ],
+        Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (256, 1, 1) },
     )
 }
 

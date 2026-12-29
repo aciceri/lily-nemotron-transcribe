@@ -474,7 +474,8 @@ impl PagedTable {
             path.display(),
             t.ty
         );
-        let map = Arc::new(Mapping::open(path)?);
+        let shard_path = g.shard_path(t.shard);
+        let map = Arc::new(Mapping::open(shard_path)?);
         let start = usize::try_from(t.offset)
             .with_context(|| format!("{tensor_name} offset overflows usize"))?;
         let bytes = usize::try_from(t.bytes)

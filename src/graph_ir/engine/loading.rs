@@ -116,7 +116,7 @@ impl GraphModel {
                 }
                 spec
             }
-            crate::deepseek4::config::ARCH => {
+            crate::deepseek4::config::ARCH | crate::deepseek4::config::ARCH_V41 => {
                 let cfg = crate::deepseek4::config::Config::from_gguf(g)?;
                 presets::deepseek4_spec_from_config(&cfg)
             }
@@ -230,7 +230,10 @@ impl GraphModel {
                     manifest.into_spec(),
                 ))
             }
-            crate::deepseek4::config::ARCH | "deepseek_v4" => {
+            crate::deepseek4::config::ARCH
+            | crate::deepseek4::config::ARCH_V41
+            | "deepseek_v4"
+            | "deepseek_v41" => {
                 let exec = Ds4GraphExec::load_gguf_with_options(
                     ctx,
                     gguf,
@@ -715,6 +718,7 @@ pub(super) fn served_id(path: &Path) -> &'static str {
         Some(crate::glimmer::ARCH) => "muse-glimmer-1.5-30b",
         Some(crate::glm53::config::ARCH) => "glm-5.3-flash",
         Some(crate::deepseek4::config::ARCH) => "deepseek-v4-flash",
+        Some(crate::deepseek4::config::ARCH_V41) => "deepseek-v4.1-flash",
         Some(crate::qwen4exp::gguf::ARCH) => qwen4_served_id(
             g.get("qwen4exp.embedding_length").and_then(crate::gguf::Value::as_u64),
         ),
@@ -733,7 +737,7 @@ pub(super) fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
         crate::gemma4::config::ARCH => crate::gemma4::tokenizer::stop_ids(g).map(Some),
         crate::glimmer::ARCH => Ok(Some(crate::glimmer::STOPS.to_vec())),
         crate::glm53::config::ARCH => crate::glm53::tokenizer::stop_ids(g).map(Some),
-        crate::deepseek4::config::ARCH => {
+        crate::deepseek4::config::ARCH | crate::deepseek4::config::ARCH_V41 => {
             crate::deepseek4::tokenizer::stop_ids(g).map(Some)
         }
         crate::qwen4exp::gguf::ARCH => {

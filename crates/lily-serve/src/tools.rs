@@ -212,6 +212,7 @@ pub fn parse_tool_calls_as(
 ) -> Result<Vec<ParsedToolCall>> {
     match grammar {
         ToolGrammar::Dsml => parse_dsml_tool_calls(block, tools),
+        ToolGrammar::DsmlV41 => parse_dsml_v41_tool_calls(block, tools),
         ToolGrammar::Mistral5 => parse_mistral_calls(block, tools),
         _ => Ok(vec![parse_tool_call_as(grammar, block, tools)?]),
     }
@@ -234,8 +235,12 @@ pub fn parse_tool_call_as(
             Ok(calls.remove(0))
         }
         ToolGrammar::Gemma => parse_gemma_tool_call(block, tools),
-        ToolGrammar::Dsml => {
-            let mut calls = parse_dsml_tool_calls(block, tools)?;
+        ToolGrammar::Dsml | ToolGrammar::DsmlV41 => {
+            let mut calls = if grammar == ToolGrammar::DsmlV41 {
+                parse_dsml_v41_tool_calls(block, tools)?
+            } else {
+                parse_dsml_tool_calls(block, tools)?
+            };
             ensure!(
                 calls.len() == 1,
                 "{} DSML calls where one was expected",
@@ -600,24 +605,57 @@ pub fn parse_dsml_tool_calls(
     block: &str,
     tools: &[ToolSchema],
 ) -> Result<Vec<ParsedToolCall>> {
-    const INVOKE: &str = "<｜DSML｜invoke name=\"";
-    const INVOKE_END: &str = "</｜DSML｜invoke>";
-    const PARAM: &str = "<｜DSML｜parameter name=\"";
-    const PARAM_END: &str = "</｜DSML｜parameter>";
+    parse_dsml_inner(
+        block,
+        tools,
+        "<｜DSML｜invoke name=\"",
+        "</｜DSML｜invoke>",
+        "<｜DSML｜parameter name=\"",
+        "</｜DSML｜parameter>",
+    )
+}
+
+/// Parses the inside of a DeepSeek V4.1 spaced DSML `calls` block:
+/// `<｜DSML｜ invoke name="f">` elements, each of
+/// `<｜DSML｜ parameter name="k" string="true|false">v</｜DSML｜ parameter>`.
+pub fn parse_dsml_v41_tool_calls(
+    block: &str,
+    tools: &[ToolSchema],
+) -> Result<Vec<ParsedToolCall>> {
+    parse_dsml_inner(
+        block,
+        tools,
+        "<｜DSML｜ invoke name=\"",
+        "</｜DSML｜ invoke>",
+        "<｜DSML｜ parameter name=\"",
+        "</｜DSML｜ parameter>",
+    )
+}
+
+fn parse_dsml_inner(
+    block: &str,
+    tools: &[ToolSchema],
+    invoke_open: &str,
+    invoke_close: &str,
+    param_open: &str,
+    param_close: &str,
+) -> Result<Vec<ParsedToolCall>> {
     let mut calls = Vec::new();
     let mut cursor = block.trim();
     while !cursor.is_empty() {
-        let rest =
-            cursor.strip_prefix(INVOKE).context("DSML block without an invoke")?;
+        let rest = cursor
+            .strip_prefix(invoke_open)
+            .context("DSML block without an invoke")?;
         let (name, rest) =
             rest.split_once("\">").context("unterminated invoke name")?;
         let (body, rest) =
-            rest.split_once(INVOKE_END).context("unterminated invoke")?;
+            rest.split_once(invoke_close).context("unterminated invoke")?;
         let schema = tools.iter().find(|t| t.name == name);
         let mut arguments = Map::new();
         let mut params = body.trim();
         while !params.is_empty() {
-            let p = params.strip_prefix(PARAM).context("malformed DSML parameter")?;
+            let p =
+                params.strip_prefix(param_open).context("malformed DSML parameter")?;
             let (key, p) = p.split_once('"').context("unterminated parameter name")?;
             let p = p.trim_start();
             let (is_string, p) = if let Some(p) = p.strip_prefix("string=\"true\">") {
@@ -628,7 +666,7 @@ pub fn parse_dsml_tool_calls(
                 bail!("DSML parameter without string=\"true|false\"");
             };
             let (value, p) =
-                p.split_once(PARAM_END).context("unterminated DSML parameter")?;
+                p.split_once(param_close).context("unterminated DSML parameter")?;
             let typed = match schema {
                 _ if is_string => None,
                 Some(s) => s.param_kind(key).read(value).ok(),

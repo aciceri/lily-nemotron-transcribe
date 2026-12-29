@@ -40,7 +40,10 @@ macro_rules! generation_backends {
             glm53, $crate::graph_ir::GraphModel, "LILY_GLM53_GGUF", true,
                 $crate::glm53::config::ARCH | "glm5_next",
             deepseek4, $crate::graph_ir::GraphModel, "LILY_DS4_GGUF", true,
-                $crate::deepseek4::config::ARCH | "deepseek_v4",
+                $crate::deepseek4::config::ARCH
+                    | $crate::deepseek4::config::ARCH_V41
+                    | "deepseek_v4"
+                    | "deepseek_v41",
             inkling2, $crate::graph_ir::GraphModel, "LILY_INKLING2_GGUF", true,
                 $crate::inkling2::config::ARCH_LOOP | $crate::inkling2::config::ARCH_PLAIN,
             mistral5, $crate::graph_ir::GraphModel, "LILY_MISTRAL5_DIR", true,
@@ -186,6 +189,7 @@ pub fn checkpoint_model_type(model_dir: &std::path::Path) -> anyhow::Result<Stri
                 | "muse-glimmer"
                 | "glm5-next"
                 | "deepseek4"
+                | "deepseek41"
                 | "qwen4_exp"
                 | "qwen4exp"
                 | "inkling2_loop"

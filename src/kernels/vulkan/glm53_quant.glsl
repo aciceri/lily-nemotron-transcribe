@@ -55,6 +55,7 @@ float glm53_precise_mul(float a, float b) {
 #define GLM53_BF16 30u
 #define GLM53_MXFP4 39u
 #define GLM53_NVFP4 40u
+#define GLM53_Q1_0 41u
 #define GLM53_Q2_0 42u
 
 float glm53_h2f(uint bits) { return unpackHalf2x16(bits).x; }
@@ -420,6 +421,17 @@ void glm53_decode_nvfp4(uint64_t row, uint t, out float w[32]) {
     }
 }
 
+// --- Q1_0: f16 d, 16 bytes of 1-bit codes (18-byte blocks, 128 values = 4 tasks). ---
+void glm53_decode_q1_0(uint64_t row, uint t, out float w[32]) {
+    const uint64_t b = row + uint64_t(t >> 2u) * 18u;
+    const uint q = t & 3u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint bits = uint(U16(b + 2u + 4u * q).v[0]) | (uint(U16(b + 2u + 4u * q).v[1]) << 16u);
+    [[unroll]] for (uint i = 0u; i < 32u; i++) {
+        w[i] = ((bits >> i) & 1u) != 0u ? d : -d;
+    }
+}
+
 // --- Q2_0: f16 d, 16 bytes of 2-bit codes (18-byte blocks, 64 values = 2 tasks). ---
 void glm53_decode_q2_0(uint64_t row, uint t, out float w[32]) {
     const uint64_t b = row + uint64_t(t >> 1u) * 18u;
@@ -655,6 +667,7 @@ void glm53_decode(uint ty, uint64_t row, uint t, out float w[32]) {
 #ifdef GLM53_INKLING_TYPES
     else if (ty == GLM53_MXFP4) glm53_decode_mxfp4(row, t, w);
     else if (ty == GLM53_NVFP4) glm53_decode_nvfp4(row, t, w);
+    else if (ty == GLM53_Q1_0) glm53_decode_q1_0(row, t, w);
     else if (ty == GLM53_Q2_0) glm53_decode_q2_0(row, t, w);
     else if (ty == GLM53_IQ2_XS) glm53_decode_iq2_xs(row, t, w);
     else if (ty == GLM53_IQ3_XXS) glm53_decode_iq3_xxs(row, t, w);

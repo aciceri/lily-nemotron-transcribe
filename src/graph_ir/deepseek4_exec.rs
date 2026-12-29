@@ -33,10 +33,14 @@ use anyhow::{Context as _, Result, bail, ensure};
 use rayon::prelude::*;
 
 use crate::deepseek4::config::Config;
+use crate::deepseek4::engram::{
+    ENGRAM_TABLE, EngramTable, advance_hist, engram_hash, resolve_engram_source,
+};
 use crate::deepseek4::schema::{DsparkMeta, validate_dspark};
 use crate::deepseek4::tokenizer;
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::calibration::wide_verify_ok;
+use crate::engine::ngram::NgramTable;
 use crate::engine::{
     Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
     expect_layout_end, rows,
@@ -67,15 +71,30 @@ use crate::tensor::{DType, Tensor};
 /// GGUF architecture name for DeepSeek V4 Flash.
 const DS4_ARCH: &str = crate::deepseek4::config::ARCH;
 
+/// GGUF architecture name for DeepSeek V4.1 Flash.
+const DS41_ARCH: &str = crate::deepseek4::config::ARCH_V41;
+
 /// Default DSpark confidence threshold (mirrors `deepseek4::dspark::CONFIDENCE`).
 const DSPARK_CONFIDENCE: f32 = 0.6;
 
 /// HuggingFace / oMLX `model_type` name for DeepSeek V4 Flash.
 const DS4_MLX_ARCH: &str = "deepseek_v4";
 
+/// HuggingFace / oMLX `model_type` name for DeepSeek V4.1 Flash.
+const DS41_MLX_ARCH: &str = "deepseek_v41";
+
 /// Prompt prefill chunk size. 4096 rows amortize routed-expert weight decoding
 /// across twice as many tokens per layer as 2048.
 pub(crate) const PREFILL_CHUNK: usize = 4096;
+
+/// Leaner prefill chunk for DeepSeek V4.1 (5120 hidden, 96.7 GiB IQ1_S weights
+/// inside a 102.73 GiB Vulkan heap).
+/// Prefill chunk size for DeepSeek-V4.1 (2048 rows doubles average tokens per
+/// routed expert from 16 to 32 at E=384/k=6 while keeping total scratch ~1.35 GiB).
+const V41_PREFILL_CHUNK: usize = 2048;
+
+/// Row chunk for V4.1 indexer scores and flat HC RMSNorm staging.
+const V41_SCORE_CHUNK: usize = 256;
 
 /// Exact f32 GEMV / attention row ceiling for decode, verification, and packed
 /// batches.
@@ -204,10 +223,19 @@ fn validate_hash_table(gguf: &Gguf, name: &str, cfg: &Config) -> Result<()> {
 }
 
 /// Whether layers whose routed gate weights are of these types need the
-/// grouped MoE's separate gate and up route (anything other than IQ2_XXS,
-/// which uses the fused GEMM).
+/// grouped MoE's separate gate and up route (types without fused gate+up GEMM).
 fn separate_gate_up(gate_types: impl IntoIterator<Item = GgmlType>) -> bool {
-    gate_types.into_iter().any(|t| t != GgmlType::Iq2Xxs)
+    gate_types.into_iter().any(|t| {
+        !matches!(
+            t,
+            GgmlType::Iq2Xxs
+                | GgmlType::Q1_0
+                | GgmlType::Iq1S
+                | GgmlType::Iq1M
+                | GgmlType::Iq2Xs
+                | GgmlType::Iq2S
+        )
+    })
 }
 
 /// Allocates grouped routed-expert scratch: compact fused layout for IQ2_XXS,
@@ -246,28 +274,83 @@ fn compressors(cfg: &Config, il: usize) -> impl Iterator<Item = usize> {
 
 /// Shapes `(slots, width, dtype)` of all snapshot ring tensors in fixed order:
 /// raw sliding window followed by each compressor's KV and score rings.
-fn ring_shapes(cfg: &Config) -> impl Iterator<Item = (usize, usize, DType)> + '_ {
-    (0..cfg.n_layer).flat_map(|il| {
-        let lanes = cfg.compress_lanes(il);
-        let rows = lanes * cfg.ratio(il);
-        std::iter::once((d::WINDOW, d::KV_DIM, DType::F16)).chain(
-            compressors(cfg, il)
-                .flat_map(move |width| [(rows, lanes * width, DType::F32); 2]),
-        )
-    })
+fn ring_shapes(cfg: &Config) -> Vec<(usize, usize, DType)> {
+    let mut out = Vec::new();
+    for il in 0..cfg.n_layer {
+        out.push((d::WINDOW, d::KV_DIM, DType::F16));
+        if cfg.is_v41() {
+            if cfg.is_kv_source(il) && cfg.ratio(il) > 1 {
+                let rows = cfg.ratio(il);
+                out.push((rows, cfg.head_dim, DType::F32));
+                out.push((rows, cfg.head_dim, DType::F32));
+            }
+        } else {
+            let lanes = cfg.compress_lanes(il);
+            let rows = lanes * cfg.ratio(il);
+            for width in compressors(cfg, il) {
+                out.push((rows, lanes * width, DType::F32));
+                out.push((rows, lanes * width, DType::F32));
+            }
+        }
+    }
+    out
 }
 
-/// Builds disk serialization segments for `pos` and the ordered ring tensors.
+/// Builds disk serialization segments for `pos`, the ordered ring tensors, and
+/// (when Engram is configured) the trailing `ngram_size - 1` token history.
 fn ring_layout<'a>(
     pos: usize,
     tensors: impl IntoIterator<Item = &'a Tensor>,
+    engram_hist: &[u32],
 ) -> Vec<Segment> {
     let mut out = checkpoint::layout(pos, []);
     for t in tensors {
         let slots = t.shape()[0];
         checkpoint::push_ring(&mut out, t, pos, Ring { slots, window: slots });
     }
+    if !engram_hist.is_empty() {
+        let mut bytes = Vec::with_capacity(engram_hist.len() * 4);
+        for &tok in engram_hist {
+            bytes.extend_from_slice(&tok.to_le_bytes());
+        }
+        out.push(Segment::Bytes(bytes));
+    }
     out
+}
+
+/// Reads a serialized [`Ds4GraphSnapshot`] from `r` against `cfg`'s ring and
+/// Engram history geometry.
+fn read_snapshot_for_cfg(
+    ctx: &MetalContext,
+    cfg: &Config,
+    r: &mut dyn Read,
+) -> Result<Ds4GraphSnapshot> {
+    let pos = checkpoint::read_position(r, cfg.context_length)?;
+    let tensors = ring_shapes(cfg)
+        .into_iter()
+        .map(|(slots, width, dtype)| {
+            checkpoint::read_ring(
+                ctx,
+                r,
+                pos,
+                Ring { slots, window: slots },
+                width,
+                dtype,
+            )
+        })
+        .collect::<Result<_>>()?;
+    let hist_len = cfg
+        .engram
+        .as_ref()
+        .map_or(0, |e| e.ngram_size.saturating_sub(1));
+    let mut engram_hist = Vec::with_capacity(hist_len);
+    for _ in 0..hist_len {
+        let mut buf = [0u8; 4];
+        r.read_exact(&mut buf).context("reading Engram token history")?;
+        engram_hist.push(u32::from_le_bytes(buf));
+    }
+    expect_layout_end(r, "DeepSeek4 graph snapshot")?;
+    Ok(Ds4GraphSnapshot { pos, tensors, engram_hist })
 }
 
 /// Exact-path / verify row ceiling for a loaded model: [`WIDE_VERIFY_ROWS`]
@@ -327,6 +410,9 @@ fn load_dspark_stage(mapped: &Mapped, prefix: &str) -> Result<LayerW> {
         out_b: q("attn_output_b.weight")?,
         comp: None,
         indexer: None,
+        comp_v41: None,
+        indexer_v41: None,
+        engram: None,
         router: q("ffn_gate_inp.weight")?,
         bias: Some(f("exp_probs_b.bias")?),
         hash: None,
@@ -537,13 +623,29 @@ fn session_size(
     support: usize,
 ) -> Option<u64> {
     let c = capacity.max(4) as u128;
-    let rings: usize =
-        ring_shapes(cfg).map(|(rows, width, dtype)| rows * width * dtype.size()).sum();
+    let rings: usize = ring_shapes(cfg)
+        .into_iter()
+        .map(|(rows, width, dtype)| rows * width * dtype.size())
+        .sum();
     let mut bytes = (checkpoints as u128 + 1) * rings as u128 + support as u128;
-    bytes += 4 * (PREFILL_CHUNK as u128 * (c / 4 + 1) + 2 * c * cfg.n_rot as u128);
-    for il in 0..cfg.n_layer {
-        for dim in compressors(cfg, il) {
-            bytes += 2 * (c / cfg.ratio(il) as u128 + 1) * dim as u128;
+    if cfg.is_v41() {
+        bytes += 4 * (V41_SCORE_CHUNK as u128 * (c + 1) + 2 * c * cfg.n_rot as u128);
+        if cfg.cand_source_layer.is_some() && cfg.cand_block_size > 0 {
+            let blk_cap = (c + 1).div_ceil(cfg.cand_block_size as u128);
+            bytes += 4 * V41_SCORE_CHUNK as u128 * blk_cap;
+        }
+        for il in 0..cfg.n_layer {
+            if cfg.is_kv_source(il) {
+                let r = cfg.ratio(il) as u128;
+                bytes += 2 * (c / r + 1) * (cfg.head_dim + cfg.indexer_dim) as u128;
+            }
+        }
+    } else {
+        bytes += 4 * (PREFILL_CHUNK as u128 * (c / 4 + 1) + 2 * c * cfg.n_rot as u128);
+        for il in 0..cfg.n_layer {
+            for dim in compressors(cfg, il) {
+                bytes += 2 * (c / cfg.ratio(il) as u128 + 1) * dim as u128;
+            }
         }
     }
     u64::try_from(bytes).ok()
@@ -951,6 +1053,24 @@ struct IndexerW {
     proj: QWeight,
 }
 
+struct CompV41W {
+    kv: QWeight,
+    gate: Option<QWeight>,
+    norm: Tensor,
+    idx_k: QWeight,
+    idx_k_norm: Tensor,
+}
+
+struct IndexerV41W {
+    q_b: QWeight,
+    proj: QWeight,
+}
+
+struct EngramLayerW {
+    kv: QWeight,
+    gate: Tensor,
+}
+
 struct LayerW {
     attn_norm: Tensor,
     ffn_norm: Tensor,
@@ -965,6 +1085,9 @@ struct LayerW {
     out_b: QWeight,
     comp: Option<CompW>,
     indexer: Option<IndexerW>,
+    comp_v41: Option<CompV41W>,
+    indexer_v41: Option<IndexerV41W>,
+    engram: Option<EngramLayerW>,
     router: QWeight,
     bias: Option<Tensor>,
     hash: Option<QWeight>,
@@ -1081,7 +1204,8 @@ pub(crate) struct Ds4GraphExec {
     embed: QWeight,
     output: QWeight,
     output_norm: Tensor,
-    out_hc: HcW,
+    out_hc: Option<HcW>,
+    engram: Option<EngramTable>,
     dspark: Option<GraphDspark>,
     prefill_rows: usize,
     verify_max_rows: usize,
@@ -1102,6 +1226,15 @@ impl Ds4GraphExec {
 impl ExecutorMemory for Ds4GraphExec {
     /// Compressed F16 KV and indexer cache bytes added per token.
     fn bytes_per_token(&self) -> usize {
+        if self.cfg.is_v41() {
+            return (0..self.cfg.n_layer)
+                .filter(|&il| self.cfg.is_kv_source(il))
+                .map(|il| {
+                    let r = self.cfg.ratio(il);
+                    (self.cfg.head_dim + self.cfg.indexer_dim) * 2 / r
+                })
+                .sum();
+        }
         (0..self.cfg.n_layer)
             .map(|il| match self.cfg.ratio(il) {
                 0 => 0,
@@ -1115,6 +1248,10 @@ impl ExecutorMemory for Ds4GraphExec {
                 }
             })
             .sum()
+    }
+
+    fn ngram_table(&self) -> Option<&NgramTable> {
+        self.engram.as_ref().map(EngramTable::ngram_table)
     }
 
     /// Fitted memory limit in bytes, when loaded with `options.memory_limit`.
@@ -1197,12 +1334,19 @@ impl Ds4GraphExec {
         options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(
-            spec.arch_family == DS4_ARCH || spec.arch_family == DS4_MLX_ARCH,
-            "Ds4GraphExec expected arch_family {DS4_ARCH:?} or {DS4_MLX_ARCH:?}, got {:?}",
+            matches!(
+                spec.arch_family.as_str(),
+                DS4_ARCH | DS41_ARCH | DS4_MLX_ARCH | DS41_MLX_ARCH
+            ),
+            "Ds4GraphExec expected arch_family {DS4_ARCH:?}/{DS41_ARCH:?}, got {:?}",
             spec.arch_family
         );
         let cfg = Config::from_gguf(gguf)?;
         Self::check_spec_dims(spec, &cfg)?;
+        let is_v41 = cfg.is_v41();
+        if is_v41 {
+            crate::deepseek4::schema::validate(gguf, &cfg)?;
+        }
 
         let generation = checkpoint::file_generation(&gguf.path)?;
         let lora_set = options
@@ -1210,18 +1354,25 @@ impl Ds4GraphExec {
             .as_deref()
             .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
             .transpose()?;
-        let mapped = Mapped::map(ctx, gguf)?.with_lora(lora_set.clone());
+        let mapped = if is_v41 {
+            Mapped::map_only(ctx, gguf, |t| t.name != ENGRAM_TABLE)?
+        } else {
+            Mapped::map(ctx, gguf)?
+        }
+        .with_lora(lora_set.clone());
         let h = cfg.hidden;
         let group_in = cfg.o_group_heads() * cfg.head_dim;
 
         let embed_name =
             resolve_tensor_name(gguf, &spec.embeddings.embed_tokens, "embed_tokens")?;
         let embed = load_q_checked(&mapped, &embed_name, h, cfg.vocab)?;
-        ensure!(
-            embed.ty == GgmlType::F16,
-            "{embed_name} is {:?}, expected F16",
-            embed.ty
-        );
+        if !is_v41 {
+            ensure!(
+                embed.ty == GgmlType::F16,
+                "{embed_name} is {:?}, expected F16",
+                embed.ty
+            );
+        }
 
         let output_raw = spec.embeddings.lm_head.as_deref().unwrap_or("output.weight");
         let output_name = resolve_tensor_name(gguf, output_raw, "lm_head")?;
@@ -1231,15 +1382,38 @@ impl Ds4GraphExec {
             resolve_tensor_name(gguf, &spec.embeddings.final_norm, "final_norm")?;
         let output_norm = load_f32_checked(&mapped, &output_norm_name, h)?;
 
-        let out_hc = HcW {
-            fn_w: load_q_checked(
-                &mapped,
-                "output_hc_fn.weight",
-                cfg.hc_dim(),
-                cfg.n_hc,
-            )?,
-            scale: load_f32_checked(&mapped, "output_hc_scale.weight", 1)?,
-            base: load_f32_checked(&mapped, "output_hc_base.weight", cfg.n_hc)?,
+        let out_hc = if is_v41 {
+            None
+        } else {
+            Some(HcW {
+                fn_w: load_q_checked(
+                    &mapped,
+                    "output_hc_fn.weight",
+                    cfg.hc_dim(),
+                    cfg.n_hc,
+                )?,
+                scale: load_f32_checked(&mapped, "output_hc_scale.weight", 1)?,
+                base: load_f32_checked(&mapped, "output_hc_base.weight", cfg.n_hc)?,
+            })
+        };
+
+        let engram = if let Some(ref eg_cfg) = cfg.engram {
+            let path = resolve_engram_source(
+                &gguf.path,
+                gguf,
+                options.ngram_checkpoint.as_deref(),
+            )?;
+            let tbl = EngramTable::open(&path, eg_cfg)
+                .with_context(|| format!("opening Engram table {}", path.display()))?;
+            eprintln!(
+                "Engram table: {} ({:.2} GiB, {:?})",
+                path.display(),
+                tbl.bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                tbl.gguf_type()
+            );
+            Some(tbl)
+        } else {
+            None
         };
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -1351,38 +1525,137 @@ impl Ds4GraphExec {
                 gate.ty,
                 up.ty
             );
+            let expert_ok = |ty: GgmlType| {
+                if is_v41 {
+                    matches!(
+                        ty,
+                        GgmlType::Q1_0
+                            | GgmlType::Iq1S
+                            | GgmlType::Iq1M
+                            | GgmlType::Iq2Xxs
+                            | GgmlType::Iq2Xs
+                            | GgmlType::Iq2S
+                            | GgmlType::Q2K
+                            | GgmlType::Q4K
+                            | GgmlType::Q8_0
+                    )
+                } else {
+                    matches!(ty, GgmlType::Iq2Xxs | GgmlType::Q2K)
+                }
+            };
             ensure!(
-                matches!(gate.ty, GgmlType::Iq2Xxs | GgmlType::Q2K),
+                expert_ok(gate.ty),
                 "layer {il}: unsupported routed expert type {:?}",
                 gate.ty
             );
             ensure!(
-                matches!(down.ty, GgmlType::Iq2Xxs | GgmlType::Q2K),
+                expert_ok(down.ty),
                 "layer {il}: unsupported routed down expert type {:?}",
                 down.ty
             );
 
-            let comp = (cfg.ratio(il) != 0)
-                .then(|| load_comp("attn_compressor", cfg.head_dim))
-                .transpose()?;
-            let indexer = if cfg.has_indexer(il) {
-                Some(IndexerW {
-                    comp: load_comp("indexer_compressor", cfg.indexer_dim)?,
-                    q_b: load_q_checked(
-                        &mapped,
-                        &p("indexer.attn_q_b.weight"),
-                        cfg.q_lora,
-                        cfg.indexer_heads * cfg.indexer_dim,
-                    )?,
-                    proj: load_q_checked(
-                        &mapped,
-                        &p("indexer.proj.weight"),
-                        h,
-                        cfg.indexer_heads,
-                    )?,
-                })
+            let (comp, indexer, comp_v41, indexer_v41, engram_w) = if is_v41 {
+                let cv = if cfg.is_kv_source(il) {
+                    let ratio = cfg.ratio(il);
+                    Some(CompV41W {
+                        kv: load_q_checked(
+                            &mapped,
+                            &p("attn_compressor_kv.weight"),
+                            h,
+                            cfg.head_dim,
+                        )?,
+                        gate: (ratio > 1)
+                            .then(|| {
+                                load_q_checked(
+                                    &mapped,
+                                    &p("attn_compressor_gate.weight"),
+                                    h,
+                                    cfg.head_dim,
+                                )
+                            })
+                            .transpose()?,
+                        norm: load_f32_checked(
+                            &mapped,
+                            &p("attn_compressor_norm.weight"),
+                            cfg.head_dim,
+                        )?,
+                        idx_k: load_q_checked(
+                            &mapped,
+                            &p("indexer.attn_k.weight"),
+                            cfg.head_dim,
+                            cfg.indexer_dim,
+                        )?,
+                        idx_k_norm: load_f32_checked(
+                            &mapped,
+                            &p("indexer.k_norm.weight"),
+                            cfg.indexer_dim,
+                        )?,
+                    })
+                } else {
+                    None
+                };
+                let iv = if cfg.is_topk_source(il) {
+                    Some(IndexerV41W {
+                        q_b: load_q_checked(
+                            &mapped,
+                            &p("indexer.attn_q_b.weight"),
+                            cfg.q_lora,
+                            cfg.indexer_heads * cfg.indexer_dim,
+                        )?,
+                        proj: load_q_checked(
+                            &mapped,
+                            &p("indexer.proj.weight"),
+                            h,
+                            cfg.indexer_heads,
+                        )?,
+                    })
+                } else {
+                    None
+                };
+                let ew = if let Some(ref eg_cfg) = cfg.engram
+                    && eg_cfg.module_index(il).is_some()
+                {
+                    Some(EngramLayerW {
+                        kv: load_q_checked(
+                            &mapped,
+                            &p("engram_kv.weight"),
+                            eg_cfg.row_width(),
+                            h * (cfg.n_hc + 1),
+                        )?,
+                        gate: load_f32_checked(
+                            &mapped,
+                            &p("engram_gate.weight"),
+                            h * cfg.n_hc,
+                        )?,
+                    })
+                } else {
+                    None
+                };
+                (None, None, cv, iv, ew)
             } else {
-                None
+                let comp = (cfg.ratio(il) != 0)
+                    .then(|| load_comp("attn_compressor", cfg.head_dim))
+                    .transpose()?;
+                let indexer = if cfg.has_indexer(il) {
+                    Some(IndexerW {
+                        comp: load_comp("indexer_compressor", cfg.indexer_dim)?,
+                        q_b: load_q_checked(
+                            &mapped,
+                            &p("indexer.attn_q_b.weight"),
+                            cfg.q_lora,
+                            cfg.indexer_heads * cfg.indexer_dim,
+                        )?,
+                        proj: load_q_checked(
+                            &mapped,
+                            &p("indexer.proj.weight"),
+                            h,
+                            cfg.indexer_heads,
+                        )?,
+                    })
+                } else {
+                    None
+                };
+                (comp, indexer, None, None, None)
             };
 
             layers.push(LayerW {
@@ -1417,6 +1690,9 @@ impl Ds4GraphExec {
                 )?,
                 comp,
                 indexer,
+                comp_v41,
+                indexer_v41,
+                engram: engram_w,
                 router: load_q_checked(&mapped, &router_name, h, cfg.n_expert)?,
                 bias,
                 hash,
@@ -1449,6 +1725,7 @@ impl Ds4GraphExec {
         });
         let max_seq = max_seq.max(4).min(cfg.context_length);
 
+        let prefill_rows = if is_v41 { V41_PREFILL_CHUNK } else { PREFILL_CHUNK };
         let mut exec = Self {
             cfg,
             checkpoint_id,
@@ -1461,12 +1738,14 @@ impl Ds4GraphExec {
             output,
             output_norm,
             out_hc,
+            engram,
             dspark: None,
-            prefill_rows: PREFILL_CHUNK,
+            prefill_rows,
             verify_max_rows: EXACT_ROWS,
             max_seq,
         };
-        if options.mtp_drafts > 0
+        if !is_v41
+            && options.mtp_drafts > 0
             && (!gguf.path.is_dir() || std::env::var_os("LILY_DS4_DSPARK").is_some())
         {
             let support = dspark_path(&gguf.path)?;
@@ -1740,6 +2019,9 @@ impl Ds4GraphExec {
                 )?,
                 comp,
                 indexer,
+                comp_v41: None,
+                indexer_v41: None,
+                engram: None,
                 router: r.qweight(&format!("{fp}.gate"), h, cfg.n_expert)?,
                 bias,
                 hash,
@@ -1783,7 +2065,8 @@ impl Ds4GraphExec {
             embed,
             output,
             output_norm,
-            out_hc,
+            out_hc: Some(out_hc),
+            engram: None,
             dspark: None,
             prefill_rows: PREFILL_CHUNK,
             verify_max_rows: EXACT_ROWS,
@@ -1899,10 +2182,10 @@ impl Ds4GraphExec {
     }
 
     /// Maximum rows allowed in a continuous-batching pass (up to
-    /// [`EXACT_ROWS`]; disabled for fitted loads reserving one live session
-    /// and while DSpark owns shared scratch).
+    /// [`EXACT_ROWS`]; disabled for fitted loads reserving one live session,
+    /// while DSpark owns shared scratch, and for V4.1 with Engram).
     pub(crate) fn max_batch_rows(&self) -> usize {
-        if self.fit.is_some() || self.dspark.is_some() {
+        if self.fit.is_some() || self.dspark.is_some() || self.cfg.is_v41() {
             0
         } else {
             self.verify_max_rows.min(EXACT_ROWS)
@@ -2320,30 +2603,58 @@ impl Ds4GraphExec {
     }
 
     /// Reads a serialized [`Ds4GraphSnapshot`] from `r`, validating position
-    /// bounds and trailing EOF against this model's ring geometry.
+    /// bounds, optional Engram history, and trailing EOF against this model's
+    /// ring geometry.
     pub(crate) fn read_snapshot(
         &self,
         ctx: &MetalContext,
         r: &mut dyn Read,
     ) -> Result<Ds4GraphSnapshot> {
-        let pos = checkpoint::read_position(r, self.cfg.context_length)?;
-        let tensors = ring_shapes(&self.cfg)
-            .map(|(slots, width, dtype)| {
-                checkpoint::read_ring(
-                    ctx,
-                    r,
-                    pos,
-                    Ring { slots, window: slots },
-                    width,
-                    dtype,
-                )
-            })
-            .collect::<Result<_>>()?;
-        expect_layout_end(r, "DeepSeek4 graph snapshot")?;
-        Ok(Ds4GraphSnapshot { pos, tensors })
+        read_snapshot_for_cfg(ctx, &self.cfg, r)
     }
 
-    /// Feeds prompt `tokens` in chunks of [`PREFILL_CHUNK`] (using 1-layer
+    /// Host-side Engram n-gram hashing and NVMe table gathering for `tokens`
+    /// starting at `st.pos`.
+    fn stage_engram(
+        &self,
+        st: &Ds4GraphState,
+        sc: &Ds4GraphScratch,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let (Some(eg_cfg), Some(eg_tbl)) = (&self.cfg.engram, &self.engram) else {
+            return Ok(());
+        };
+        let n_cols = eg_cfg.n_cols();
+        let row_bytes = eg_tbl.row_bytes();
+        let mut ids = Vec::with_capacity(tokens.len() * n_cols);
+        let mut raw = vec![0u8; tokens.len() * n_cols * row_bytes];
+        for e in 0..eg_cfg.layers.len() {
+            ids.clear();
+            engram_hash(eg_cfg, e, tokens, st.pos, &st.engram_hist, &mut ids);
+            eg_tbl.gather_raw(&ids, &mut raw)?;
+            let dst = sc.engram_raw[e].view(0, &[raw.len()])?;
+            dst.write_bytes(&raw)?;
+        }
+        Ok(())
+    }
+
+    /// Host-side preparation for a single-token pipelined GPU decode step
+    /// consuming `token` (stages V4.1 Engram rows and advances n-gram history).
+    pub(crate) fn prepare_step_inputs(
+        &self,
+        state: &mut Ds4GraphState,
+        scratch: &Ds4GraphScratch,
+        token: u32,
+    ) -> Result<()> {
+        check_tokens(&[token], self.cfg.vocab)?;
+        if self.engram.is_some() {
+            self.stage_engram(state, scratch, &[token])?;
+            advance_hist(&mut state.engram_hist, &[token]);
+        }
+        Ok(())
+    }
+
+    /// Feeds prompt `tokens` in chunks of `self.prefill_rows` (using 1-layer
     /// prefill pass pipelining with at most 2 passes in flight). Returns the
     /// last row's logits when `logits` is true.
     pub(crate) fn prefill(
@@ -2360,6 +2671,7 @@ impl Ds4GraphExec {
         let n_chunks = tokens.len().div_ceil(self.prefill_rows);
         for (i, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
             scratch.stage_tokens(chunk)?;
+            self.stage_engram(state, &scratch.scratch, chunk)?;
             let want =
                 if logits && i + 1 == n_chunks { Logits::Last } else { Logits::None };
             self.run_rows(
@@ -2373,6 +2685,7 @@ impl Ds4GraphExec {
                 |_| Ok(()),
             )?;
             self.note_seeded(state, chunk.len());
+            advance_hist(&mut state.engram_hist, chunk);
             state.pos += chunk.len();
         }
         if logits { Ok(Some(scratch.core.logits.to_f32()?)) } else { Ok(None) }
@@ -2391,6 +2704,7 @@ impl Ds4GraphExec {
         check_tokens(&[token], self.cfg.vocab)?;
         state.ensure_capacity(ctx, state.pos + 1)?;
         scratch.stage_tokens(&[token])?;
+        self.stage_engram(state, &scratch.scratch, &[token])?;
         self.run_rows(
             ctx,
             state,
@@ -2402,6 +2716,7 @@ impl Ds4GraphExec {
             |_| Ok(()),
         )?;
         self.note_seeded(state, 1);
+        advance_hist(&mut state.engram_hist, &[token]);
         state.pos += 1;
         scratch.core.logits.to_f32()
     }
@@ -2679,7 +2994,7 @@ impl Ds4GraphExec {
     ) -> Result<()> {
         let cfg = &self.cfg;
         let m = layout.total_len;
-        ensure!((1..=PREFILL_CHUNK).contains(&m), "run of {m} rows");
+        ensure!((1..=self.prefill_rows).contains(&m), "run of {m} rows");
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?} past {}", cfg.n_layer);
         ensure!(
             !enc.defer || m <= sc.verify_rows,
@@ -2690,8 +3005,89 @@ impl Ds4GraphExec {
         let cap_rows = m.min(d::WINDOW);
         let cap = |slot: usize| capture.then_some((slot, m - cap_rows, cap_rows));
         if layers.start == 0 {
-            d::embed(ctx, pass, &self.embed, tokens, &sc.h, m)?;
+            if self.embed.mlx.is_some() || self.embed.ty == GgmlType::F16 {
+                d::embed(ctx, pass, &self.embed, tokens, &sc.h, m)?;
+            } else {
+                inkling2::embed(ctx, pass, tokens, &self.embed, &sc.hidden, m)?;
+                pass.memory_barrier()?;
+                d::hc_broadcast(ctx, pass, &sc.hidden, &sc.h, m, cfg.hidden)?;
+            }
             pass.memory_barrier()?;
+        }
+        if cfg.is_v41() {
+            for il in layers.clone() {
+                let l = &self.layers[il];
+                if let (Some(eg_idx), Some(eg_w), Some(eg_cfg), Some(eg_tbl)) = (
+                    cfg.engram_index(il),
+                    l.engram.as_ref(),
+                    cfg.engram.as_ref(),
+                    self.engram.as_ref(),
+                ) {
+                    d::engram_dequant(
+                        ctx,
+                        pass,
+                        &sc.engram_raw[eg_idx],
+                        &sc.engram_rows,
+                        m,
+                        eg_cfg.n_cols(),
+                        eg_cfg.head_dim,
+                        eg_tbl.row_bytes(),
+                        eg_tbl.gguf_type(),
+                    )?;
+                    pass.memory_barrier()?;
+                    self.proj_b_scratch(
+                        ctx,
+                        pass,
+                        &[(&eg_w.kv, &sc.engram_kv)],
+                        &sc.engram_rows,
+                        &sc.engram_rows_b,
+                        m,
+                        sc.verify_rows,
+                    )?;
+                    pass.memory_barrier()?;
+                    d::engram_apply(
+                        ctx,
+                        pass,
+                        &sc.h,
+                        &sc.engram_kv,
+                        &eg_w.gate,
+                        m,
+                        cfg.hidden,
+                        cfg.rms_eps,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+                self.hc41_pre(ctx, pass, sc, &l.hc[0], &l.attn_norm, m, il > 0)?;
+                self.attention_v41(ctx, pass, layout, sc, l, il, enc.defer)?;
+                k::hc_post(
+                    ctx,
+                    pass,
+                    &sc.h,
+                    &sc.attn_out,
+                    &sc.split,
+                    &sc.h,
+                    m,
+                    cfg.hidden,
+                )?;
+                pass.memory_barrier()?;
+                self.hc41_pre(ctx, pass, sc, &l.hc[1], &l.ffn_norm, m, true)?;
+                self.ffn(ctx, pass, sc, l, tokens, m)?;
+                k::hc_post(
+                    ctx,
+                    pass,
+                    &sc.h,
+                    &sc.ffn_out,
+                    &sc.split,
+                    &sc.h,
+                    m,
+                    cfg.hidden,
+                )?;
+                pass.memory_barrier()?;
+            }
+            if layers.end < cfg.n_layer {
+                return Ok(());
+            }
+            return self.head(ctx, pass, sc, m, enc.logits, out_logits);
         }
         for il in layers.clone() {
             let l = &self.layers[il];
@@ -2821,7 +3217,8 @@ impl Ds4GraphExec {
             cap_rows,
             exact,
         )?;
-        self.proj(ctx, pass, &[(&self.out_hc.fn_w, &sc.opre)], &sc.flat, rows, exact)?;
+        let out_hc = self.out_hc.as_ref().context("DSpark requires output_hc")?;
+        self.proj(ctx, pass, &[(&out_hc.fn_w, &sc.opre)], &sc.flat, rows, exact)?;
         pass.memory_barrier()?;
 
         k::rmsnorm(
@@ -2838,8 +3235,8 @@ impl Ds4GraphExec {
             ctx,
             pass,
             &sc.opre,
-            &self.out_hc.scale,
-            &self.out_hc.base,
+            &out_hc.scale,
+            &out_hc.base,
             &h,
             &sc.hidden,
             rows,
@@ -3362,6 +3759,476 @@ impl Ds4GraphExec {
         k::to_bf16(ctx, pass, x, xb, m * width)?;
         pass.memory_barrier()?;
         Ok(Some(xb))
+    }
+
+    /// V4.1 single-pass mHC pre-collapse + control projection + Sinkhorn split:
+    /// fuses `rmsnorm(H) @ hc.fn_w^T` for F32 weights (split-K decode into
+    /// `sc.hc_partial`, NAX 16-row prefill directly into `sc.hc_mix`), then
+    /// collapses `H` with `pre_prev` (or copy 0 when `!use_pre`) + `norm` ->
+    /// `sc.xn`, writes `sc.split`, and updates `sc.pre_prev` with the new `pre`.
+    #[allow(clippy::too_many_arguments)]
+    fn hc41_pre(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Ds4GraphScratch,
+        hc: &HcW,
+        norm: &Tensor,
+        m: usize,
+        use_pre: bool,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let hc_dim = cfg.hc_dim();
+        let hc_mix = cfg.hc_mix();
+        let exact = sc.verify_rows;
+        let fused_f32 = hc.fn_w.ty == GgmlType::F32
+            && hc.fn_w.mlx.is_none()
+            && cfg.n_hc == 4
+            && hc_mix == 24
+            && hc_dim.is_multiple_of(64);
+        let (mix_src, splits) = if fused_f32 && m <= exact {
+            d::hc41_pre_mix_f32(
+                ctx,
+                pass,
+                &sc.h,
+                &hc.fn_w,
+                &sc.hc_partial,
+                m,
+                hc_dim,
+                d::HC41_PRE_MIX_SPLITS,
+            )?;
+            pass.memory_barrier()?;
+            (&sc.hc_partial, d::HC41_PRE_MIX_SPLITS)
+        } else if fused_f32 && m > exact && ctx.matrix_units() {
+            d::hc41_pre_mix_f32_mu(
+                ctx,
+                pass,
+                &sc.h,
+                &hc.fn_w,
+                &sc.hc_mix,
+                m,
+                hc_dim,
+                cfg.rms_eps,
+            )?;
+            pass.memory_barrier()?;
+            (&sc.hc_mix, 0)
+        } else {
+            for (off, cm) in row_chunks(m, V41_SCORE_CHUNK) {
+                let h_v = sc.h.view(off * hc_dim, &[cm * hc_dim])?;
+                let flat_v = sc.flat.view(0, &[cm * hc_dim])?;
+                let mix_v = sc.hc_mix.view(off * hc_mix, &[cm * hc_mix])?;
+                k::rmsnorm(ctx, pass, &h_v, None, &flat_v, cm, hc_dim, cfg.rms_eps)?;
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, &[(&hc.fn_w, &mix_v)], &flat_v, cm, exact)?;
+                pass.memory_barrier()?;
+            }
+            (&sc.hc_mix, 0)
+        };
+        d::hc41_split_collapse_norm_with_splits(
+            ctx,
+            pass,
+            mix_src,
+            &hc.scale,
+            &hc.base,
+            &sc.h,
+            &sc.pre_prev,
+            norm,
+            &sc.split,
+            &sc.xn,
+            m,
+            cfg.hidden,
+            cfg.sinkhorn_iters,
+            cfg.hc_eps,
+            cfg.rms_eps,
+            use_pre,
+            true,
+            splits,
+        )?;
+        pass.memory_barrier()
+    }
+
+    /// DeepSeek V4.1 attention sublayer from `sc.xn` to `sc.attn_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_v41(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        layout: &ExecLayout<'_>,
+        sc: &Ds4GraphScratch,
+        l: &LayerW,
+        il: usize,
+        defer: bool,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let m = layout.total_len;
+        let b = if defer { sc.verify[il].bufs() } else { sc.shared_bufs() };
+        let ratio = cfg.ratio(il);
+        let yarn = ratio != 0;
+        let exact = sc.verify_rows;
+
+        // Level 1: projections of xn.
+        let mut sets = vec![(&l.q_a, &sc.qr), (&l.kv, &sc.kv)];
+        if let Some(cv) = &l.comp_v41 {
+            sets.push((&cv.kv, b.ckv));
+            if let Some(g) = &cv.gate {
+                sets.push((g, b.csc));
+            }
+        }
+        if let Some(iv) = &l.indexer_v41 {
+            sets.push((&iv.proj, &sc.iw));
+        }
+        self.proj_b_scratch(ctx, pass, &sets, &sc.xn, &sc.xb, m, exact)?;
+        pass.memory_barrier()?;
+
+        // Level 2: norms + V4.1 shared compressor & indexer K update on kv_src.
+        k::rmsnorm(
+            ctx,
+            pass,
+            &sc.qr,
+            Some(&l.q_a_norm),
+            &sc.qr,
+            m,
+            cfg.q_lora,
+            cfg.rms_eps,
+        )?;
+        k::rmsnorm(
+            ctx,
+            pass,
+            &sc.kv,
+            Some(&l.kv_norm),
+            &sc.kv,
+            m,
+            cfg.head_dim,
+            cfg.rms_eps,
+        )?;
+        if let Some(cv) = &l.comp_v41 {
+            for erun in &layout.runs {
+                let run = erun.to_rows_run();
+                let st = run.state;
+                let ls = &st.layers[il];
+                let cs = ls.comp.as_ref().expect("v41 kv_src comp state");
+                let is = ls.index.as_ref().expect("v41 kv_src index state");
+                let ckv_v = run.packed(b.ckv, cfg.head_dim)?;
+                let (b0, n_blocks) = if ratio == 2 {
+                    let csc_v = run.packed(b.csc, cfg.head_dim)?;
+                    d::comp_pool_r2(
+                        ctx,
+                        pass,
+                        ckv_v.as_ref(),
+                        csc_v.as_ref(),
+                        &cs.ring_kv,
+                        &cs.ring_sc,
+                        &cv.norm,
+                        &sc.comp_latent,
+                        st.pos,
+                        run.len,
+                        cfg.rms_eps,
+                    )?
+                } else {
+                    k::rmsnorm(
+                        ctx,
+                        pass,
+                        ckv_v.as_ref(),
+                        Some(&cv.norm),
+                        &sc.comp_latent,
+                        run.len,
+                        cfg.head_dim,
+                        cfg.rms_eps,
+                    )?;
+                    (st.pos, run.len)
+                };
+                if n_blocks > 0 {
+                    pass.memory_barrier()?;
+                    self.proj_b_scratch(
+                        ctx,
+                        pass,
+                        &[(&cv.idx_k, &sc.ik_buf)],
+                        &sc.comp_latent,
+                        &sc.xb,
+                        n_blocks,
+                        exact,
+                    )?;
+                    pass.memory_barrier()?;
+                    k::rmsnorm(
+                        ctx,
+                        pass,
+                        &sc.ik_buf,
+                        Some(&cv.idx_k_norm),
+                        &sc.ik_buf,
+                        n_blocks,
+                        cfg.indexer_dim,
+                        cfg.rms_eps,
+                    )?;
+                    pass.memory_barrier()?;
+                    d::rope_store_f16(
+                        ctx,
+                        pass,
+                        &sc.comp_latent,
+                        &sc.ik_buf,
+                        &st.rope_yarn,
+                        &cs.cache,
+                        &is.cache,
+                        b0,
+                        n_blocks,
+                        ratio,
+                        0,
+                    )?;
+                }
+                if !defer && ratio > 1 {
+                    pass.memory_barrier()?;
+                    let csc_v = run.packed(b.csc, cfg.head_dim)?;
+                    let cg = CompressorGpu {
+                        ape: &cv.norm, // unused by comp_ring
+                        norm: &cv.norm,
+                        ring_kv: &cs.ring_kv,
+                        ring_sc: &cs.ring_sc,
+                        dim: cfg.head_dim,
+                        ratio,
+                        indexer: false,
+                    };
+                    d::comp_ring(
+                        ctx,
+                        pass,
+                        &cg,
+                        ckv_v.as_ref(),
+                        csc_v.as_ref(),
+                        st.pos,
+                        run.len,
+                    )?;
+                }
+            }
+        }
+        pass.memory_barrier()?;
+
+        // Level 3: Q_B, Indexer Q_B (on topk_src when sparse), and raw KV store.
+        let run_selected = |erun: &ExecRun<'_>| {
+            ratio != 0 && (erun.state.pos + erun.len) / ratio > TOP_K
+        };
+        let run_indexer = l.indexer_v41.is_some() && layout.runs.iter().any(run_selected);
+        let mut q_sets = vec![(&l.q_b, &sc.q)];
+        if let (true, Some(iv)) = (run_indexer, &l.indexer_v41) {
+            q_sets.push((&iv.q_b, &sc.iq));
+        }
+        self.proj_b_scratch(ctx, pass, &q_sets, &sc.qr, &sc.qrb, m, exact)?;
+        for erun in &layout.runs {
+            let run = erun.to_rows_run();
+            let st = run.state;
+            let table = if yarn { &st.rope_yarn } else { &st.rope_plain };
+            d::kv_store_v41(
+                ctx,
+                pass,
+                run.packed(&sc.kv, cfg.head_dim)?.as_ref(),
+                run.packed(b.kv_run, cfg.head_dim)?.as_ref(),
+                table,
+                st.pos,
+                run.len,
+            )?;
+        }
+        pass.memory_barrier()?;
+
+        // Level 4: Indexer scoring, candidate block selection/masking, and top-k
+        // (only on topk_src layers; consumers reuse sc.isel / sc.icount).
+        if run_indexer {
+            let kv_src = cfg.kv_source(il).expect("v41 topk_src must have kv_src");
+            let iq_width = cfg.indexer_heads * cfg.indexer_dim;
+            let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+            let cand_limit = cfg.cand_topk_blocks * cfg.cand_block_size;
+            let pick_cand = cfg.cand_source_layer == Some(il);
+            let use_cand = cfg.cand_source_layer.is_some_and(|cs| il > cs);
+
+            for erun in layout.runs.iter().filter(|r| run_selected(r)) {
+                let run = erun.to_rows_run();
+                d::head_norm_rope(
+                    ctx,
+                    pass,
+                    run.packed(&sc.iq, iq_width)?.as_ref(),
+                    &run.state.rope_yarn,
+                    run.state.pos,
+                    run.len,
+                    cfg.indexer_heads,
+                    cfg.indexer_dim,
+                    cfg.n_rot,
+                    cfg.rms_eps,
+                    d::HeadOp::Rope,
+                )?;
+            }
+            pass.memory_barrier()?;
+
+            for erun in layout.runs.iter().filter(|r| run_selected(r)) {
+                let run = erun.to_rows_run();
+                let st = run.state;
+                let pos0 = st.pos;
+                let rm = run.len;
+                let index = st.layers[kv_src].index.as_ref().expect("v41 index cache");
+                let run_iq = run.packed(&sc.iq, iq_width)?;
+                let run_iw = run.packed(&sc.iw, cfg.indexer_heads)?;
+                let run_isel = run.packed(&sc.isel, TOP_K)?;
+                let run_icount = run.packed(&sc.icount, 1)?;
+                let max_vis = (pos0 + rm) / ratio;
+                let cand_active = cand_limit > 0 && max_vis > cand_limit;
+
+                for (c0, cm) in row_chunks(rm, V41_SCORE_CHUNK) {
+                    let iq_c = run_iq.view(c0 * iq_width, &[cm * iq_width])?;
+                    let iw_c =
+                        run_iw.view(c0 * cfg.indexer_heads, &[cm * cfg.indexer_heads])?;
+                    let sc_c = st.scores.view(0, &[cm * st.score_cap])?;
+                    let sel_c = run_isel.view(c0 * TOP_K, &[cm * TOP_K])?;
+                    let cnt_c = run_icount.view(c0, &[cm])?;
+
+                    d::indexer_scores_ratio(
+                        ctx,
+                        pass,
+                        &iq_c,
+                        &iw_c,
+                        &index.cache,
+                        &sc_c,
+                        cm,
+                        cfg.indexer_heads,
+                        st.score_cap,
+                        pos0 + c0,
+                        scale,
+                        ratio,
+                    )?;
+                    pass.memory_barrier()?;
+
+                    if cand_active && pick_cand {
+                        let bscores = st.bscores.as_ref().expect("v41 bscores");
+                        let blk_cap = st.score_cap.div_ceil(cfg.cand_block_size);
+                        let bs_c = bscores.view(0, &[cm * blk_cap])?;
+                        let csel_c = run
+                            .packed(&sc.cand_sel, cfg.cand_topk_blocks)?
+                            .view(c0 * cfg.cand_topk_blocks, &[cm * cfg.cand_topk_blocks])?;
+                        let ccnt_c = run.packed(&sc.cand_count, 1)?.view(c0, &[cm])?;
+                        d::cand_block_max(
+                            ctx,
+                            pass,
+                            &sc_c,
+                            &bs_c,
+                            cm,
+                            st.score_cap,
+                            blk_cap,
+                            pos0 + c0,
+                            ratio,
+                            cfg.cand_block_size,
+                        )?;
+                        pass.memory_barrier()?;
+                        d::topk_ratio(
+                            ctx,
+                            pass,
+                            &bs_c,
+                            &csel_c,
+                            &ccnt_c,
+                            cm,
+                            blk_cap,
+                            pos0 + c0,
+                            cfg.cand_topk_blocks,
+                            ratio,
+                            cfg.cand_block_size,
+                        )?;
+                        pass.memory_barrier()?;
+                    } else if cand_active && use_cand {
+                        let csel_c = run
+                            .packed(&sc.cand_sel, cfg.cand_topk_blocks)?
+                            .view(c0 * cfg.cand_topk_blocks, &[cm * cfg.cand_topk_blocks])?;
+                        let ccnt_c = run.packed(&sc.cand_count, 1)?.view(c0, &[cm])?;
+                        d::cand_mask(
+                            ctx,
+                            pass,
+                            &sc_c,
+                            &csel_c,
+                            &ccnt_c,
+                            cm,
+                            st.score_cap,
+                            cfg.cand_topk_blocks,
+                            pos0 + c0,
+                            ratio,
+                            cfg.cand_block_size,
+                        )?;
+                        pass.memory_barrier()?;
+                    }
+
+                    d::topk_ratio(
+                        ctx,
+                        pass,
+                        &sc_c,
+                        &sel_c,
+                        &cnt_c,
+                        cm,
+                        st.score_cap,
+                        pos0 + c0,
+                        TOP_K,
+                        ratio,
+                        1,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+            }
+        }
+
+        // Level 5: Sink attention (Q RoPE only, no per-head Q RMSNorm).
+        let matrix =
+            m > exact && cfg.n_head.is_multiple_of(16) && l.out_a.mlx.is_none();
+        for erun in &layout.runs {
+            let run = erun.to_rows_run();
+            let st = run.state;
+            let ls = &st.layers[il];
+            let pos0 = st.pos;
+            let rm = run.len;
+            let sel;
+            let count;
+            let rows = if let Some(ks) = cfg.kv_source(il) {
+                let comp_cache = &st.layers[ks].comp.as_ref().expect("v41 comp cache").cache;
+                if run_selected(erun) {
+                    sel = run.packed(&sc.isel, TOP_K)?;
+                    count = run.packed(&sc.icount, 1)?;
+                    CompRows::Selected {
+                        cache: comp_cache,
+                        sel: &sel,
+                        count: &count,
+                        k: TOP_K,
+                    }
+                } else {
+                    CompRows::All { cache: comp_cache, ratio }
+                }
+            } else {
+                CompRows::None
+            };
+            let table = if yarn { &st.rope_yarn } else { &st.rope_plain };
+            let fuse = d::PromptFuse { table, t0: pos0, eps: cfg.rms_eps };
+            let out = if matrix { &sc.headsb } else { &sc.heads };
+            d::attend_fused_with_qnorm(
+                ctx,
+                pass,
+                run.packed(&sc.q, cfg.q_dim())?.as_ref(),
+                run.packed(b.kv_run, cfg.head_dim)?.as_ref(),
+                &ls.ring,
+                rows,
+                &l.sinks,
+                run.packed(out, cfg.q_dim())?.as_ref(),
+                rm,
+                cfg.n_head,
+                pos0,
+                fuse,
+                matrix,
+                false,
+            )?;
+        }
+        pass.memory_barrier()?;
+
+        if !defer {
+            for erun in &layout.runs {
+                let run = erun.to_rows_run();
+                d::ring_store(
+                    ctx,
+                    pass,
+                    run.packed(b.kv_run, cfg.head_dim)?.as_ref(),
+                    &run.state.layers[il].ring,
+                    run.state.pos,
+                    run.len,
+                )?;
+            }
+        }
+        self.grouped_out(ctx, pass, sc, l, m, matrix)
     }
 
     /// MLA attention sublayer from `sc.xn` to `sc.attn_out`.
@@ -4032,16 +4899,42 @@ impl Ds4GraphExec {
         ensure!(rows <= exact, "logits of {rows} rows exceeds {exact}");
         let target = out_logits.context("missing output logits buffer")?;
         let h = sc.h.view(first * cfg.hc_dim(), &[rows * cfg.hc_dim()])?;
+        if cfg.is_v41() {
+            let pre = sc.pre_prev.view(first * cfg.n_hc, &[rows * cfg.n_hc])?;
+            d::hc41_split_collapse_norm(
+                ctx,
+                pass,
+                &sc.hc_mix,
+                &self.output_norm,
+                &self.output_norm,
+                &h,
+                &pre,
+                &self.output_norm,
+                &sc.split,
+                &sc.hidden_norm,
+                rows,
+                cfg.hidden,
+                cfg.sinkhorn_iters,
+                cfg.hc_eps,
+                cfg.rms_eps,
+                true,
+                false,
+            )?;
+            pass.memory_barrier()?;
+            self.proj(ctx, pass, &[(&self.output, target)], &sc.hidden_norm, rows, exact)?;
+            return pass.memory_barrier();
+        }
+        let out_hc = self.out_hc.as_ref().context("missing output_hc")?;
         k::rmsnorm(ctx, pass, &h, None, &sc.flat, rows, cfg.hc_dim(), cfg.rms_eps)?;
         pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&self.out_hc.fn_w, &sc.opre)], &sc.flat, rows, exact)?;
+        self.proj(ctx, pass, &[(&out_hc.fn_w, &sc.opre)], &sc.flat, rows, exact)?;
         pass.memory_barrier()?;
         d::out_collapse(
             ctx,
             pass,
             &sc.opre,
-            &self.out_hc.scale,
-            &self.out_hc.base,
+            &out_hc.scale,
+            &out_hc.base,
             &h,
             &sc.hidden,
             rows,
@@ -4078,9 +4971,10 @@ impl CompState {
         dim: usize,
         ratio: usize,
         capacity: usize,
+        with_ring: bool,
     ) -> Result<Self> {
         let lanes = if ratio == 4 { 2 } else { 1 };
-        let ring = [lanes * ratio, lanes * dim];
+        let ring = if with_ring { [lanes * ratio, lanes * dim] } else { [1, 1] };
         Ok(Self {
             cache: Tensor::zeros(ctx, &[(capacity / ratio + 1) * dim], DType::F16)?,
             ring_kv: Tensor::zeros(ctx, &ring, DType::F32)?,
@@ -4102,6 +4996,7 @@ struct LayerState {
 pub(crate) struct Ds4GraphSnapshot {
     pos: usize,
     tensors: Vec<Tensor>,
+    engram_hist: Vec<u32>,
 }
 
 impl Ds4GraphSnapshot {
@@ -4117,7 +5012,7 @@ impl Ds4GraphSnapshot {
 
     /// Disk serialization segment layout matching [`Ds4GraphState::live_layout`].
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
-        Ok(ring_layout(self.pos, &self.tensors))
+        Ok(ring_layout(self.pos, &self.tensors, &self.engram_hist))
     }
 }
 
@@ -4129,9 +5024,11 @@ pub(crate) struct Ds4GraphState {
     max_capacity: usize,
     layers: Vec<LayerState>,
     scores: Tensor,
+    bscores: Option<Tensor>,
     score_cap: usize,
     rope_plain: Tensor,
     rope_yarn: Tensor,
+    engram_hist: Vec<u32>,
     ds: Option<GraphDsState>,
     spec: Option<(usize, usize, Vec<u32>)>,
     spec_k: usize,
@@ -4149,33 +5046,65 @@ impl Ds4GraphState {
             capacity <= max_capacity,
             "a session of {capacity} tokens exceeds max_capacity {max_capacity}"
         );
+        let is_v41 = cfg.is_v41();
         let layers = (0..cfg.n_layer)
             .map(|il| -> Result<LayerState> {
                 let r = cfg.ratio(il);
+                let (comp, index) = if is_v41 {
+                    let is_kv = cfg.is_kv_source(il);
+                    (
+                        is_kv
+                            .then(|| CompState::new(ctx, cfg.head_dim, r, capacity, r > 1))
+                            .transpose()?,
+                        is_kv
+                            .then(|| CompState::new(ctx, cfg.indexer_dim, r, capacity, false))
+                            .transpose()?,
+                    )
+                } else {
+                    (
+                        (r != 0)
+                            .then(|| CompState::new(ctx, cfg.head_dim, r, capacity, true))
+                            .transpose()?,
+                        cfg.has_indexer(il)
+                            .then(|| {
+                                CompState::new(ctx, cfg.indexer_dim, r, capacity, true)
+                            })
+                            .transpose()?,
+                    )
+                };
                 Ok(LayerState {
                     ring: Tensor::zeros(ctx, &[d::WINDOW, d::KV_DIM], DType::F16)?,
-                    comp: (r != 0)
-                        .then(|| CompState::new(ctx, cfg.head_dim, r, capacity))
-                        .transpose()?,
-                    index: cfg
-                        .has_indexer(il)
-                        .then(|| CompState::new(ctx, cfg.indexer_dim, r, capacity))
-                        .transpose()?,
+                    comp,
+                    index,
                 })
             })
             .collect::<Result<_>>()?;
-        let score_cap = capacity / 4 + 1;
+        let (score_cap, score_rows) = if is_v41 {
+            (capacity + 1, V41_SCORE_CHUNK)
+        } else {
+            (capacity / 4 + 1, PREFILL_CHUNK)
+        };
+        let bscores = if is_v41 && cfg.cand_source_layer.is_some() && cfg.cand_block_size > 0 {
+            let blk_cap = score_cap.div_ceil(cfg.cand_block_size);
+            Some(Tensor::zeros(ctx, &[V41_SCORE_CHUNK * blk_cap], DType::F32)?)
+        } else {
+            None
+        };
         let (rope_plain, rope_yarn) = rope_tables(ctx, cfg, capacity)?;
+        let hist_len =
+            cfg.engram.as_ref().map_or(0, |e| e.ngram_size.saturating_sub(1));
         Ok(Self {
             cfg: cfg.clone(),
             pos: 0,
             capacity,
             max_capacity,
             layers,
-            scores: Tensor::zeros(ctx, &[PREFILL_CHUNK * score_cap], DType::F32)?,
+            scores: Tensor::zeros(ctx, &[score_rows * score_cap], DType::F32)?,
+            bscores,
             score_cap,
             rope_plain,
             rope_yarn,
+            engram_hist: vec![0; hist_len],
             ds: None,
             spec: None,
             spec_k: 0,
@@ -4184,17 +5113,25 @@ impl Ds4GraphState {
     }
 
     fn rings(&self) -> Vec<&Tensor> {
-        self.layers
-            .iter()
-            .flat_map(|l| {
-                std::iter::once(&l.ring).chain(
-                    l.comp
-                        .iter()
-                        .chain(l.index.iter())
-                        .flat_map(|c| [&c.ring_kv, &c.ring_sc]),
-                )
-            })
-            .collect()
+        let mut out = Vec::new();
+        for (il, l) in self.layers.iter().enumerate() {
+            out.push(&l.ring);
+            if self.cfg.is_v41() {
+                if self.cfg.is_kv_source(il)
+                    && self.cfg.ratio(il) > 1
+                    && let Some(c) = &l.comp
+                {
+                    out.push(&c.ring_kv);
+                    out.push(&c.ring_sc);
+                }
+            } else {
+                for c in l.comp.iter().chain(l.index.iter()) {
+                    out.push(&c.ring_kv);
+                    out.push(&c.ring_sc);
+                }
+            }
+        }
+        out
     }
 
     fn caches_mut(&mut self) -> Vec<(&mut CompState, usize, usize)> {
@@ -4238,6 +5175,7 @@ impl Ds4GraphState {
     /// Resets the state to position 0.
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pos = 0;
+        self.engram_hist.fill(0);
         self.spec = None;
         self.sched = DsparkSchedule::default();
         if let Some(ds) = self.ds.as_mut() {
@@ -4293,9 +5231,21 @@ impl Ds4GraphState {
             host_copy(&c.cache, &grown, (pos / r) * dim * 2);
             c.cache = grown;
         }
-        self.score_cap = capacity / 4 + 1;
-        self.scores =
-            Tensor::zeros(ctx, &[PREFILL_CHUNK * self.score_cap], DType::F32)?;
+        let (score_cap, score_rows) = if self.cfg.is_v41() {
+            (capacity + 1, V41_SCORE_CHUNK)
+        } else {
+            (capacity / 4 + 1, PREFILL_CHUNK)
+        };
+        self.score_cap = score_cap;
+        self.scores = Tensor::zeros(ctx, &[score_rows * self.score_cap], DType::F32)?;
+        if self.cfg.is_v41()
+            && self.cfg.cand_source_layer.is_some()
+            && self.cfg.cand_block_size > 0
+        {
+            let blk_cap = self.score_cap.div_ceil(self.cfg.cand_block_size);
+            self.bscores =
+                Some(Tensor::zeros(ctx, &[V41_SCORE_CHUNK * blk_cap], DType::F32)?);
+        }
         let (plain, yarn) = rope_tables(ctx, &self.cfg, capacity)?;
         self.rope_plain = plain;
         self.rope_yarn = yarn;
@@ -4321,6 +5271,7 @@ impl Ds4GraphState {
             })
             .sum::<usize>()
             + self.scores.byte_len()
+            + self.bscores.as_ref().map_or(0, Tensor::byte_len)
             + self.rope_plain.byte_len()
             + self.rope_yarn.byte_len()
             + self.ds.as_ref().map_or(0, GraphDsState::bytes)
@@ -4333,7 +5284,11 @@ impl Ds4GraphState {
             .into_iter()
             .map(|t| clone_tensor(ctx, t))
             .collect::<Result<_>>()?;
-        Ok(Ds4GraphSnapshot { pos: self.pos, tensors })
+        Ok(Ds4GraphSnapshot {
+            pos: self.pos,
+            tensors,
+            engram_hist: self.engram_hist.clone(),
+        })
     }
 
     /// Restores all raw and compressor rings and position from `snapshot`.
@@ -4365,6 +5320,13 @@ impl Ds4GraphState {
             host_copy(src, dst, src.byte_len());
         }
         self.pos = snapshot.pos;
+        ensure!(
+            snapshot.engram_hist.len() == self.engram_hist.len(),
+            "snapshot engram_hist len {} != state {}",
+            snapshot.engram_hist.len(),
+            self.engram_hist.len()
+        );
+        self.engram_hist.copy_from_slice(&snapshot.engram_hist);
         self.spec = None;
         if let Some(ds) = self.ds.as_mut() {
             ds.invalidate();
@@ -4374,7 +5336,7 @@ impl Ds4GraphState {
 
     /// Disk serialization layout of the live raw and compressor rings.
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
-        Ok(ring_layout(self.pos, self.rings()))
+        Ok(ring_layout(self.pos, self.rings(), &self.engram_hist))
     }
 
     /// Visits append-only compressed cache rows for disk session tier
@@ -4524,6 +5486,17 @@ pub(crate) struct Ds4GraphScratch {
     lowb: Tensor,
     fmidb: Tensor,
     xh: Tensor,
+    // DeepSeek-V4.1 scratch (1-element dummies for V4).
+    pre_prev: Tensor,
+    hc_mix: Tensor,
+    comp_latent: Tensor,
+    ik_buf: Tensor,
+    engram_raw: Vec<Tensor>,
+    engram_rows: Tensor,
+    engram_rows_b: Tensor,
+    engram_kv: Tensor,
+    cand_sel: Tensor,
+    cand_count: Tensor,
 }
 
 impl Ds4GraphScratch {
@@ -4538,6 +5511,7 @@ impl Ds4GraphScratch {
             exec.verify_max_rows,
             exec.max_batch_rows(),
             exec.dspark.is_some(),
+            exec.engram.as_ref(),
         )?;
         if let Some(ds) = &exec.dspark {
             sc.ds = Some(ds.new_scratch(ctx, &exec.cfg)?);
@@ -4552,12 +5526,14 @@ impl Ds4GraphScratch {
         verify_rows: usize,
         max_batch: usize,
         with_draft_dists: bool,
+        engram: Option<&EngramTable>,
     ) -> Result<(Self, UnifiedScratch)> {
         ensure!(
             (EXACT_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
             "verify scratch of {verify_rows} rows out of {EXACT_ROWS}..={WIDE_VERIFY_ROWS}"
         );
-        let m = PREFILL_CHUNK;
+        let is_v41 = cfg.is_v41();
+        let m = if is_v41 { V41_PREFILL_CHUNK } else { PREFILL_CHUNK };
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
         let u = |n: usize| Tensor::zeros(ctx, &[n], DType::U32);
         let b = |n: usize| Tensor::zeros(ctx, &[n], DType::BF16);
@@ -4578,11 +5554,32 @@ impl Ds4GraphScratch {
             batch_draws,
             sampler,
         );
+        let (engram_raw, engram_rows, engram_rows_b, engram_kv) =
+            if let (Some(eg_cfg), Some(eg_tbl)) = (&cfg.engram, engram) {
+                let raw_bytes = m * eg_cfg.n_cols() * eg_tbl.row_bytes();
+                let raw_bufs = (0..eg_cfg.layers.len())
+                    .map(|_| Tensor::zeros(ctx, &[raw_bytes], DType::I8))
+                    .collect::<Result<Vec<_>>>()?;
+                let rw = eg_cfg.row_width();
+                (
+                    raw_bufs,
+                    f(m * rw)?,
+                    b(m * rw)?,
+                    f(m * (cfg.n_hc + 1) * cfg.hidden)?,
+                )
+            } else {
+                (Vec::new(), f(1)?, b(1)?, f(1)?)
+            };
+        let cand_k = cfg.cand_topk_blocks.max(1);
         let scratch = Self {
             verify_rows,
             h: f(m * cfg.hc_dim())?,
-            flat: f(verify_rows * cfg.hc_dim())?,
-            hc_partial: f(m * k::hc_mix_groups(cfg.hidden) * 25)?,
+            flat: f(if is_v41 { V41_SCORE_CHUNK } else { verify_rows } * cfg.hc_dim())?,
+            hc_partial: f(if is_v41 {
+                verify_rows * d::HC41_PRE_MIX_SPLITS * 25
+            } else {
+                m * k::hc_mix_groups(cfg.hidden) * 25
+            })?,
             split: f(m * cfg.hc_mix())?,
             xn: f(m * cfg.hidden)?,
             attn_out: f(m * cfg.hidden)?,
@@ -4593,10 +5590,10 @@ impl Ds4GraphScratch {
             kv_run: Tensor::zeros(ctx, &[m * hd], DType::F16)?,
             heads: f(m * cfg.q_dim())?,
             low: f(m * cfg.o_groups * cfg.o_lora)?,
-            ckv: f(m * 2 * hd)?,
-            csc: f(m * 2 * hd)?,
-            ikv: f(m * 2 * cfg.indexer_dim)?,
-            isc: f(m * 2 * cfg.indexer_dim)?,
+            ckv: f(m * if is_v41 { hd } else { 2 * hd })?,
+            csc: f(m * if is_v41 { hd } else { 2 * hd })?,
+            ikv: f(if is_v41 { 1 } else { m * 2 * cfg.indexer_dim })?,
+            isc: f(if is_v41 { 1 } else { m * 2 * cfg.indexer_dim })?,
             iq: f(m * cfg.indexer_heads * cfg.indexer_dim)?,
             iw: f(m * cfg.indexer_heads)?,
             isel: u(m * TOP_K)?,
@@ -4614,7 +5611,7 @@ impl Ds4GraphScratch {
                 (cfg.n_expert_used, cfg.n_expert, cfg.ff_expert, cfg.hidden),
                 separate,
             )?,
-            opre: f(m * cfg.n_hc)?,
+            opre: f(if is_v41 { 1 } else { m * cfg.n_hc })?,
             hidden: f(m * cfg.hidden)?,
             hidden_norm: f(m * cfg.hidden)?,
             spec_tokens: u(verify_rows)?,
@@ -4632,6 +5629,16 @@ impl Ds4GraphScratch {
             lowb: b(m * cfg.o_groups * cfg.o_lora)?,
             fmidb: b(m * cfg.ff_expert)?,
             xh: Tensor::zeros(ctx, &[verify_rows * cfg.hidden], DType::F16)?,
+            pre_prev: f(if is_v41 { m * cfg.n_hc } else { 1 })?,
+            hc_mix: f(if is_v41 { m * cfg.hc_mix() } else { 1 })?,
+            comp_latent: f(if is_v41 { m * hd } else { 1 })?,
+            ik_buf: f(if is_v41 { m * cfg.indexer_dim } else { 1 })?,
+            engram_raw,
+            engram_rows,
+            engram_rows_b,
+            engram_kv,
+            cand_sel: u(if is_v41 { m * cand_k } else { 1 })?,
+            cand_count: u(if is_v41 { m } else { 1 })?,
         };
         Ok((scratch, core))
     }
@@ -4721,3 +5728,7 @@ impl rows::BatchScratch for Ds4GraphBatchScratch {
         rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/graph_ir/deepseek4_exec.rs"]
+mod tests;

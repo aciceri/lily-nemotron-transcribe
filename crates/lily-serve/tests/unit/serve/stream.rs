@@ -516,6 +516,59 @@ fn dsml_block_of_two_invokes_becomes_two_calls() {
     assert_eq!(p.tool_calls_emitted(), 2);
 }
 
+/// DeepSeek V4.1's spaced DSML block: `<｜DSML｜ calls>` split across tokens,
+/// multiple invokes including a zero-parameter call.
+#[test]
+fn dsml_v41_spaced_calls_block_parses_multiple_invokes() {
+    const DS41: &[&str] = &[
+        "Checking.",
+        "\n\n<｜DSML｜ ",
+        "calls>\n<｜DSML｜ invoke name=\"f\">\n",
+        "<｜DSML｜ parameter name=\"x\" string=\"false\">3</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"g\">\n",
+        "<｜DSML｜ parameter name=\"s\" string=\"true\">pwd</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"noop\">\n</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>",
+    ];
+    let tools = ToolSchema::from_request(&[
+        serde_json::json!({"type": "function", "function": {
+        "name": "f", "parameters": {"properties": {"x": {"type": "integer"}}}}}),
+        serde_json::json!({"type": "function", "function": {
+        "name": "g", "parameters": {"properties": {"s": {"type": "string"}}}}}),
+        serde_json::json!({"type": "function", "function": {
+        "name": "noop", "parameters": {"properties": {}}}}),
+    ])
+    .unwrap();
+    let mut p = OutputParser::new(
+        detok(DS41),
+        ParserConfig {
+            thinking_open: false,
+            tools: Some(tools),
+            stop_strings: vec![],
+            raw: false,
+            tool_call_ends_thinking: false,
+        },
+    )
+    .with_tool_grammar(ToolGrammar::DsmlV41);
+    let events = run(&mut p, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let (_, content, calls) = text_of(&events);
+    assert_eq!(content, "Checking.");
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        (calls[0].name.as_str(), calls[0].arguments.as_str()),
+        ("f", r#"{"x":3}"#)
+    );
+    assert_eq!(
+        (calls[1].name.as_str(), calls[1].arguments.as_str()),
+        ("g", r#"{"s":"pwd"}"#)
+    );
+    assert_eq!(
+        (calls[2].name.as_str(), calls[2].arguments.as_str()),
+        ("noop", "{}")
+    );
+    assert_eq!(p.tool_calls_emitted(), 3);
+}
+
 const GEMMA: &[&str] = &[
     "<|channel>",
     "thought",

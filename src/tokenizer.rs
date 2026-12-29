@@ -37,6 +37,9 @@ pub enum ToolGrammar {
     Glm,
     /// DeepSeek V4's DSML: a `<｜DSML｜tool_calls>` block of `invoke`s.
     Dsml,
+    /// DeepSeek V4.1's spaced DSML: a `<｜DSML｜ calls>` block of
+    /// `<｜DSML｜ invoke>`s.
+    DsmlV41,
     /// Gemma 4's `call:name{key:value,...}` between `<|tool_call>` and
     /// `<tool_call|>`, strings quoted by `<|"|>`,
     /// its reasoning in `<|channel>thought\n...<channel|>`.
@@ -56,6 +59,7 @@ impl ToolGrammar {
             Self::Qwen | Self::Glm => ("<tool_call>", "</tool_call>"),
             Self::Glimmer => ("<atem:function_calls>", "</atem:function_calls>"),
             Self::Dsml => ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
+            Self::DsmlV41 => ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
             Self::Gemma => ("<|tool_call>", "<tool_call|>"),
             Self::Mistral5 => ("[TOOL_CALLS]", "</s>"),
             Self::Inkling2 => ("<|message_model|><|content_xml|>", "<|end_message|>"),
@@ -304,7 +308,12 @@ impl Tokenizer {
                 t.legacy_nothink_rewrite = false;
                 t.tool_grammar = ToolGrammar::Glm;
             }
-            Some(crate::deepseek4::config::ARCH | "deepseek_v4") => {
+            Some(
+                arch @ (crate::deepseek4::config::ARCH
+                | crate::deepseek4::config::ARCH_V41
+                | "deepseek_v4"
+                | "deepseek_v41"),
+            ) => {
                 if let Some(id) = t.inner.token_to_id("<｜User｜>") {
                     t.add_stop_tokens(&[id]);
                 }
@@ -314,7 +323,14 @@ impl Tokenizer {
                     t.bos_token = Some("<｜begin▁of▁sentence｜>".to_string());
                 }
                 t.legacy_nothink_rewrite = false;
-                t.tool_grammar = ToolGrammar::Dsml;
+                t.tool_grammar = if matches!(
+                    arch,
+                    crate::deepseek4::config::ARCH_V41 | "deepseek_v41"
+                ) {
+                    ToolGrammar::DsmlV41
+                } else {
+                    ToolGrammar::Dsml
+                };
             }
             _ => {}
         }
@@ -404,7 +420,8 @@ impl Tokenizer {
             t.tool_grammar = ToolGrammar::Inkling2;
             return Ok(t);
         }
-        let deepseek = g.architecture()? == crate::deepseek4::config::ARCH;
+        let is_v41 = g.architecture()? == crate::deepseek4::config::ARCH_V41;
+        let deepseek = is_v41 || g.architecture()? == crate::deepseek4::config::ARCH;
         let json = if deepseek {
             crate::deepseek4::tokenizer::tokenizer_json(&g)?
         } else {
@@ -421,7 +438,11 @@ impl Tokenizer {
         let mut t = Self::new(inner, &serde_json::Value::Null, template)?;
         if deepseek {
             t.add_stop_tokens(&crate::deepseek4::tokenizer::stop_ids(&g)?);
-            t.tool_grammar = ToolGrammar::Dsml;
+            t.tool_grammar = if is_v41 {
+                ToolGrammar::DsmlV41
+            } else {
+                ToolGrammar::Dsml
+            };
         } else {
             t.add_stop_tokens(&crate::glm53::tokenizer::stop_ids(&g)?);
             t.tool_grammar = ToolGrammar::Glm;
@@ -767,6 +788,9 @@ impl Tokenizer {
     pub fn template_effort(&self, value: &str) -> Option<&'static str> {
         if self.tool_grammar == ToolGrammar::Glimmer && value == "high" {
             return Some("high");
+        }
+        if self.tool_grammar == ToolGrammar::DsmlV41 && value == "max" {
+            return Some("max");
         }
         if self.effort_has_high {
             match value {

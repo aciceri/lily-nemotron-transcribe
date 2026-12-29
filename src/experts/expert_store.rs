@@ -1184,6 +1184,7 @@ impl GgufBucketSpec {
 
 #[derive(Clone, Copy, Debug)]
 struct GgufTensorLoc {
+    shard: usize,
     start: u64,
     per_expert: usize,
 }
@@ -1191,8 +1192,8 @@ struct GgufTensorLoc {
 /// Serves individual expert slices of a GGUF checkpoint's trunk MoE layers on
 /// demand using positioned reads (`pread`) straight into GPU slab memory.
 pub struct GgufExpertStore {
-    path: PathBuf,
-    file: File,
+    paths: Vec<PathBuf>,
+    files: Vec<File>,
     /// `[layer][region]` in [`GGUF_REGION_NAMES`] order.
     tensors: Vec<[GgufTensorLoc; GGUF_REGIONS]>,
     buckets: Vec<GgufBucketSpec>,
@@ -1206,7 +1207,15 @@ pub struct GgufExpertStore {
 }
 
 impl GgufExpertStore {
-    /// Opens `g`'s file for positioned reads of every trunk layer's routed
+    fn open_shard_files(g: &Gguf) -> Result<(Vec<PathBuf>, Vec<File>)> {
+        let mut files = Vec::with_capacity(g.shard_paths.len());
+        for p in &g.shard_paths {
+            files.push(File::open(p).with_context(|| format!("opening {}", p.display()))?);
+        }
+        Ok((g.shard_paths.clone(), files))
+    }
+
+    /// Opens `g`'s file(s) for positioned reads of every trunk layer's routed
     /// expert tensors (MTP's `blk.{num_hidden_layers}.*` stays resident).
     pub fn open_split_gate_up(
         g: &Gguf,
@@ -1216,8 +1225,7 @@ impl GgufExpertStore {
         h: usize,
     ) -> Result<Self> {
         ensure!(layers > 0 && e > 0, "GGUF expert store needs layers and experts");
-        let file = File::open(&g.path)
-            .with_context(|| format!("opening {}", g.path.display()))?;
+        let (paths, files) = Self::open_shard_files(g)?;
         let mut tensors = Vec::with_capacity(layers);
         let mut buckets: Vec<GgufBucketSpec> = Vec::new();
         let mut layer_bucket = Vec::with_capacity(layers);
@@ -1251,9 +1259,9 @@ impl GgufExpertStore {
                 "layer {layer}: expert tensor byte size mismatch"
             );
             tensors.push([
-                GgufTensorLoc { start: gate.offset, per_expert: gate_pe },
-                GgufTensorLoc { start: up.offset, per_expert: up_pe },
-                GgufTensorLoc { start: down.offset, per_expert: down_pe },
+                GgufTensorLoc { shard: gate.shard, start: gate.offset, per_expert: gate_pe },
+                GgufTensorLoc { shard: up.shard, start: up.offset, per_expert: up_pe },
+                GgufTensorLoc { shard: down.shard, start: down.offset, per_expert: down_pe },
             ]);
             let b = match buckets.iter().position(|spec| {
                 spec.gate_ty == gate.ty
@@ -1283,8 +1291,8 @@ impl GgufExpertStore {
         }
 
         Ok(Self {
-            path: g.path.clone(),
-            file,
+            paths,
+            files,
             tensors,
             buckets,
             layer_bucket,
@@ -1296,7 +1304,7 @@ impl GgufExpertStore {
         })
     }
 
-    /// Opens `g`'s file for positioned reads of every MoE layer's fused
+    /// Opens `g`'s file(s) for positioned reads of every MoE layer's fused
     /// `blk.{L}.ffn_gate_up_exps.weight` (region 0) and
     /// `blk.{L}.ffn_down_exps.weight` (region 2), leaving region 1 empty
     /// (`region_lens[1] == 0`). Used by 2-tensor GGUF MoEs such as Gemma 4
@@ -1312,8 +1320,7 @@ impl GgufExpertStore {
             layers > 0 && experts > 0,
             "GGUF expert store needs layers and experts"
         );
-        let file = File::open(&g.path)
-            .with_context(|| format!("opening {}", g.path.display()))?;
+        let (paths, files) = Self::open_shard_files(g)?;
         let mut tensors = Vec::with_capacity(layers);
         let mut buckets: Vec<GgufBucketSpec> = Vec::new();
         let mut layer_bucket = Vec::with_capacity(layers);
@@ -1345,9 +1352,9 @@ impl GgufExpertStore {
                 "layer {layer}: fused expert tensor byte size mismatch"
             );
             tensors.push([
-                GgufTensorLoc { start: gate_up.offset, per_expert: gate_up_pe },
-                GgufTensorLoc { start: 0, per_expert: 0 },
-                GgufTensorLoc { start: down.offset, per_expert: down_pe },
+                GgufTensorLoc { shard: gate_up.shard, start: gate_up.offset, per_expert: gate_up_pe },
+                GgufTensorLoc { shard: 0, start: 0, per_expert: 0 },
+                GgufTensorLoc { shard: down.shard, start: down.offset, per_expert: down_pe },
             ]);
             let b = match buckets.iter().position(|spec| {
                 spec.gate_ty == gate_up.ty
@@ -1377,8 +1384,8 @@ impl GgufExpertStore {
         }
 
         Ok(Self {
-            path: g.path.clone(),
-            file,
+            paths,
+            files,
             tensors,
             buckets,
             layer_bucket,
@@ -1483,14 +1490,16 @@ impl GgufExpertStore {
     pub fn set_nocache(&self, on: bool) -> Result<()> {
         use std::os::fd::AsRawFd as _;
         let advice = if on { libc::POSIX_FADV_RANDOM } else { libc::POSIX_FADV_NORMAL };
-        // SAFETY: advice on a descriptor the store owns.
-        let rc = unsafe { libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, advice) };
-        ensure!(
-            rc == 0,
-            "posix_fadvise on {}: {}",
-            self.path.display(),
-            std::io::Error::from_raw_os_error(rc)
-        );
+        for (file, path) in self.files.iter().zip(&self.paths) {
+            // SAFETY: advice on a descriptor the store owns.
+            let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, advice) };
+            ensure!(
+                rc == 0,
+                "posix_fadvise on {}: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(rc)
+            );
+        }
         self.nocache.store(on, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -1523,11 +1532,13 @@ impl GgufExpertStore {
             loc.per_expert
         );
         let offset = loc.start + (expert * loc.per_expert) as u64;
-        self.file.read_exact_at(dst, offset).with_context(|| {
+        let file = &self.files[loc.shard];
+        let path = &self.paths[loc.shard];
+        file.read_exact_at(dst, offset).with_context(|| {
             format!(
                 "reading layer {layer} expert {expert} {} from {}",
                 GGUF_REGION_NAMES[r],
-                self.path.display()
+                path.display()
             )
         })?;
         #[cfg(target_os = "linux")]
@@ -1536,7 +1547,7 @@ impl GgufExpertStore {
             // SAFETY: advice on a descriptor the store owns.
             unsafe {
                 libc::posix_fadvise(
-                    self.file.as_raw_fd(),
+                    file.as_raw_fd(),
                     offset as libc::off_t,
                     loc.per_expert as libc::off_t,
                     libc::POSIX_FADV_DONTNEED,
