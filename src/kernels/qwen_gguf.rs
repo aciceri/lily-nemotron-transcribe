@@ -3694,7 +3694,7 @@ fn verify_grouped_down_spec(ty: GgmlType) -> Option<(&'static str, usize)> {
         GgmlType::Iq2S => ("qg_g16_moe_down_grouped_iq2_s", 64),
         GgmlType::Iq3Xxs => ("qg_g16_moe_down_grouped_iq3_xxs", 64),
         GgmlType::Iq3S => ("qg_g16_moe_down_grouped_iq3_s", 64),
-        GgmlType::Iq4Xs => ("qg_g16_moe_down_grouped_iq4_xs", 16),
+        GgmlType::Iq4Xs => ("qg_g16_moe_down_grouped_iq4_xs", 64),
         GgmlType::Q4K => ("qg_g16_moe_down_grouped_q4_k", 16),
         GgmlType::Q5K => ("qg_g16_moe_down_grouped_q5_k", 16),
         GgmlType::Q8_0 => ("qg_g16_moe_down_grouped_q8_0_i8", 16),
