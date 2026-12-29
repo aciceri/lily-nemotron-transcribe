@@ -1158,6 +1158,9 @@ fn direct_lane_orders_host_writes_inside_a_command_buffer() {
             for r in 0..ROUNDS as u32 {
                 let seq = first + u64::from(r);
                 while !host.take(seq, &mut ids, 5) {
+                    if host.gave_up() {
+                        return;
+                    }
                     assert!(began.elapsed().as_secs() < 5, "request {seq} not posted");
                     std::hint::spin_loop();
                 }
@@ -1171,8 +1174,10 @@ fn direct_lane_orders_host_writes_inside_a_command_buffer() {
                 host.signal(seq);
             }
         });
-        pass.commit_wait().expect("pass");
-        served.join().expect("host");
+        let pass_res = pass.commit_wait();
+        let host_res = served.join();
+        pass_res.expect("pass");
+        host_res.expect("host");
         assert!(!lane.host().gave_up(), "the pass gave up waiting");
         for (r, row) in out.to_u32().expect("out").chunks(N).enumerate() {
             let want = first as u32 + r as u32;

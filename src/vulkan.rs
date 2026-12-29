@@ -578,6 +578,8 @@ struct Dev {
     layout: vk::PipelineLayout,
     /// Signalled to `n` by the `n`th command buffer submitted.
     completed: vk::Semaphore,
+    /// For [`ComputePass::publish`]. Nobody waits for it or resets it.
+    published: vk::Event,
     memory_type: u32,
     /// The heap `memory_type` belongs to.
     heap_index: u32,
@@ -751,6 +753,7 @@ impl Drop for Dev {
                 self.device.free_memory(self.iq_luts.memory, None);
             }
             self.device.destroy_semaphore(self.completed, None);
+            self.device.destroy_event(self.published, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -1092,6 +1095,9 @@ impl Dev {
                 None,
             )?;
 
+            let published =
+                device.create_event(&vk::EventCreateInfo::default(), None)?;
+
             let memory = instance.get_physical_device_memory_properties(physical);
             let wanted = vk::MemoryPropertyFlags::DEVICE_LOCAL
                 | vk::MemoryPropertyFlags::HOST_VISIBLE
@@ -1261,6 +1267,7 @@ impl Dev {
                 Ok(luts) => luts,
                 Err(e) => {
                     device.destroy_semaphore(completed, None);
+                    device.destroy_event(published, None);
                     device.destroy_pipeline_layout(layout, None);
                     device.destroy_device(None);
                     instance.destroy_instance(None);
@@ -1277,6 +1284,7 @@ impl Dev {
                 queue_family,
                 layout,
                 completed,
+                published,
                 memory_type,
                 heap_index: heap,
                 heap_bytes,
@@ -5084,29 +5092,24 @@ impl<'a> ComputePass<'a> {
         Ok(())
     }
 
-    /// Makes all prior dispatches' writes visible to the host while the
-    /// command buffer still runs.
-    pub fn host_read_barrier(&self) -> Result<()> {
-        let open = self.open.borrow();
-        if let Some(seg) = open.as_ref() {
-            let barriers = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            // SAFETY: the command buffer is recording.
-            unsafe {
-                self.ctx.dev.device.cmd_pipeline_barrier(
-                    seg.cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST
-                        | vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &barriers,
-                    &[],
-                    &[],
-                )
-            };
-        }
-        Ok(())
+    /// Shows the host what the dispatches so far have stored, while the pass
+    /// goes on. A plain memory barrier to `HOST_READ` is not enough on Borealis
+    /// (G16G), where the host otherwise sees the stores only when the command
+    /// buffer ends. Setting an event flushes the caches at once.
+    pub fn publish(&self) -> Result<()> {
+        let event = self.ctx.dev.published;
+        self.with_cmd(|device, seg, _| {
+            let barriers = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            let info = vk::DependencyInfo::default().memory_barriers(&barriers);
+            // SAFETY: the command buffer is recording, and the event lives as
+            // long as the device.
+            unsafe { device.cmd_set_event2(seg.cmd, event, &info) };
+            Ok(())
+        })
     }
 
     /// Orders all prior dispatches' buffer writes before every subsequent
