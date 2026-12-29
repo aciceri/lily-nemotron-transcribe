@@ -31,6 +31,8 @@ scale:
   `hc_lowrank = 256`).
 - **MoE**: 256 routed experts, 8 active per token, `moe_intermediate_size = 512`,
   plus 1 gated shared expert (`shared_expert_intermediate_size = 512`).
+  Expert-pruned (REAP) GGUFs with 8 to 256 experts per layer load as well; the
+  8 active ones stay.
 - **Attention**: 16 query heads, 2 KV heads (`head_dim = 256`, 64 rotary dims),
   4-head sparse indexer (`head_dim = 128`, `top_k = 2048`, compress ratio 4).
 - **GDN**: 16 key heads (`head_dim = 128`), 32 value heads (`head_dim = 128`),
@@ -60,6 +62,10 @@ directory.
 
 `UD-IQ1_M` and `UD-IQ4_NL` share the exact same `IQ4_NL` file 2 (identical
 SHA-256), and `UD-Q6_K_XL` and `UD-Q8_K_XL` share the exact same `Q8_0` file 2.
+
+Attention, GDN, hyper-connection, shared-expert and LM-head projections load as
+`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_NL`, `IQ4_XS`, `F16`, `F32` or `BF16`; the
+token embedding takes the same types except `IQ4_XS`, `F16` and `F32`.
 
 ### Swapping the engram table
 

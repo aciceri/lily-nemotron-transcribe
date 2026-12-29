@@ -887,7 +887,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
             ]
         };
     }
-    const NAMES: [[&str; GEMV_MAX_ROWS]; 8] = [
+    const NAMES: [[&str; GEMV_MAX_ROWS]; 9] = [
         rows!("q8_0"),
         rows!("f16"),
         rows!("f32"),
@@ -896,6 +896,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         rows!("q5_k"),
         rows!("q6_k"),
         rows!("iq4_nl"),
+        rows!("iq4_xs"),
     ];
     ensure!((1..=GEMV_MAX_ROWS).contains(&m), "GEMV of {m} rows");
     let t = match ty {
@@ -907,6 +908,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         GgmlType::Q5K => 5,
         GgmlType::Q6K => 6,
         GgmlType::Iq4Nl => 7,
+        GgmlType::Iq4Xs => 8,
         other => anyhow::bail!("no Qwen GGUF GEMV over {other:?}"),
     };
     Ok(NAMES[t][m - 1])
@@ -1755,6 +1757,7 @@ pub fn dequant_bf16(
         GgmlType::Q5K => "qg_dequant_q5_k",
         GgmlType::Q6K => "qg_dequant_q6_k",
         GgmlType::Iq4Nl => "qg_dequant_iq4_nl",
+        GgmlType::Iq4Xs => "qg_dequant_iq4_xs",
         GgmlType::Q5_1 => "qg_dequant_q5_1",
         other => anyhow::bail!("no GGUF dequant of {other:?}"),
     };
@@ -4082,6 +4085,7 @@ fn sgemm_name(ty: GgmlType, small: bool) -> Option<&'static str> {
         (GgmlType::F16, false) => "qg_sgemm_f16",
         (GgmlType::F32, false) => "qg_sgemm_f32",
         (GgmlType::Iq4Nl, false) => "qg_sgemm_iq4_nl",
+        (GgmlType::Iq4Xs, false) => "qg_sgemm_iq4_xs",
         (GgmlType::Q4K, true) => "qg_sgemm_small_q4_k",
         (GgmlType::Q5K, true) => "qg_sgemm_small_q5_k",
         (GgmlType::Q6K, true) => "qg_sgemm_small_q6_k",
@@ -4090,6 +4094,7 @@ fn sgemm_name(ty: GgmlType, small: bool) -> Option<&'static str> {
         (GgmlType::F16, true) => "qg_sgemm_small_f16",
         (GgmlType::F32, true) => "qg_sgemm_small_f32",
         (GgmlType::Iq4Nl, true) => "qg_sgemm_small_iq4_nl",
+        (GgmlType::Iq4Xs, true) => "qg_sgemm_small_iq4_xs",
         _ => return None,
     })
 }

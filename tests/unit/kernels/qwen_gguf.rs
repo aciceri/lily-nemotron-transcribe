@@ -109,9 +109,14 @@ fn round_bf16(v: f32) -> f32 {
 fn gemv_sets_match_cpu_for_every_type_width_and_row_count() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(38);
-    for ty in
-        [GgmlType::Q8_0, GgmlType::F16, GgmlType::F32, GgmlType::Bf16, GgmlType::Q4K]
-    {
+    for ty in [
+        GgmlType::Q8_0,
+        GgmlType::F16,
+        GgmlType::F32,
+        GgmlType::Bf16,
+        GgmlType::Q4K,
+        GgmlType::Iq4Xs,
+    ] {
         // The model's widths: hidden 2560, hc up 320, shared down 640, GDN
         // out 6144, eh_proj halves 2560 of 5120.
         for (cols, rows) in
@@ -1120,6 +1125,11 @@ fn gemv_rows_equal_the_one_row_gemv() {
         (GgmlType::Q8_0, 6144, 64),
         (GgmlType::Bf16, 2560, 48),
         (GgmlType::F16, 320, 96),
+        // One block a row, a hidden-wide projection, and few long rows, whose
+        // threadgroup splits each row between its subgroups.
+        (GgmlType::Iq4Xs, 256, 96),
+        (GgmlType::Iq4Xs, 2048, 520),
+        (GgmlType::Iq4Xs, 8192, 37),
     ] {
         let raw = random_blocks(&mut rng, ty, n * k);
         let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
@@ -1496,9 +1506,10 @@ fn packed_down_rows_equal_one_row_calls_for_every_tail_and_type() {
     }
 }
 
-/// Every Qwen4-35B-A3B tier quant type across GEMV (`Q5_K`, `Q6_K`, `IQ4_NL`),
-/// dequant (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `Q5_1`), quantized embeddings
-/// (`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_NL`), MoE gate/up (all 13 types,
+/// Every Qwen4-35B-A3B tier quant type across GEMV (`Q5_K`, `Q6_K`, `IQ4_NL`,
+/// `IQ4_XS`), dequant (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `Q5_1`),
+/// quantized embeddings (`Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_NL`), MoE
+/// gate/up (all 13 types,
 /// both paired `K=512` and single `K=256`), and MoE down (all 13 types, both
 /// Qwen4 `F=512` `down2` packed and `F=256` generic, even & odd `used`,
 /// `m = 1..=4`) matches the CPU reference.
@@ -1508,7 +1519,7 @@ fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
     let mut rng = StdRng::seed_from_u64(4035);
 
     // 1. New GEMV types (m = 1, 2, 4).
-    for ty in [GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Nl] {
+    for ty in [GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Nl, GgmlType::Iq4Xs] {
         let (rows, cols) = (37usize, 256usize);
         let raw = random_blocks(&mut rng, ty, rows * cols);
         let cw = decode(ty, &raw);
@@ -1530,9 +1541,14 @@ fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
     }
 
     // 2. New dequant types (bit-exact BF16 round-trip against CPU dequantize).
-    for ty in
-        [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Nl, GgmlType::Q5_1]
-    {
+    for ty in [
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq4Xs,
+        GgmlType::Q5_1,
+    ] {
         let (rows, cols) = (7usize, 256usize);
         let raw = random_blocks(&mut rng, ty, rows * cols);
         let cw = decode(ty, &raw);
@@ -1910,6 +1926,10 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_gemv_q5_k_m1",
         "qg_gemv_q4_k_m1",
         "qg_gemv_iq4_nl_m1",
+        "qg_gemv_iq4_xs_m1",
+        "qg_gemv_iq4_xs_m2",
+        "qg_gemv_iq4_xs_m3",
+        "qg_gemv_iq4_xs_m4",
         "qg_gemv_bf16_m1",
         "qg_gemv_f16_m1",
         "qg_gemv_f32_m1",
@@ -1918,6 +1938,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_dequant_q5_k",
         "qg_dequant_q4_k",
         "qg_dequant_iq4_nl",
+        "qg_dequant_iq4_xs",
         "qg_dequant_q5_1",
         "qg_embed_bf16",
         "qg_embed_q4_k",
@@ -2036,6 +2057,8 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_sgemm_f16",
         "qg_sgemm_f32",
         "qg_sgemm_iq4_nl",
+        "qg_sgemm_iq4_xs",
+        "qg_sgemm_small_iq4_xs",
         "qg_sgemm_small_q4_k",
         "qg_sgemm_small_q5_k",
         "qg_sgemm_small_q6_k",
@@ -2249,6 +2272,7 @@ fn sgemm_part_matches_cpu_for_every_type_and_column_offset() {
         GgmlType::F16,
         GgmlType::F32,
         GgmlType::Iq4Nl,
+        GgmlType::Iq4Xs,
     ] {
         assert!(sgemm_supports_type(ty));
         let k = 256usize;
@@ -2298,6 +2322,40 @@ fn sgemm_part_matches_cpu_for_every_type_and_column_offset() {
                 );
                 assert_close(&got, &expect, 0.03 * out_rms as f32 + 1e-3, 1.5e-2);
             }
+        }
+    }
+}
+
+/// An IQ4_XS block may scale its weights past FP16 (a scale of 100 times a
+/// factor of 31 times a code of 127): both tiles then replay in FP32 and
+/// still give the CPU's sums, also next to blocks that stayed in range.
+#[test]
+fn sgemm_part_iq4_xs_scales_beyond_fp16_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7140);
+    let ty = GgmlType::Iq4Xs;
+    let k = 512usize;
+    for (m, n) in [(19usize, 43usize), (129, 1024)] {
+        let mut raw = random_blocks(&mut rng, ty, n * k);
+        for blk in raw.chunks_exact_mut(ty.block_bytes()).step_by(3) {
+            put_f16(blk, 0, 100.0);
+        }
+        let dec = decode(ty, &raw);
+        assert!(dec.iter().any(|w| w.abs() > 65_504.0), "no weight past FP16");
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        let (x, tx) = bf16_input(&ctx, &mut rng, m * k);
+        let y = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        run(&ctx, |p| sgemm_part(&ctx, p, &tx, &w, &y, m, k, n, 0).unwrap());
+        let got = y.to_f32().unwrap();
+        // Weight rows differ by orders of magnitude, so each output column is
+        // held to its own size.
+        for (c, wr) in dec.chunks_exact(k).enumerate() {
+            let want: Vec<f32> = x.chunks_exact(k).map(|xr| dot(wr, xr)).collect();
+            let col: Vec<f32> = (0..m).map(|r| got[r * n + c]).collect();
+            let rms = (want.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                / m as f64)
+                .sqrt();
+            assert_close(&col, &want, 0.02 * rms as f32, 5e-3);
         }
     }
 }
@@ -5785,6 +5843,8 @@ fn moe_group_sliced_matches_cpu_stable_sort_across_boundaries() {
         (65534, 2, 64, false, 1024, Some(1)), // max single odd expert (high 16-bit lane)
         (65535, 16, 64, false, 1024, None),   // above 65534 (fallback)
         (512, 257, 32, false, 1024, None),    // E > 256 (fallback)
+        (4096, 154, 32, false, 1024, None),   // pruned expert counts
+        (4096, 255, 32, true, 1024, None),    // pruned, odd, slots indirection
     ];
     for &(n, experts, cap, use_slots, max_wg, fixed_e) in cases {
         let sel: Vec<u32> = (0..n)
@@ -8384,39 +8444,48 @@ fn hc_read_q8_0_wide_m5_to_m8_matches_m1_bit_for_bit() {
 
 /// Fused router top-k + expert grouping (`qg_moe_router_topk_group_e8` and
 /// `_slots_e8`) matches unfused `moe_router_topk_rows` + `dispatch_moe_group`
-/// bit-for-bit across `m = 2..=8` and both `renorm` settings.
+/// bit-for-bit across `m = 2..=8` and both `renorm` settings, for the published
+/// 256 experts and pruned counts (rows of an odd count start off a word, and 8
+/// experts leave the router nothing to drop).
 #[cfg(target_os = "linux")]
 #[test]
 fn moe_router_topk_group_e8_matches_unfused() {
     let ctx = MetalContext::new().unwrap();
     let mut rng = StdRng::seed_from_u64(0x2026_1207);
-    let (e, k, cap) = (256usize, 8usize, 4usize);
+    for e in [256usize, 192, 154, 128, 255, 8] {
+        check_router_topk_group_e8(&ctx, &mut rng, e);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_router_topk_group_e8(ctx: &MetalContext, rng: &mut StdRng, e: usize) {
+    let (k, cap) = (8usize, 4usize);
     let slot_map: Vec<u32> =
         (0..e as u32).map(|i| if i % 7 == 0 { 999 } else { i % 64 }).collect();
     let t_slot_of =
-        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slot_map), &[e], DType::U32)
+        Tensor::from_bytes(ctx, bytemuck::cast_slice(&slot_map), &[e], DType::U32)
             .unwrap();
     for m in 2..=8usize {
-        let (_, t_logits_1d) = bf16_input(&ctx, &mut rng, m * e);
+        let (_, t_logits_1d) = bf16_input(ctx, rng, m * e);
         let t_logits = t_logits_1d.view(0, &[m, e]).unwrap();
         for renorm in [false, true] {
             for use_slots in [false, true] {
-                let ref_idx = Tensor::zeros(&ctx, &[m, k], DType::U32).unwrap();
-                let ref_sc = Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap();
-                let ref_grp = MoeGroupScratch::new(&ctx, m * k, e, 512, 64).unwrap();
-                let fused_idx = Tensor::zeros(&ctx, &[m, k], DType::U32).unwrap();
-                let fused_sc = Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap();
-                let fused_grp = MoeGroupScratch::new(&ctx, m * k, e, 512, 64).unwrap();
+                let ref_idx = Tensor::zeros(ctx, &[m, k], DType::U32).unwrap();
+                let ref_sc = Tensor::zeros(ctx, &[m, k], DType::F32).unwrap();
+                let ref_grp = MoeGroupScratch::new(ctx, m * k, e, 512, 64).unwrap();
+                let fused_idx = Tensor::zeros(ctx, &[m, k], DType::U32).unwrap();
+                let fused_sc = Tensor::zeros(ctx, &[m, k], DType::F32).unwrap();
+                let fused_grp = MoeGroupScratch::new(ctx, m * k, e, 512, 64).unwrap();
                 let slot_of = use_slots.then_some(&t_slot_of);
                 let n_slots = if use_slots { 64 } else { e };
-                run(&ctx, |p| {
+                run(ctx, |p| {
                     crate::kernels::moe::moe_router_topk_rows(
-                        &ctx, p, &t_logits, &ref_idx, &ref_sc, renorm,
+                        ctx, p, &t_logits, &ref_idx, &ref_sc, renorm,
                     )
                     .unwrap();
                     p.memory_barrier().unwrap();
                     dispatch_moe_group(
-                        &ctx,
+                        ctx,
                         p,
                         &ref_idx,
                         &ref_grp,
@@ -8430,7 +8499,7 @@ fn moe_router_topk_group_e8_matches_unfused() {
                     )
                     .unwrap();
                     moe_router_topk_group_e8(
-                        &ctx,
+                        ctx,
                         p,
                         &t_logits,
                         &fused_idx,
@@ -8448,13 +8517,13 @@ fn moe_router_topk_group_e8_matches_unfused() {
                 assert_eq!(
                     fused_idx.to_u32().unwrap(),
                     ref_idx.to_u32().unwrap(),
-                    "idx m={m} renorm={renorm} slots={use_slots}"
+                    "idx E={e} m={m} renorm={renorm} slots={use_slots}"
                 );
                 if renorm {
                     assert_eq!(
                         fused_sc.raw_bytes(),
                         ref_sc.raw_bytes(),
-                        "scores m={m} renorm=true slots={use_slots}"
+                        "scores E={e} m={m} renorm=true slots={use_slots}"
                     );
                 } else {
                     assert_close(
@@ -8468,17 +8537,17 @@ fn moe_router_topk_group_e8_matches_unfused() {
                 let fused_tc = fused_grp.tile_count.to_u32().unwrap()[0] as usize;
                 assert_eq!(
                     fused_tc, ref_tc,
-                    "tile_count m={m} renorm={renorm} slots={use_slots}"
+                    "tile_count E={e} m={m} renorm={renorm} slots={use_slots}"
                 );
                 assert_eq!(
                     &fused_grp.tiles.to_u32().unwrap()[..fused_tc * 3],
                     &ref_grp.tiles.to_u32().unwrap()[..ref_tc * 3],
-                    "tiles m={m} renorm={renorm} slots={use_slots}"
+                    "tiles E={e} m={m} renorm={renorm} slots={use_slots}"
                 );
                 assert_eq!(
                     &fused_grp.pairs.to_u32().unwrap()[..m * k],
                     &ref_grp.pairs.to_u32().unwrap()[..m * k],
-                    "pairs m={m} renorm={renorm} slots={use_slots}"
+                    "pairs E={e} m={m} renorm={renorm} slots={use_slots}"
                 );
             }
         }

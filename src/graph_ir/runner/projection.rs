@@ -239,6 +239,7 @@ pub(super) fn qweight_route(
             | GgmlType::Q5K
             | GgmlType::Q6K
             | GgmlType::Iq4Nl
+            | GgmlType::Iq4Xs
     );
     if m <= qwen_gguf::GEMV_MAX_ROWS_CMAT
         && gemv_ty_ok
@@ -324,6 +325,7 @@ pub(super) fn qweight_route(
                     | GgmlType::Q5K
                     | GgmlType::Q6K
                     | GgmlType::Iq4Nl
+                    | GgmlType::Iq4Xs
                     | GgmlType::Q5_1
             ) && q.cols.is_multiple_of(32)
                 && q.rows

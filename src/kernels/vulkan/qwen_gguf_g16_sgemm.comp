@@ -39,16 +39,35 @@
 #define QG_SG_F32
 #elif defined(KERNEL_qg_sgemm_iq4_nl) || defined(KERNEL_qg_sgemm_small_iq4_nl)
 #define QG_SG_IQ4_NL
+#elif defined(KERNEL_qg_sgemm_iq4_xs) || defined(KERNEL_qg_sgemm_small_iq4_xs)
+#define QG_SG_IQ4_XS
 #endif
 
 #if defined(QG_SG_Q4_K) || defined(QG_SG_Q5_K) || defined(QG_SG_Q6_K) || defined(QG_SG_Q8_0) || \
-    defined(QG_SG_BF16) || defined(QG_SG_F16) || defined(QG_SG_F32) || defined(QG_SG_IQ4_NL)
+    defined(QG_SG_BF16) || defined(QG_SG_F16) || defined(QG_SG_F32) || defined(QG_SG_IQ4_NL) || \
+    defined(QG_SG_IQ4_XS)
 
-#ifdef QG_SG_IQ4_NL
+#if defined(QG_SG_IQ4_NL) || defined(QG_SG_IQ4_XS)
 float qg_sg_iq4nl(uint c) {
     const uint lo = c < 4u ? 0xBFAD9881u : 0xF6EADDCFu;
     const uint hi = c < 12u ? 0x26190D01u : 0x71594535u;
     return float(bitfieldExtract(int(c < 8u ? lo : hi), int(8u * (c & 3u)), 8));
+}
+#endif
+
+#ifdef QG_SG_IQ4_XS
+// The scale of 32-value sub-block `ib` of the 256-value block at `b`: the
+// block's f16 times a six-bit factor, its low four bits in the second header
+// word and its high two in the upper half of the first.
+float qg_sg_iq4xs_scale(uint64_t b, uint ib) {
+    const uvec2 hdr = U32x2(b).v[0];
+    const uint ls = ((hdr.y >> (4u * ib)) & 0xfu) | (((hdr.x >> (16u + 2u * ib)) & 3u) << 4u);
+    return glm53_h2f(hdr.x & 0xffffu) * float(int(ls) - 32);
+}
+// The values of four codes, one in the low nibble of each byte of `c`.
+vec4 qg_sg_iq4xs_codes(uint c) {
+    return vec4(qg_sg_iq4nl(c & 0xfu), qg_sg_iq4nl((c >> 8u) & 0xfu),
+                qg_sg_iq4nl((c >> 16u) & 0xfu), qg_sg_iq4nl((c >> 24u) & 0xfu));
 }
 #endif
 
@@ -131,6 +150,14 @@ void qg_sg_decode8(uint64_t row, uint k, out float w[8]) {
         w[2u * i] = d * qg_sg_iq4nl((pair >> shift) & 0xfu);
         w[2u * i + 1u] = d * qg_sg_iq4nl((pair >> (8u + shift)) & 0xfu);
     }
+#elif defined(QG_SG_IQ4_XS)
+    const uint64_t b = row + uint64_t(k >> 8u) * 136u;
+    const uint ib = (k >> 5u) & 7u, j = k & 31u;
+    const float dl = qg_sg_iq4xs_scale(b, ib);
+    const uvec2 q = U32x2(b + 8u + 16u * ib + (j & 15u)).v[0] >> (j < 16u ? 0u : 4u);
+    const vec4 v0 = dl * qg_sg_iq4xs_codes(q.x), v1 = dl * qg_sg_iq4xs_codes(q.y);
+    w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
+    w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
 #elif defined(QG_SG_BF16)
     const uvec4 v = U32x4(row + 2u * uint64_t(k)).v[0];
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
@@ -155,7 +182,8 @@ void qg_sg_decode8(uint64_t row, uint k, out float w[8]) {
 #if defined(KERNEL_qg_sgemm_q4_k) || defined(KERNEL_qg_sgemm_q5_k) || \
     defined(KERNEL_qg_sgemm_q6_k) || defined(KERNEL_qg_sgemm_q8_0) || \
     defined(KERNEL_qg_sgemm_bf16) || defined(KERNEL_qg_sgemm_f16) || \
-    defined(KERNEL_qg_sgemm_f32) || defined(KERNEL_qg_sgemm_iq4_nl)
+    defined(KERNEL_qg_sgemm_f32) || defined(KERNEL_qg_sgemm_iq4_nl) || \
+    defined(KERNEL_qg_sgemm_iq4_xs)
 
 // Three-bit BF16-to-FP16 range check for one unsigned 15-bit BF16 magnitude:
 // - bit 0 (`1u`): hard OOB (`> 65280`, Inf/NaN, or `< 2^-24` flush-to-zero)
@@ -258,6 +286,19 @@ uint qg_sg_decode16_f16(uint64_t row, uint k0, uint kh, out f16vec4 w16[4]) {
         w16[2u * i + 1u] = sh_v * f16vec4(w46.x, w57.x, w46.y, w57.y);
     }
     return qg16_f32_oob_range(s, 0x44800000u, 0x33800000u) ? 1u : 0u;
+#elif defined(QG_SG_IQ4_XS)
+    const uint64_t b = row + uint64_t(k0 >> 8u) * 136u;
+    const uint ib = (k0 >> 5u) & 7u;
+    const float dl = qg_sg_iq4xs_scale(b, ib);
+    const uvec4 q = U32x4(b + 8u + 16u * ib).v[0] >> (4u * kh);
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        // One rounding, of the product: the scale alone is often subnormal
+        // in FP16 (a six-bit factor of an already small block scale).
+        w16[i] = f16vec4(dl * qg_sg_iq4xs_codes(q[i]));
+    }
+    // Code values reach 127 in magnitude and none is zero, so 512 * 127 stays
+    // finite and a scale of at least 2^-24 leaves no weight below it.
+    return qg16_f32_oob_range(dl, 0x44000000u, 0x33800000u) ? 1u : 0u;
 #elif defined(QG_SG_BF16)
     const uint64_t b = row + 2u * uint64_t(k0 + 16u * kh);
     uint oob = 0u;
