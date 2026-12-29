@@ -577,22 +577,13 @@ impl Gemma4GraphExec {
             return Ok(());
         }
         if let Some(cache) = &self.expert_cache {
-            let (_new_cap, new_bytes) =
-                crate::experts::expert_cache::planned_kv_growth_bytes(
-                    state.core.capacity(),
-                    state.core.max_seq(),
-                    state.core.fixed_bytes(),
-                    state.core.bytes_per_token(),
-                    tokens,
-                );
-            let prev_bytes = state.accounted_kv_bytes;
-            cache.set_state_kv_bytes(state.borrow_state_id, new_bytes)?;
-            if let Err(err) = state.core.ensure_capacity(ctx, tokens) {
-                let _ = cache.set_state_kv_bytes(state.borrow_state_id, prev_bytes);
-                return Err(err);
-            }
-            state.accounted_kv_bytes = state.core.bytes() as u64;
-            return Ok(());
+            let state_id = state.borrow_state_id;
+            return state.core.ensure_capacity_accounted(
+                ctx,
+                tokens,
+                &mut state.accounted_kv_bytes,
+                |bytes| cache.set_state_kv_bytes(state_id, bytes).map(drop),
+            );
         }
         state.core.ensure_capacity(ctx, tokens)
     }
@@ -2602,8 +2593,8 @@ impl Gemma4GraphState {
         self.core.rollback(pos)
     }
 
-    /// Grows global KV caches (doubling up to `max_seq`) so at least `tokens`
-    /// positions fit.
+    /// Grows global KV caches (following `next_kv_capacity` up to `max_seq`)
+    /// so at least `tokens` positions fit.
     pub(crate) fn ensure_capacity(
         &mut self,
         ctx: &MetalContext,
@@ -2615,28 +2606,18 @@ impl Gemma4GraphState {
         if self.borrow_state_id != 0
             && crate::experts::expert_cache::has_active_borrow()
         {
-            let (_new_cap, new_bytes) =
-                crate::experts::expert_cache::planned_kv_growth_bytes(
-                    self.core.capacity(),
-                    self.core.max_seq(),
-                    self.core.fixed_bytes(),
-                    self.core.bytes_per_token(),
-                    tokens,
-                );
-            let prev_bytes = self.accounted_kv_bytes;
-            let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
-                self.borrow_state_id,
-                new_bytes,
-            )?;
-            if let Err(err) = self.core.ensure_capacity(ctx, tokens) {
-                let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
-                    self.borrow_state_id,
-                    prev_bytes,
-                );
-                return Err(err);
-            }
-            self.accounted_kv_bytes = self.core.bytes() as u64;
-            return Ok(());
+            let state_id = self.borrow_state_id;
+            return self.core.ensure_capacity_accounted(
+                ctx,
+                tokens,
+                &mut self.accounted_kv_bytes,
+                |bytes| {
+                    crate::experts::expert_cache::set_active_state_kv_bytes(
+                        state_id, bytes,
+                    )
+                    .map(drop)
+                },
+            );
         }
         self.core.ensure_capacity(ctx, tokens)
     }

@@ -354,27 +354,6 @@ pub(crate) fn has_active_borrow() -> bool {
     ACTIVE_BORROW.with(|slot| slot.borrow().is_some())
 }
 
-/// Computes the exact planned capacity and total byte footprint when growing a
-/// paged/unified KV state from `cur_cap` (bounded by `max_seq`) to fit `tokens`
-/// rows.
-///
-/// Mirrors `UnifiedState::ensure_capacity`'s doubling rule
-/// (`tokens.max(cur_cap * 2).min(max_seq)`) and adds constant non-scaling
-/// state bytes (`fixed_bytes`, such as SWA rings and auxiliary tensors) once
-/// rather than multiplying them by the capacity ratio.
-pub(crate) fn planned_kv_growth_bytes(
-    cur_cap: usize,
-    max_seq: usize,
-    fixed_bytes: usize,
-    bytes_per_token: usize,
-    tokens: usize,
-) -> (usize, u64) {
-    let new_cap = tokens.max(cur_cap.saturating_mul(2)).min(max_seq);
-    let bytes =
-        fixed_bytes.saturating_add(new_cap.saturating_mul(bytes_per_token)) as u64;
-    (new_cap, bytes)
-}
-
 /// Ensures `state_id` is registered in the active borrow service with
 /// `initial_bytes` on first touch. Steady-state decode steps on the active
 /// state take a single relaxed atomic check with zero locking or worker IPC.
