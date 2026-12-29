@@ -50,6 +50,7 @@ pub enum GgmlType {
     Bf16 = 30,
     Mxfp4 = 39,
     Nvfp4 = 40,
+    Q1_0 = 41,
     Q2_0 = 42,
 }
 
@@ -78,6 +79,7 @@ impl GgmlType {
             30 => Self::Bf16,
             39 => Self::Mxfp4,
             40 => Self::Nvfp4,
+            41 => Self::Q1_0,
             42 => Self::Q2_0,
             _ => return None,
         })
@@ -94,6 +96,7 @@ impl GgmlType {
             | Self::Iq4Nl
             | Self::Mxfp4 => 32,
             Self::Nvfp4 | Self::Q2_0 => 64,
+            Self::Q1_0 => 128,
             Self::Q2K
             | Self::Q4K
             | Self::Q5K
@@ -113,7 +116,7 @@ impl GgmlType {
         match self {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
-            Self::Q4_0 | Self::Iq4Nl | Self::Q2_0 => 18,
+            Self::Q4_0 | Self::Iq4Nl | Self::Q1_0 | Self::Q2_0 => 18,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
             Self::Q8_0 => 34,
@@ -169,6 +172,7 @@ impl GgmlType {
             Self::Bf16 => "BF16",
             Self::Mxfp4 => "MXFP4",
             Self::Nvfp4 => "NVFP4",
+            Self::Q1_0 => "Q1_0",
             Self::Q2_0 => "Q2_0",
         }
     }
@@ -211,6 +215,21 @@ impl Value {
         }
     }
 
+    /// A signed integer of any width.
+    pub fn as_i64(&self) -> Option<i64> {
+        match *self {
+            Self::U8(v) => Some(v.into()),
+            Self::U16(v) => Some(v.into()),
+            Self::U32(v) => Some(v.into()),
+            Self::U64(v) => i64::try_from(v).ok(),
+            Self::I8(v) => Some(v.into()),
+            Self::I16(v) => Some(v.into()),
+            Self::I32(v) => Some(v.into()),
+            Self::I64(v) => Some(v),
+            _ => None,
+        }
+    }
+
     pub fn as_f32(&self) -> Option<f32> {
         match *self {
             Self::F32(v) => Some(v),
@@ -236,9 +255,11 @@ pub struct TensorInfo {
     /// the only one ([`trim_dims`]).
     pub dims: Vec<u64>,
     pub ty: GgmlType,
-    /// Absolute byte offset in the file, a multiple of the file's alignment.
+    /// Absolute byte offset in `shard`, a multiple of the file's alignment.
     pub offset: u64,
     pub bytes: u64,
+    /// Index into [`Gguf::shard_paths`] (0 for single-file GGUFs).
+    pub shard: usize,
     row_len: usize,
     rows: usize,
     row_bytes: usize,
@@ -265,10 +286,15 @@ pub fn is_gguf(path: &Path) -> bool {
     path.is_file() && path.extension().is_some_and(|e| e == "gguf")
 }
 
-/// A parsed GGUF header. The tensor data stays in the file.
+/// A parsed GGUF header (single-file or multi-shard split). The tensor data
+/// stays in the shard file(s).
 pub struct Gguf {
     pub path: PathBuf,
     pub file_len: u64,
+    /// Shard file paths (`shard_paths[0] == path`).
+    pub shard_paths: Vec<PathBuf>,
+    /// File length of each shard in [`Self::shard_paths`].
+    pub shard_lens: Vec<u64>,
     pub metadata: BTreeMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
     index: BTreeMap<String, usize>,
@@ -398,100 +424,222 @@ impl HeaderReader {
     }
 }
 
-impl Gguf {
-    /// Reads the header of `path` (the tensor data may still be arriving:
-    /// only the header and the file's length are checked). Every size is
-    /// computed with checked arithmetic; dimensions must be nonzero, tensor
-    /// names unique, offsets multiples of the alignment, and every tensor
-    /// inside the file.
-    pub fn open(path: &Path) -> Result<Self> {
-        let file =
-            File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let file_len = file.metadata()?.len();
-        let mut h = HeaderReader {
-            r: BufReader::with_capacity(1 << 20, file),
-            pos: 0,
-            len: file_len,
-            budget: HEADER_BUDGET,
-        };
-        let magic = h
-            .fixed::<4>()
-            .with_context(|| format!("{} is too short", path.display()))?;
-        ensure!(&magic == b"GGUF", "{} is not a GGUF file", path.display());
-        let version = h.u32()?;
-        ensure!(version == 3, "GGUF version {version}; lily reads version 3");
-        let n_tensors = h.u64()?;
-        let n_kv = h.u64()?;
-        // A key/value pair takes at least 13 bytes (key length, type, one
-        // byte of value), a tensor entry 32 (name length, rank, one
-        // dimension, type, offset).
-        let n_kv = h.count(n_kv, 13, "metadata")?;
-        let n_tensors = h.count(n_tensors, 32, "tensor")?;
-        let mut metadata = BTreeMap::new();
-        for _ in 0..n_kv {
-            h.charge(size_of::<(String, Value)>() as u64 + ENTRY_OVERHEAD)?;
-            let key = h.string()?;
-            let ty = h.u32()?;
-            let value = h
-                .value(ty, false)
-                .with_context(|| format!("reading metadata {key}"))?;
-            ensure!(
-                !metadata.contains_key(&key),
-                "GGUF metadata key {key} appears twice"
-            );
-            metadata.insert(key, value);
-        }
-        // The raw table, then the parsed one and its index (a second copy
-        // of each name) beside it.
-        let row = size_of::<(String, Vec<u64>, u32, u64)>()
-            + size_of::<TensorInfo>()
-            + size_of::<(String, usize)>();
-        h.charge((n_tensors as u64).saturating_mul(row as u64 + 3 * ENTRY_OVERHEAD))?;
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(n_tensors)?;
-        for _ in 0..n_tensors {
-            let name = h.string()?;
-            let nd = h.u32()?;
-            ensure!((1..=4).contains(&nd), "tensor {name} has {nd} dimensions");
-            // The dimensions, twice, and the index's copy of the name.
-            h.charge(16 * u64::from(nd) + name.len() as u64)?;
-            let mut dims = Vec::with_capacity(nd as usize);
-            for _ in 0..nd {
-                let d = h.u64()?;
-                ensure!(d >= 1, "tensor {name} has a zero dimension");
-                dims.push(d);
-            }
-            trim_dims(&mut dims);
-            let ty = h.u32()?;
-            let offset = h.u64()?;
-            raw.push((name, dims, ty, offset));
-        }
-        let alignment = match metadata.get("general.alignment") {
-            None => 32,
-            Some(v) => v.as_u64().context("general.alignment is not an integer")?,
-        };
+struct SingleShard {
+    file_len: u64,
+    metadata: BTreeMap<String, Value>,
+    tensors: Vec<TensorInfo>,
+}
+
+fn open_single_shard(path: &Path, shard: usize) -> Result<SingleShard> {
+    let file =
+        File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    let mut h = HeaderReader {
+        r: BufReader::with_capacity(1 << 20, file),
+        pos: 0,
+        len: file_len,
+        budget: HEADER_BUDGET,
+    };
+    let magic = h
+        .fixed::<4>()
+        .with_context(|| format!("{} is too short", path.display()))?;
+    ensure!(&magic == b"GGUF", "{} is not a GGUF file", path.display());
+    let version = h.u32()?;
+    ensure!(version == 3, "GGUF version {version}; lily reads version 3");
+    let n_tensors = h.u64()?;
+    let n_kv = h.u64()?;
+    // A key/value pair takes at least 13 bytes (key length, type, one
+    // byte of value), a tensor entry 32 (name length, rank, one
+    // dimension, type, offset).
+    let n_kv = h.count(n_kv, 13, "metadata")?;
+    let n_tensors = h.count(n_tensors, 32, "tensor")?;
+    let mut metadata = BTreeMap::new();
+    for _ in 0..n_kv {
+        h.charge(size_of::<(String, Value)>() as u64 + ENTRY_OVERHEAD)?;
+        let key = h.string()?;
+        let ty = h.u32()?;
+        let value = h
+            .value(ty, false)
+            .with_context(|| format!("reading metadata {key}"))?;
         ensure!(
-            alignment.is_power_of_two() && alignment <= MAX_ALIGNMENT,
-            "GGUF alignment {alignment}"
+            !metadata.contains_key(&key),
+            "GGUF metadata key {key} appears twice"
         );
-        let data = h
-            .pos
-            .checked_next_multiple_of(alignment)
-            .context("GGUF data offset overflows")?;
+        metadata.insert(key, value);
+    }
+    // The raw table, then the parsed one and its index (a second copy
+    // of each name) beside it.
+    let row = size_of::<(String, Vec<u64>, u32, u64)>()
+        + size_of::<TensorInfo>()
+        + size_of::<(String, usize)>();
+    h.charge((n_tensors as u64).saturating_mul(row as u64 + 3 * ENTRY_OVERHEAD))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(n_tensors)?;
+    for _ in 0..n_tensors {
+        let name = h.string()?;
+        let nd = h.u32()?;
+        ensure!((1..=4).contains(&nd), "tensor {name} has {nd} dimensions");
+        // The dimensions, twice, and the index's copy of the name.
+        h.charge(16 * u64::from(nd) + name.len() as u64)?;
+        let mut dims = Vec::with_capacity(nd as usize);
+        for _ in 0..nd {
+            let d = h.u64()?;
+            ensure!(d >= 1, "tensor {name} has a zero dimension");
+            dims.push(d);
+        }
+        trim_dims(&mut dims);
+        let ty = h.u32()?;
+        let offset = h.u64()?;
+        raw.push((name, dims, ty, offset));
+    }
+    let alignment = match metadata.get("general.alignment") {
+        None => 32,
+        Some(v) => v.as_u64().context("general.alignment is not an integer")?,
+    };
+    ensure!(
+        alignment.is_power_of_two() && alignment <= MAX_ALIGNMENT,
+        "GGUF alignment {alignment}"
+    );
+    let data = h
+        .pos
+        .checked_next_multiple_of(alignment)
+        .context("GGUF data offset overflows")?;
+    let mut tensors = Vec::new();
+    tensors.try_reserve_exact(raw.len())?;
+    for (name, dims, ty_id, offset) in raw {
+        let info = tensor_info(
+            &name,
+            &dims,
+            ty_id,
+            offset,
+            data,
+            alignment,
+            file_len,
+            shard,
+        )
+        .with_context(|| format!("tensor {name}"))?;
+        tensors.push(info);
+    }
+    Ok(SingleShard { file_len, metadata, tensors })
+}
+
+/// Derives the sibling shard filename for `shard_idx` (`0`-based) from a
+/// llama.cpp-style split filename `*-00001-of-{count:05}.gguf`.
+fn split_shard_path(first_path: &Path, shard_idx: usize, count: usize) -> Result<PathBuf> {
+    let name = first_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("non-UTF-8 GGUF filename {}", first_path.display()))?;
+    let suffix = format!("-00001-of-{count:05}.gguf");
+    let stem = name.strip_suffix(&suffix).with_context(|| {
+        format!(
+            "GGUF split shard {} (split.count={count}) does not end with {suffix}",
+            first_path.display()
+        )
+    })?;
+    Ok(first_path.with_file_name(format!("{stem}-{:05}-of-{count:05}.gguf", shard_idx + 1)))
+}
+
+impl Gguf {
+    /// Reads the header of `path` (and any sibling split shards when
+    /// `split.count > 1` and `split.no == 0`). Every size is computed with
+    /// checked arithmetic; dimensions must be nonzero, tensor names unique,
+    /// offsets multiples of the alignment, and every tensor inside its shard.
+    pub fn open(path: &Path) -> Result<Self> {
+        let first = open_single_shard(path, 0)?;
+        let file_len = first.file_len;
+        let metadata = first.metadata;
+        let mut shard_paths = vec![path.to_path_buf()];
+        let mut shard_lens = vec![file_len];
         let mut tensors = Vec::new();
-        tensors.try_reserve_exact(raw.len())?;
+        tensors.try_reserve_exact(first.tensors.len())?;
         let mut index = BTreeMap::new();
-        for (name, dims, ty_id, offset) in raw {
-            let info =
-                tensor_info(&name, &dims, ty_id, offset, data, alignment, file_len)
-                    .with_context(|| format!("tensor {name}"))?;
+        for info in first.tensors {
             ensure!(
-                index.insert(name.clone(), tensors.len()).is_none(),
-                "tensor {name} appears twice"
+                index.insert(info.name.clone(), tensors.len()).is_none(),
+                "tensor {} appears twice",
+                info.name
             );
             tensors.push(info);
         }
-        Ok(Self { path: path.to_path_buf(), file_len, metadata, tensors, index })
+
+        let split_count = metadata
+            .get("split.count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let split_no = metadata
+            .get("split.no")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if split_count > 1 && split_no == 0 {
+            let count = usize::try_from(split_count)
+                .context("GGUF split.count overflows usize")?;
+            let is_qwen4_engram_pair = count == 2
+                && metadata.get("general.architecture").and_then(Value::as_str)
+                    == Some("qwen4exp");
+            for idx in 1..count {
+                let sibling = split_shard_path(path, idx, count)?;
+                if !sibling.is_file() {
+                    if is_qwen4_engram_pair {
+                        // Qwen4 2-file GGUFs keep only the swappable engram table
+                        // in shard 2; callers may omit shard 2 and pass
+                        // `--ngram-checkpoint` instead.
+                        break;
+                    }
+                    bail!(
+                        "missing GGUF split shard {} ({} of {count})",
+                        sibling.display(),
+                        idx + 1
+                    );
+                }
+                let next = open_single_shard(&sibling, idx)?;
+                if let Some(no) = next.metadata.get("split.no").and_then(Value::as_u64) {
+                    ensure!(
+                        no == idx as u64,
+                        "{} declares split.no={no}, expected {idx}",
+                        sibling.display()
+                    );
+                }
+                if let Some(cnt) =
+                    next.metadata.get("split.count").and_then(Value::as_u64)
+                {
+                    ensure!(
+                        cnt == split_count,
+                        "{} declares split.count={cnt}, expected {split_count}",
+                        sibling.display()
+                    );
+                }
+                shard_paths.push(sibling);
+                shard_lens.push(next.file_len);
+                tensors.try_reserve(next.tensors.len())?;
+                for info in next.tensors {
+                    ensure!(
+                        index.insert(info.name.clone(), tensors.len()).is_none(),
+                        "tensor {} appears in multiple shards",
+                        info.name
+                    );
+                    tensors.push(info);
+                }
+            }
+        }
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            file_len,
+            shard_paths,
+            shard_lens,
+            metadata,
+            tensors,
+            index,
+        })
+    }
+
+    pub fn shard_path(&self, shard: usize) -> &Path {
+        &self.shard_paths[shard]
+    }
+
+    pub fn shard_len(&self, shard: usize) -> u64 {
+        self.shard_lens[shard]
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
@@ -530,20 +678,32 @@ impl Gguf {
         self.str("general.architecture")
     }
 
-    /// Reads `len` bytes at absolute offset `offset` (inside the file).
-    pub fn read_bytes(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+    /// Reads `len` bytes at absolute offset `offset` inside shard `shard`.
+    pub fn read_bytes_from(&self, shard: usize, offset: u64, len: usize) -> Result<Vec<u8>> {
         use std::os::unix::fs::FileExt;
+        ensure!(
+            shard < self.shard_paths.len(),
+            "GGUF shard {shard} out of range ({})",
+            self.shard_paths.len()
+        );
+        let path = &self.shard_paths[shard];
+        let file_len = self.shard_lens[shard];
         let end = offset.checked_add(len as u64);
         ensure!(
-            end.is_some_and(|e| e <= self.file_len),
+            end.is_some_and(|e| e <= file_len),
             "{len} bytes at {offset} past the end of {}",
-            self.path.display()
+            path.display()
         );
-        let file = File::open(&self.path)?;
+        let file = File::open(path)?;
         let mut b = vec![0u8; len];
         file.read_exact_at(&mut b, offset)?;
         crate::safetensors::drop_cached(&file, offset, len);
         Ok(b)
+    }
+
+    /// Reads `len` bytes at absolute offset `offset` (inside shard 0).
+    pub fn read_bytes(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.read_bytes_from(0, offset, len)
     }
 
     /// Decodes rows `rows` of tensor `t` to f32 (`rows.len() * row_len`).
@@ -560,8 +720,11 @@ impl Gguf {
         );
         let rb = t.row_bytes();
         // In range: rows.end * rb <= t.bytes, checked at open.
-        let raw =
-            self.read_bytes(t.offset + (rows.start * rb) as u64, rows.len() * rb)?;
+        let raw = self.read_bytes_from(
+            t.shard,
+            t.offset + (rows.start * rb) as u64,
+            rows.len() * rb,
+        )?;
         let mut out = vec![0f32; rows.len() * t.row_len()];
         dequantize(t.ty, &raw, &mut out)?;
         Ok(out)
@@ -583,8 +746,11 @@ impl Gguf {
             t.rows()
         );
         let rb = t.row_bytes();
-        let raw =
-            self.read_bytes(t.offset + (rows.start * rb) as u64, rows.len() * rb)?;
+        let raw = self.read_bytes_from(
+            t.shard,
+            t.offset + (rows.start * rb) as u64,
+            rows.len() * rb,
+        )?;
         Ok(raw
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
@@ -604,6 +770,7 @@ fn trim_dims(dims: &mut Vec<u64>) {
 
 /// A tensor entry checked: sizes without overflow, the offset a multiple
 /// of the alignment, the data inside the file.
+#[allow(clippy::too_many_arguments)]
 fn tensor_info(
     name: &str,
     dims: &[u64],
@@ -612,6 +779,7 @@ fn tensor_info(
     data: u64,
     alignment: u64,
     file_len: u64,
+    shard: usize,
 ) -> Result<TensorInfo> {
     let ty = GgmlType::from_id(ty_id)
         .with_context(|| format!("unsupported ggml type {ty_id}"))?;
@@ -638,6 +806,7 @@ fn tensor_info(
         ty,
         offset: start,
         bytes,
+        shard,
         row_len,
         rows,
         row_bytes,
@@ -685,6 +854,7 @@ pub fn dequantize(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<()> {
             GgmlType::Iq1M => dequant_iq1_m(blk, dst),
             GgmlType::Mxfp4 => dequant_mxfp4(blk, dst),
             GgmlType::Nvfp4 => dequant_nvfp4(blk, dst),
+            GgmlType::Q1_0 => dequant_q1_0(blk, dst),
             GgmlType::Q2_0 => dequant_q2_0(blk, dst),
             GgmlType::Q4_0 => dequant_q4_0(blk, dst),
             GgmlType::Q5K => dequant_q5_k(blk, dst),
@@ -729,6 +899,17 @@ fn dequant_nvfp4(b: &[u8], out: &mut [f32]) {
             yb[j] = f32::from(KVALUES_FP4[usize::from(byte & 0xf)]) * d;
             yb[j + 8] = f32::from(KVALUES_FP4[usize::from(byte >> 4)]) * d;
         }
+    }
+}
+
+/// Q1_0 (ggml's `block_q1_0`): f16 d, 16 bytes of 1-bit codes (128 values):
+/// bit 1 -> `+d`, bit 0 -> `-d`.
+fn dequant_q1_0(b: &[u8], out: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let qs = &b[2..18];
+    for (j, dst) in out.iter_mut().enumerate() {
+        let bit = (qs[j / 8] >> (j % 8)) & 1;
+        *dst = if bit != 0 { d } else { -d };
     }
 }
 

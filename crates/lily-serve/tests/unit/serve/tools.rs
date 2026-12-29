@@ -413,6 +413,13 @@ fn optional_strings_and_references_keep_the_type_of_the_schema() {
                      string=\"false\">{text}</｜DSML｜parameter></｜DSML｜invoke>"
                 ),
             ),
+            (
+                ToolGrammar::DsmlV41,
+                format!(
+                    "<｜DSML｜ invoke name=\"f\"><｜DSML｜ parameter name=\"{key}\" \
+                     string=\"false\">{text}</｜DSML｜ parameter></｜DSML｜ invoke>"
+                ),
+            ),
         ] {
             let call = parse_tool_call_as(grammar, &block, &tools)
                 .unwrap_or_else(|e| panic!("{grammar:?} {key}={text}: {e:#}"));

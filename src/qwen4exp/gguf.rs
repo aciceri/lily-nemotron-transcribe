@@ -939,8 +939,8 @@ pub fn resolve_ngram_source(
     {
         return Ok(p);
     }
-    if g.tensor(NGRAM_TABLE).is_some() {
-        return Ok(model_path.to_path_buf());
+    if let Some(t) = g.tensor(NGRAM_TABLE) {
+        return Ok(g.shard_path(t.shard).to_path_buf());
     }
     if let Some(name) = model_path.file_name().and_then(|s| s.to_str())
         && let Some(stem) = name.strip_suffix("-00001-of-00002.gguf")

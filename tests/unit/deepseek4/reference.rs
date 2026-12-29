@@ -317,3 +317,124 @@ fn closed_form_rounding_equals_the_search() {
         }
     }
 }
+
+#[test]
+fn engram_hash_matches_llama_cpp_semantics() {
+    use crate::deepseek4::config::EngramConfig;
+    use crate::deepseek4::engram::{advance_hist, engram_hash};
+
+    let cfg = EngramConfig {
+        layers: vec![1, 14],
+        ngram_size: 4,
+        heads_per_ngram: 2,
+        head_dim: 8,
+        multipliers: vec![11, 13, 17, 19, 23, 29, 31, 37],
+        head_offsets: vec![0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100],
+        head_vocab_sizes: vec![17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61],
+        pad_token_id: 2,
+        token_map: vec![-1, 10, 5, 7, 9],
+    };
+    let mut out = Vec::new();
+    let hist = [0u32; 3];
+    engram_hash(&cfg, 0, &[1, 3, 0, 4], 0, &hist, &mut out);
+    assert_eq!(out.len(), 4 * 6);
+
+    let r1 = (10u64 * 11) ^ (5u64 * 13);
+    let r2 = r1 ^ (5u64 * 17);
+    let r3 = r2 ^ (5u64 * 19);
+    assert_eq!(
+        &out[0..6],
+        &[
+            (r1 % 17) as u32,
+            (r1 % 19) as u32 + 100,
+            (r2 % 23) as u32 + 200,
+            (r2 % 29) as u32 + 300,
+            (r3 % 31) as u32 + 400,
+            (r3 % 37) as u32 + 500,
+        ]
+    );
+    let d1 = (5u64 * 11) ^ (5u64 * 13);
+    assert_eq!(out[2 * 6], (d1 % 17) as u32);
+    let p3_1 = (9u64 * 11) ^ (5u64 * 13);
+    let p3_2 = p3_1 ^ (5u64 * 17);
+    assert_eq!(out[3 * 6], (p3_1 % 17) as u32);
+    assert_eq!(out[3 * 6 + 2], (p3_2 % 23) as u32 + 200);
+
+    let mut h_step = [0u32; 3];
+    let mut split_out = Vec::new();
+    engram_hash(&cfg, 0, &[1, 3], 0, &h_step, &mut split_out);
+    advance_hist(&mut h_step, &[1, 3]);
+    engram_hash(&cfg, 0, &[0, 4], 2, &h_step, &mut split_out);
+    assert_eq!(split_out, out);
+}
+
+#[test]
+fn engram_apply_and_cand_blocks_match_formula() {
+    let hidden = 4;
+    let n_hc = 4;
+    let mut h: Vec<f32> = (0..n_hc * hidden).map(|i| (i as f32 - 7.0) * 0.1).collect();
+    let h0 = h.clone();
+    let kv: Vec<f32> =
+        (0..(n_hc + 1) * hidden).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+    let gw: Vec<f32> =
+        (0..n_hc * hidden).map(|i| 0.5 + (i % 3) as f32 * 0.25).collect();
+    engram_apply_cpu(&mut h, &kv, &gw, n_hc, 1e-20);
+    for c in 0..n_hc {
+        let xn = rmsnorm(&h0[c * hidden..(c + 1) * hidden], None, 1e-20);
+        let kn = rmsnorm(&kv[c * hidden..(c + 1) * hidden], None, 1e-20);
+        let d: f32 = (0..hidden)
+            .map(|i| xn[i] * kn[i] * gw[c * hidden + i])
+            .sum::<f32>()
+            / (hidden as f32).sqrt();
+        let g = sigmoid(
+            d.abs().max(1e-6).sqrt().copysign(if d == 0.0 { 1.0 } else { d }),
+        );
+        for i in 0..hidden {
+            let want = h0[c * hidden + i] + kv[n_hc * hidden + i] * g;
+            assert!((h[c * hidden + i] - want).abs() < 1e-6);
+        }
+    }
+
+    let scores = [0.5, 1.0, 2.0, 5.0, 3.0, 2.0, -10.0];
+    let mask = cand_blocks_cpu(&scores, 2, 2);
+    assert_eq!(mask, vec![false, false, true, true, false, false, true]);
+}
+
+#[test]
+fn deepseek41_config_and_schema_shape() {
+    let c = Config::deepseek41_flash();
+    assert!(c.is_v41());
+    assert_eq!(c.n_layer, 40);
+    assert_eq!(c.hidden, 5120);
+    assert_eq!(c.n_expert, 384);
+    assert_eq!(c.n_expert_used, 6);
+    assert_eq!(c.indexer_heads, 32);
+    assert_eq!(c.kv_source(0), None);
+    assert_eq!(c.kv_source(2), Some(2));
+    assert_eq!(c.kv_source(7), Some(2));
+    assert_eq!(c.kv_source(8), Some(8));
+    assert_eq!(c.kv_source(20), Some(20));
+    assert_eq!(c.kv_source(39), Some(20));
+    assert_eq!(c.topk_source(24), Some(24));
+    assert_eq!(c.topk_source(27), Some(24));
+    assert_eq!(c.cand_source_layer, Some(20));
+    let specs = crate::deepseek4::schema::expected(&c);
+    assert!(!specs.iter().any(|s| s.name.starts_with("output_hc_")));
+    assert!(!specs.iter().any(|s| s.name.contains("tid2eid")));
+    assert_eq!(
+        specs.iter().filter(|s| s.name.ends_with("attn_compressor_kv.weight")).count(),
+        4
+    );
+    assert_eq!(
+        specs.iter().filter(|s| s.name.ends_with("indexer.attn_k.weight")).count(),
+        4
+    );
+    assert_eq!(
+        specs.iter().filter(|s| s.name.ends_with("attn_compressor_gate.weight")).count(),
+        3
+    );
+    assert_eq!(
+        specs.iter().filter(|s| s.name.ends_with("indexer.attn_q_b.weight")).count(),
+        8
+    );
+}

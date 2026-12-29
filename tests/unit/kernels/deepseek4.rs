@@ -1164,3 +1164,444 @@ fn feature_capture_and_markov_prep() {
     bits_eq(&f[..hidden], &hid, "features: hidden");
     bits_eq(&f[hidden..], &wf[41 * rank..42 * rank], "features: w1 row");
 }
+
+#[test]
+fn v41_kernels_match_cpu_reference() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(4102);
+
+    // 1. hc_broadcast + hc41_split_collapse_norm (hidden = 5120, m = 3).
+    {
+        let (hidden, m, iters) = (5120usize, 3usize, 20usize);
+        let src = f32s(&mut rng, m * hidden, -1.0, 1.0);
+        let t_src = tensor(&ctx, &src);
+        let t_h = zeros(&ctx, m * 4 * hidden, DType::F32);
+        run(&ctx, |p| hc_broadcast(&ctx, p, &t_src, &t_h, m, hidden).unwrap());
+        let h_init = t_h.to_f32().unwrap();
+        for i in 0..m {
+            for s in 0..4 {
+                bits_eq(
+                    &h_init[(i * 4 + s) * hidden..(i * 4 + s + 1) * hidden],
+                    &src[i * hidden..(i + 1) * hidden],
+                    "hc_broadcast",
+                );
+            }
+        }
+
+        // Now give distinct values per stream and test two consecutive sublayers:
+        // sublayer 0 (use_pre=false -> copy 0, writes pre0 to pre_prev),
+        // sublayer 1 (use_pre=true -> collapses with pre0, overwrites pre_prev with pre1),
+        // final head (use_pre=true, do_split=false -> collapses with pre1).
+        let h = f32s(&mut rng, m * 4 * hidden, -1.0, 1.0);
+        let mix0 = f32s(&mut rng, m * 24, -1.5, 1.5);
+        let mix1 = f32s(&mut rng, m * 24, -1.5, 1.5);
+        let scale = [0.2f32, 0.3, 0.15];
+        let base = f32s(&mut rng, 24, -0.5, 0.5);
+        let norm = f32s(&mut rng, hidden, 0.5, 1.5);
+
+        let th = tensor(&ctx, &h);
+        let tmix0 = tensor(&ctx, &mix0);
+        let tmix1 = tensor(&ctx, &mix1);
+        let tscale = tensor(&ctx, &scale);
+        let tbase = tensor(&ctx, &base);
+        let tnorm = tensor(&ctx, &norm);
+        let tpre = zeros(&ctx, m * 4, DType::F32);
+        let tsplit = zeros(&ctx, m * 24, DType::F32);
+        let txn0 = zeros(&ctx, m * hidden, DType::F32);
+        let txn1 = zeros(&ctx, m * hidden, DType::F32);
+        let txn_head = zeros(&ctx, m * hidden, DType::F32);
+
+        run(&ctx, |p| {
+            hc41_split_collapse_norm(
+                &ctx, p, &tmix0, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn0, m,
+                hidden, iters, 1e-6, 1e-20, false, true,
+            )
+            .unwrap();
+            p.memory_barrier().unwrap();
+            hc41_split_collapse_norm(
+                &ctx, p, &tmix1, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn1, m,
+                hidden, iters, 1e-6, 1e-20, true, true,
+            )
+            .unwrap();
+            p.memory_barrier().unwrap();
+            hc41_split_collapse_norm(
+                &ctx, p, &tmix1, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn_head,
+                m, hidden, iters, 1e-6, 1e-20, true, false,
+            )
+            .unwrap();
+        });
+        let got_xn0 = txn0.to_f32().unwrap();
+        let got_xn1 = txn1.to_f32().unwrap();
+        let got_head = txn_head.to_f32().unwrap();
+        let got_split = tsplit.to_f32().unwrap();
+        for i in 0..m {
+            let hi = &h[i * 4 * hidden..(i + 1) * 4 * hidden];
+            let (pre0, _, _) = crate::refops::hc_split_sinkhorn(
+                &mix0[i * 24..(i + 1) * 24],
+                &scale,
+                &base,
+                4,
+                iters,
+                1e-6,
+            );
+            let (pre1, post1, comb1) = crate::refops::hc_split_sinkhorn(
+                &mix1[i * 24..(i + 1) * 24],
+                &scale,
+                &base,
+                4,
+                iters,
+                1e-6,
+            );
+            let want0 = crate::refops::rmsnorm(
+                &r::hc_pre_apply_cpu(hi, None, 4),
+                Some(&norm),
+                1e-20,
+            );
+            let want1 = crate::refops::rmsnorm(
+                &r::hc_pre_apply_cpu(hi, Some(&pre0), 4),
+                Some(&norm),
+                1e-20,
+            );
+            let want_head = crate::refops::rmsnorm(
+                &r::hc_pre_apply_cpu(hi, Some(&pre1), 4),
+                Some(&norm),
+                1e-20,
+            );
+            assert_close(&got_xn0[i * hidden..(i + 1) * hidden], &want0, 1e-5, 1e-5);
+            assert_close(&got_xn1[i * hidden..(i + 1) * hidden], &want1, 1e-5, 1e-5);
+            assert_close(&got_head[i * hidden..(i + 1) * hidden], &want_head, 1e-5, 1e-5);
+            let mut want_sp = Vec::with_capacity(24);
+            want_sp.extend_from_slice(&pre1);
+            want_sp.extend_from_slice(&post1);
+            want_sp.extend_from_slice(&comb1);
+            assert_close(&got_split[i * 24..(i + 1) * 24], &want_sp, 1e-5, 1e-5);
+        }
+    }
+
+    // 2. engram_dequant (IQ4_NL, Q8_0) + engram_apply (hidden=5120).
+    {
+        let (m, n_cols, hd) = (3usize, 24usize, 256usize);
+        for ty in [GgmlType::Iq4Nl, GgmlType::Q8_0] {
+            let row_bytes = ty.row_bytes(hd).unwrap();
+            let mut raw: Vec<u8> =
+                (0..m * n_cols * row_bytes).map(|_| rng.r#gen()).collect();
+            for blk in raw.chunks_exact_mut(ty.block_bytes()) {
+                blk[..2].copy_from_slice(
+                    &f16::from_f32(rng.gen_range(0.005..0.05)).to_bits().to_le_bytes(),
+                );
+            }
+            let t_raw = Tensor::from_bytes(&ctx, &raw, &[raw.len()], DType::I8).unwrap();
+            let t_out = zeros(&ctx, m * n_cols * hd, DType::F32);
+            run(&ctx, |p| {
+                engram_dequant(&ctx, p, &t_raw, &t_out, m, n_cols, hd, row_bytes, ty)
+                    .unwrap();
+            });
+            let mut want = vec![0f32; m * n_cols * hd];
+            crate::gguf::dequantize(ty, &raw, &mut want).unwrap();
+            assert_close(&t_out.to_f32().unwrap(), &want, 1e-6, 1e-6);
+        }
+
+        let hidden = 5120usize;
+        let mut h = f32s(&mut rng, m * 4 * hidden, -1.0, 1.0);
+        let kv = f32s(&mut rng, m * 5 * hidden, -1.0, 1.0);
+        let gw = f32s(&mut rng, 4 * hidden, 0.2, 1.5);
+        let th = tensor(&ctx, &h);
+        let tkv = tensor(&ctx, &kv);
+        let tgw = tensor(&ctx, &gw);
+        run(&ctx, |p| engram_apply(&ctx, p, &th, &tkv, &tgw, m, hidden, 1e-20).unwrap());
+        for i in 0..m {
+            r::engram_apply_cpu(
+                &mut h[i * 4 * hidden..(i + 1) * 4 * hidden],
+                &kv[i * 5 * hidden..(i + 1) * 5 * hidden],
+                &gw,
+                4,
+                1e-20,
+            );
+        }
+        assert_close(&th.to_f32().unwrap(), &h, 1e-5, 1e-5);
+    }
+
+    // 3. router with E=384, k=6.
+    {
+        let (m, e, k, scale) = (4usize, 384usize, 6usize, 2.5f32);
+        let logits = f32s(&mut rng, m * e, -4.0, 4.0);
+        let bias = f32s(&mut rng, e, -0.5, 0.5);
+        let t_l = tensor(&ctx, &logits);
+        let t_b = tensor(&ctx, &bias);
+        let t_tok = u32s(&ctx, &[0, 1, 2, 3]);
+        let t_sel = zeros(&ctx, m * k, DType::U32);
+        let t_w = zeros(&ctx, m * k, DType::F32);
+        run(&ctx, |p| {
+            router(&ctx, p, &t_l, Some(&t_b), None, &t_tok, &t_sel, &t_w, m, e, k, scale)
+                .unwrap();
+        });
+        let got_sel = t_sel.to_u32().unwrap();
+        let got_w = t_w.to_f32().unwrap();
+        for i in 0..m {
+            let (wsel, ww) =
+                r::route(&logits[i * e..(i + 1) * e], Some(&bias), None, k, scale);
+            let wsel_u32: Vec<u32> = wsel.into_iter().map(|v| v as u32).collect();
+            assert_eq!(&got_sel[i * k..(i + 1) * k], wsel_u32.as_slice());
+            assert_close(&got_w[i * k..(i + 1) * k], &ww, 1e-5, 1e-5);
+        }
+    }
+
+    // 4. V4.1 indexer (heads=32, ratio=1) + candidate block selection + masking.
+    {
+        let (m, heads, dim, ratio, bs, k_blk, top_k) = (16usize, 32usize, 128usize, 1usize, 8usize, 4usize, 12usize);
+        let pos0 = 40usize; // n_vis ranges 41..56, n_blk ranges 6..7 (> k_blk=4)
+        let cap = pos0 + m;
+        let blk_cap = cap.div_ceil(bs);
+        let q = f32s(&mut rng, m * heads * dim, -1.0, 1.0);
+        let w = f32s(&mut rng, m * heads, -0.5, 1.5);
+        let keys_f: Vec<f32> =
+            f32s(&mut rng, cap * dim, -1.0, 1.0).into_iter().map(round_f16).collect();
+        let scale = 1.0 / ((dim * heads) as f32).sqrt();
+
+        let tq = tensor(&ctx, &q);
+        let tw = tensor(&ctx, &w);
+        let tk = f16_tensor(&ctx, &keys_f);
+        let tsc = zeros(&ctx, m * cap, DType::F32);
+        let tbsc = zeros(&ctx, m * blk_cap, DType::F32);
+        let tcsel = zeros(&ctx, m * k_blk, DType::U32);
+        let tccnt = zeros(&ctx, m, DType::U32);
+        let tsel = zeros(&ctx, m * top_k, DType::U32);
+        let tcnt = zeros(&ctx, m, DType::U32);
+
+        run(&ctx, |p| {
+            indexer_scores_ratio(
+                &ctx, p, &tq, &tw, &tk, &tsc, m, heads, cap, pos0, scale, ratio,
+            )
+            .unwrap();
+            p.memory_barrier().unwrap();
+            cand_block_max(&ctx, p, &tsc, &tbsc, m, cap, blk_cap, pos0, ratio, bs)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            topk_ratio(&ctx, p, &tbsc, &tcsel, &tccnt, m, blk_cap, pos0, k_blk, ratio, bs)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            cand_mask(&ctx, p, &tsc, &tcsel, &tccnt, m, cap, k_blk, pos0, ratio, bs)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            topk_ratio(&ctx, p, &tsc, &tsel, &tcnt, m, cap, pos0, top_k, ratio, 1)
+                .unwrap();
+        });
+        let got_sel = tsel.to_u32().unwrap();
+        let got_cnt = tcnt.to_u32().unwrap();
+        for i in 0..m {
+            let nv = (pos0 + i + 1) / ratio;
+            assert_eq!(got_cnt[i] as usize, top_k.min(nv));
+            let w_scaled: Vec<f32> = w[i * heads..(i + 1) * heads]
+                .iter()
+                .map(|&v| v * scale)
+                .collect();
+            let mut sc_cpu = r::indexer_scores(
+                &q[i * heads * dim..(i + 1) * heads * dim],
+                &w_scaled,
+                &keys_f[..nv * dim],
+                dim,
+            );
+            let keep = r::cand_blocks_cpu(&sc_cpu, bs, k_blk);
+            for (c, &kp) in keep.iter().enumerate() {
+                if !kp {
+                    sc_cpu[c] = f32::NEG_INFINITY;
+                }
+            }
+            // Every selected index must be inside a kept block.
+            for &idx in &got_sel[i * top_k..i * top_k + got_cnt[i] as usize] {
+                assert!(keep[idx as usize], "row {i} picked masked idx {idx}");
+            }
+        }
+    }
+
+    // 5. kv_store_v41 (no FP8 QAT) + comp_pool_r2 + rope_store_f16 + attend_fused_with_qnorm(false).
+    {
+        let rope = Config::deepseek41_flash().rope(2);
+        let tt = tensor(&ctx, &rope_table(&rope, 0, 16));
+        let kv0 = f32s(&mut rng, 2 * 512, -2.0, 2.0);
+        let tkv = tensor(&ctx, &kv0);
+        let trun = zeros(&ctx, 2 * 512, DType::F16);
+        run(&ctx, |p| kv_store_v41(&ctx, p, &tkv, &trun, &tt, 4, 2).unwrap());
+        let mut want = kv0.clone();
+        for i in 0..2 {
+            r::rope_tail(&mut want[i * 512..(i + 1) * 512], 512, &rope, 4 + i, false);
+        }
+        assert_close(&tkv.to_f32().unwrap(), &want, 1e-6, 1e-6);
+
+        // attend_fused_with_qnorm(..., q_norm = false) vs CPU without head_rmsnorm.
+        let (heads, m, pos0) = (16usize, 2usize, 4usize);
+        let q = f32s(&mut rng, m * heads * 512, -0.5, 0.5);
+        let sinks = f32s(&mut rng, heads, -1.0, 1.0);
+        let ring_f: Vec<f32> =
+            f32s(&mut rng, WINDOW * 512, -0.5, 0.5).into_iter().map(round_f16).collect();
+        let run_f: Vec<f32> = want.iter().map(|&v| round_f16(v)).collect();
+        let tq = tensor(&ctx, &q);
+        let tring = f16_tensor(&ctx, &ring_f);
+        let tsinks = tensor(&ctx, &sinks);
+        let tout = zeros(&ctx, m * heads * 512, DType::F32);
+        let fuse = PromptFuse { table: &tt, t0: pos0, eps: 1e-20 };
+        run(&ctx, |p| {
+            attend_fused_with_qnorm(
+                &ctx,
+                p,
+                &tq,
+                &trun,
+                &tring,
+                CompRows::None,
+                &tsinks,
+                &tout,
+                m,
+                heads,
+                pos0,
+                fuse,
+                false,
+                false,
+            )
+            .unwrap();
+        });
+        let got = tout.to_f32().unwrap();
+        for i in 0..m {
+            let mut qi = q[i * heads * 512..(i + 1) * heads * 512].to_vec();
+            r::rope_tail(&mut qi, 512, &rope, pos0 + i, false);
+            let mut rows: Vec<&[f32]> = Vec::new();
+            for p in 0..pos0 {
+                rows.push(&ring_f[(p % WINDOW) * 512..(p % WINDOW + 1) * 512]);
+            }
+            for j in 0..=i {
+                rows.push(&run_f[j * 512..(j + 1) * 512]);
+            }
+            let mut oi = r::sink_attention(&qi, &rows, &sinks, 512);
+            r::rope_tail(&mut oi, 512, &rope, pos0 + i, true);
+            assert_close(&got[i * heads * 512..(i + 1) * heads * 512], &oi, 1e-4, 1e-4);
+        }
+
+        // Fused V4.1 hc41_pre_mix_f32 (decode split-K) + hc41_split_collapse_norm_with_splits
+        // and hc41_pre_mix_f32_mu (prefill NAX coopmat, ragged m=19).
+        {
+            let hidden = 128usize;
+            let hc_dim = 4 * hidden;
+            let m = 19usize;
+            let rms_eps = 1e-6f32;
+            let hc_eps = 1e-6f32;
+            let h_data = f32s(&mut rng, m * hc_dim, -1.5, 1.5);
+            let w_data = f32s(&mut rng, 24 * hc_dim, -0.5, 0.5);
+            let scale_data = vec![0.12f32, 0.15, 0.08];
+            let base_data = f32s(&mut rng, 24, -0.4, 0.4);
+            let norm_data = f32s(&mut rng, hidden, 0.5, 1.5);
+            let pre_init = f32s(&mut rng, m * 4, 0.1, 0.9);
+            let th = tensor(&ctx, &h_data);
+            let tw_bytes: Vec<u8> = bytemuck::cast_slice(&w_data).to_vec();
+            let tw_t = Tensor::from_bytes(&ctx, &tw_bytes, &[tw_bytes.len()], DType::I8)
+                .unwrap();
+            let qw = QWeight::new(
+                tw_t,
+                crate::gguf::GgmlType::F32,
+                hc_dim,
+                24,
+            )
+            .unwrap();
+            let tscale = tensor(&ctx, &scale_data);
+            let tbase = tensor(&ctx, &base_data);
+            let tnorm = tensor(&ctx, &norm_data);
+
+            // CPU reference for all m rows.
+            let mut want_mix = vec![0f32; m * 24];
+            let mut want_split = vec![0f32; m * 24];
+            let mut want_pre = vec![0f32; m * 4];
+            let mut want_xn = vec![0f32; m * hidden];
+            let w_mat = crate::refops::Mat { rows: 24, cols: hc_dim, w: w_data.clone() };
+            for i in 0..m {
+                let hi = &h_data[i * hc_dim..(i + 1) * hc_dim];
+                let hn = crate::refops::rmsnorm(hi, None, rms_eps);
+                let mx = w_mat.mv(&hn);
+                want_mix[i * 24..(i + 1) * 24].copy_from_slice(&mx);
+                let (apre, apost, acomb) = r::hc_mixes_cpu(
+                    hi,
+                    &w_mat,
+                    &scale_data,
+                    &base_data,
+                    4,
+                    20,
+                    hc_eps,
+                    rms_eps,
+                );
+                want_pre[i * 4..(i + 1) * 4].copy_from_slice(&apre);
+                want_split[i * 24..i * 24 + 4].copy_from_slice(&apre);
+                want_split[i * 24 + 4..i * 24 + 8].copy_from_slice(&apost);
+                want_split[i * 24 + 8..i * 24 + 24].copy_from_slice(&acomb);
+                let x_in = r::hc_pre_apply_cpu(hi, Some(&pre_init[i * 4..(i + 1) * 4]), 4);
+                let xn = crate::refops::rmsnorm(&x_in, Some(&norm_data), rms_eps);
+                want_xn[i * hidden..(i + 1) * hidden].copy_from_slice(&xn);
+            }
+
+            // 1) Decode fused split-K (m=3) + hc41_split_collapse_norm_with_splits.
+            let m_dec = 3usize;
+            let tpart = zeros(&ctx, m_dec * HC41_PRE_MIX_SPLITS * 25, DType::F32);
+            let tpre = tensor(&ctx, &pre_init[..m_dec * 4]);
+            let tsplit = zeros(&ctx, m_dec * 24, DType::F32);
+            let txn = zeros(&ctx, m_dec * hidden, DType::F32);
+            run(&ctx, |p| {
+                hc41_pre_mix_f32(&ctx, p, &th, &qw, &tpart, m_dec, hc_dim, HC41_PRE_MIX_SPLITS)
+                    .unwrap();
+                p.memory_barrier().unwrap();
+                hc41_split_collapse_norm_with_splits(
+                    &ctx,
+                    p,
+                    &tpart,
+                    &tscale,
+                    &tbase,
+                    &th,
+                    &tpre,
+                    &tnorm,
+                    &tsplit,
+                    &txn,
+                    m_dec,
+                    hidden,
+                    20,
+                    hc_eps,
+                    rms_eps,
+                    true,
+                    true,
+                    HC41_PRE_MIX_SPLITS,
+                )
+                .unwrap();
+            });
+            assert_close(&tsplit.to_f32().unwrap(), &want_split[..m_dec * 24], 1e-4, 1e-4);
+            assert_close(&tpre.to_f32().unwrap(), &want_pre[..m_dec * 4], 1e-4, 1e-4);
+            assert_close(&txn.to_f32().unwrap(), &want_xn[..m_dec * hidden], 1e-4, 1e-4);
+
+            // 2) Prefill fused NAX coopmat (ragged m=19).
+            if ctx.matrix_units() {
+                let rbf16 = |v: f32| -> f32 {
+                    let b = v.to_bits();
+                    let r = b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000;
+                    f32::from_bits(r)
+                };
+                let w_bf16 = crate::refops::Mat {
+                    rows: 24,
+                    cols: hc_dim,
+                    w: w_data.iter().map(|&v| rbf16(v)).collect(),
+                };
+                let mut want_mix_bf16 = vec![0f32; m * 24];
+                for i in 0..m {
+                    let hi = &h_data[i * hc_dim..(i + 1) * hc_dim];
+                    let ss: f64 = hi.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                    let inv = (ss / hc_dim as f64 + f64::from(rms_eps)).sqrt().recip() as f32;
+                    let hb: Vec<f32> = hi.iter().map(|&v| rbf16(v)).collect();
+                    let mx = w_bf16.mv(&hb);
+                    for o in 0..24 {
+                        want_mix_bf16[i * 24 + o] = mx[o] * inv;
+                    }
+                }
+                let tmix = zeros(&ctx, m * 24, DType::F32);
+                run(&ctx, |p| {
+                    hc41_pre_mix_f32_mu(&ctx, p, &th, &qw, &tmix, m, hc_dim, rms_eps)
+                        .unwrap();
+                });
+                let got_mix = tmix.to_f32().unwrap();
+                assert_close(&got_mix, &want_mix_bf16, 1e-4, 5e-4);
+                assert_close(&got_mix, &want_mix, 0.15, 0.15);
+            }
+        }
+    }
+}

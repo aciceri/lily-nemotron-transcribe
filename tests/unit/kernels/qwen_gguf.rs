@@ -64,7 +64,11 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                     blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
                 }
             }
-            GgmlType::I32 | GgmlType::Q4_0 | GgmlType::Nvfp4 | GgmlType::Q2_0 => {
+            GgmlType::I32
+            | GgmlType::Q4_0
+            | GgmlType::Nvfp4
+            | GgmlType::Q1_0
+            | GgmlType::Q2_0 => {
                 unreachable!()
             }
         }

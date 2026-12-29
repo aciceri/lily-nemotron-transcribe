@@ -4,6 +4,7 @@
 //! lily loads ds4's published GGUF as it is.
 
 pub mod config;
+pub mod engram;
 pub mod mlx;
 pub mod reference;
 pub mod schema;

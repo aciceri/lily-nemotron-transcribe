@@ -21,9 +21,23 @@ const SPLITS: [&str; 3] = [
 /// The beginning-of-sentence token the template opens with.
 pub const BOS: &str = "<｜begin▁of▁sentence｜>";
 
+fn gguf_vocab(g: &Gguf) -> Result<usize> {
+    let arch = g.architecture()?;
+    if let Some(v) = g
+        .get(&format!("{arch}.vocab_size"))
+        .and_then(crate::gguf::Value::as_u64)
+    {
+        return Ok(v as usize);
+    }
+    if let Some(crate::gguf::Value::Array(toks)) = g.get("tokenizer.ggml.tokens") {
+        return Ok(toks.len());
+    }
+    anyhow::bail!("{arch}.vocab_size and tokenizer.ggml.tokens are both missing")
+}
+
 /// The `tokenizer.json` of the file's vocabulary.
 pub fn tokenizer_json(g: &Gguf) -> Result<String> {
-    let vocab = g.u64(&format!("{}.vocab_size", super::config::ARCH))? as usize;
+    let vocab = gguf_vocab(g)?;
     crate::glm53::tokenizer::bpe_json(g, "joyai-llm", &SPLITS, vocab)
 }
 
@@ -31,19 +45,22 @@ pub fn tokenizer_json(g: &Gguf) -> Result<String> {
 /// without one).
 pub fn chat_template(g: &Gguf) -> Result<String> {
     let t = g.str("tokenizer.chat_template")?;
-    let open = "{{- bos_token -}}";
-    ensure!(t.contains(open), "DeepSeek chat template lacks its bos_token");
     ensure!(
         t.contains("enable_thinking"),
         "DeepSeek chat template has no thinking switch"
     );
-    Ok(t.replace(open, &format!("{{{{- '{BOS}' -}}}}")))
+    let open = "{{- bos_token -}}";
+    if t.contains(open) {
+        Ok(t.replace(open, &format!("{{{{- '{BOS}' -}}}}")))
+    } else {
+        Ok(t.to_string())
+    }
 }
 
 /// Turn-ending ids: `<｜end▁of▁sentence｜>` (the file's eos) and
 /// `<｜User｜>`.
 pub fn stop_ids(g: &Gguf) -> Result<Vec<u32>> {
-    let vocab = g.u64(&format!("{}.vocab_size", super::config::ARCH))?;
+    let vocab = gguf_vocab(g)? as u64;
     let eos = g.u64("tokenizer.ggml.eos_token_id")?;
     ensure!(eos < vocab, "eos token {eos} is outside the vocabulary of {vocab}");
     let mut ids = vec![eos as u32];

@@ -11,11 +11,32 @@ use crate::gguf::{GgmlType, Gguf, Value};
 
 /// The quantized projections (attention, shared experts, output head).
 const Q8_0: &[GgmlType] = &[GgmlType::Q8_0];
-/// The small projections the published file keeps in F16 (HC controls,
-/// compressors, indexer, router, embedding).
+/// The small projections the published V4 file keeps in F16.
 const F16: &[GgmlType] = &[GgmlType::F16];
-/// Types the routed-expert kernels (per-pair and grouped) decode.
+/// Types the V4 routed-expert kernels decode.
 const EXPERT: &[GgmlType] = &[GgmlType::Iq2Xxs, GgmlType::Q2K];
+/// Dense / attention / shared-expert / embedding projections accepted for V4.1.
+const V41_DENSE: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Q6K,
+    GgmlType::Q5K,
+    GgmlType::Q4K,
+    GgmlType::Bf16,
+    GgmlType::F16,
+    GgmlType::F32,
+];
+/// Routed-expert quant types accepted for V4.1.
+const V41_EXPERT: &[GgmlType] = &[
+    GgmlType::Q1_0,
+    GgmlType::Iq1S,
+    GgmlType::Iq1M,
+    GgmlType::Iq2Xxs,
+    GgmlType::Iq2Xs,
+    GgmlType::Iq2S,
+    GgmlType::Q2K,
+    GgmlType::Q4K,
+    GgmlType::Q8_0,
+];
 const F32: &[GgmlType] = &[GgmlType::F32];
 const I32: &[GgmlType] = &[GgmlType::I32];
 
@@ -37,6 +58,9 @@ fn spec(name: String, dims: &[usize], types: &'static [GgmlType]) -> Spec {
 
 /// Every tensor the model reads.
 pub fn expected(c: &Config) -> Vec<Spec> {
+    if c.is_v41() {
+        return expected_v41(c);
+    }
     let h = c.hidden;
     let mut v = vec![
         spec("token_embd.weight".into(), &[h, c.vocab], F16),
@@ -49,6 +73,100 @@ pub fn expected(c: &Config) -> Vec<Spec> {
     for il in 0..c.n_layer {
         let router = Router { types: F16, hash: c.is_hash_layer(il) };
         layer(&mut v, c, &format!("blk.{il}"), c.ratio(il), c.has_indexer(il), router);
+    }
+    v
+}
+
+/// Every required tensor of DeepSeek V4.1 Flash.
+pub fn expected_v41(c: &Config) -> Vec<Spec> {
+    let h = c.hidden;
+    let group_in = c.o_group_heads() * c.head_dim;
+    let mut v = vec![
+        spec("token_embd.weight".into(), &[h, c.vocab], V41_DENSE),
+        spec("output.weight".into(), &[h, c.vocab], V41_DENSE),
+        spec("output_norm.weight".into(), &[h], F32),
+    ];
+    for il in 0..c.n_layer {
+        let n = |s: &str| format!("blk.{il}.{s}");
+        v.push(spec(n("attn_norm.weight"), &[h], F32));
+        v.push(spec(n("ffn_norm.weight"), &[h], F32));
+        for p in ["attn", "ffn"] {
+            v.push(spec(
+                n(&format!("hc_{p}_fn.weight")),
+                &[c.hc_dim(), c.hc_mix()],
+                V41_DENSE,
+            ));
+            v.push(spec(n(&format!("hc_{p}_scale.weight")), &[3], F32));
+            v.push(spec(n(&format!("hc_{p}_base.weight")), &[c.hc_mix()], F32));
+        }
+        v.push(spec(n("attn_q_a.weight"), &[h, c.q_lora], V41_DENSE));
+        v.push(spec(n("attn_q_a_norm.weight"), &[c.q_lora], F32));
+        v.push(spec(n("attn_q_b.weight"), &[c.q_lora, c.q_dim()], V41_DENSE));
+        v.push(spec(n("attn_kv.weight"), &[h, c.head_dim], V41_DENSE));
+        v.push(spec(n("attn_kv_a_norm.weight"), &[c.head_dim], F32));
+        v.push(spec(n("attn_sinks.weight"), &[c.n_head], F32));
+        v.push(spec(
+            n("attn_output_a.weight"),
+            &[group_in, c.o_lora, c.o_groups],
+            V41_DENSE,
+        ));
+        v.push(spec(
+            n("attn_output_b.weight"),
+            &[c.o_groups * c.o_lora, h],
+            V41_DENSE,
+        ));
+        if c.is_kv_source(il) {
+            v.push(spec(n("attn_compressor_kv.weight"), &[h, c.head_dim], V41_DENSE));
+            v.push(spec(n("attn_compressor_norm.weight"), &[c.head_dim], F32));
+            if c.ratio(il) > 1 {
+                v.push(spec(
+                    n("attn_compressor_gate.weight"),
+                    &[h, c.head_dim],
+                    V41_DENSE,
+                ));
+            }
+            v.push(spec(
+                n("indexer.attn_k.weight"),
+                &[c.head_dim, c.indexer_dim],
+                V41_DENSE,
+            ));
+            v.push(spec(n("indexer.k_norm.weight"), &[c.indexer_dim], F32));
+        }
+        if c.is_topk_source(il) {
+            v.push(spec(
+                n("indexer.attn_q_b.weight"),
+                &[c.q_lora, c.indexer_heads * c.indexer_dim],
+                V41_DENSE,
+            ));
+            v.push(spec(n("indexer.proj.weight"), &[h, c.indexer_heads], V41_DENSE));
+        }
+        if let Some(ref eg) = c.engram
+            && eg.module_index(il).is_some()
+        {
+            v.push(spec(
+                n("engram_kv.weight"),
+                &[eg.row_width(), h * (c.n_hc + 1)],
+                V41_DENSE,
+            ));
+            v.push(spec(n("engram_gate.weight"), &[h, c.n_hc], F32));
+        }
+        v.push(spec(n("ffn_gate_inp.weight"), &[h, c.n_expert], V41_DENSE));
+        v.push(spec(n("exp_probs_b.bias"), &[c.n_expert], F32));
+        for t in ["ffn_gate_exps", "ffn_up_exps"] {
+            v.push(spec(
+                n(&format!("{t}.weight")),
+                &[h, c.ff_expert, c.n_expert],
+                V41_EXPERT,
+            ));
+        }
+        v.push(spec(
+            n("ffn_down_exps.weight"),
+            &[c.ff_expert, h, c.n_expert],
+            V41_EXPERT,
+        ));
+        v.push(spec(n("ffn_gate_shexp.weight"), &[h, c.ff_expert], V41_DENSE));
+        v.push(spec(n("ffn_up_shexp.weight"), &[h, c.ff_expert], V41_DENSE));
+        v.push(spec(n("ffn_down_shexp.weight"), &[c.ff_expert, h], V41_DENSE));
     }
     v
 }
@@ -145,6 +263,25 @@ pub fn fused_groups(c: &Config) -> Vec<Vec<String>> {
 pub fn validate(g: &Gguf, c: &Config) -> Result<()> {
     let specs = expected(c);
     check_specs(g, &specs, &fused_groups(c))?;
+    if c.is_v41() {
+        // Text-only V4.1 loads ignore optional vision router biases and an
+        // embedded Engram table (which is paged lazily).
+        let required: std::collections::HashSet<&str> =
+            specs.iter().map(|s| s.name.as_str()).collect();
+        for t in &g.tensors {
+            if required.contains(t.name.as_str()) {
+                continue;
+            }
+            let allowed_extra = t.name == "per_layer_token_embd.weight"
+                || t.name.ends_with(".exp_probs_b_vl.bias");
+            ensure!(
+                allowed_extra,
+                "unexpected tensor {} in DeepSeek V4.1 Flash GGUF",
+                t.name
+            );
+        }
+        return Ok(());
+    }
     ensure!(
         g.tensors.len() == specs.len(),
         "the file has {} tensors, DeepSeek V4 Flash's graph reads {}",

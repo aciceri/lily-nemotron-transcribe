@@ -34,13 +34,17 @@
     defined(KERNEL_glm53_gemv_iq2_s_m1) || \
     defined(KERNEL_glm53_gemv_iq2_s_m2) || \
     defined(KERNEL_glm53_gemv_iq2_s_m3) || \
-    defined(KERNEL_glm53_gemv_iq2_s_m4)
+    defined(KERNEL_glm53_gemv_iq2_s_m4) || \
+    defined(KERNEL_glm53_moe_gate_up_iq2_s) || \
+    defined(KERNEL_glm53_moe_down_iq2_s)
 #define GLM53_EXT_TYPES
 #endif
 #if defined(KERNEL_glm53_gemv_mxfp4_m1) || defined(KERNEL_glm53_gemv_mxfp4_m2) || \
     defined(KERNEL_glm53_gemv_mxfp4_m3) || defined(KERNEL_glm53_gemv_mxfp4_m4) || \
     defined(KERNEL_glm53_gemv_nvfp4_m1) || defined(KERNEL_glm53_gemv_nvfp4_m2) || \
     defined(KERNEL_glm53_gemv_nvfp4_m3) || defined(KERNEL_glm53_gemv_nvfp4_m4) || \
+    defined(KERNEL_glm53_gemv_q1_0_m1) || defined(KERNEL_glm53_gemv_q1_0_m2) || \
+    defined(KERNEL_glm53_gemv_q1_0_m3) || defined(KERNEL_glm53_gemv_q1_0_m4) || \
     defined(KERNEL_glm53_gemv_q2_0_m1) || defined(KERNEL_glm53_gemv_q2_0_m2) || \
     defined(KERNEL_glm53_gemv_q2_0_m3) || defined(KERNEL_glm53_gemv_q2_0_m4) || \
     defined(KERNEL_glm53_gemv_iq2_xs_m1) || defined(KERNEL_glm53_gemv_iq2_xs_m2) || \
@@ -52,7 +56,11 @@
     defined(KERNEL_glm53_gemv_iq1_m_m1) || defined(KERNEL_glm53_gemv_iq1_m_m2) || \
     defined(KERNEL_glm53_gemv_iq1_m_m3) || defined(KERNEL_glm53_gemv_iq1_m_m4) || \
     defined(KERNEL_glm53_gemv_iq4_xs_m1) || defined(KERNEL_glm53_gemv_iq4_xs_m2) || \
-    defined(KERNEL_glm53_gemv_iq4_xs_m3) || defined(KERNEL_glm53_gemv_iq4_xs_m4)
+    defined(KERNEL_glm53_gemv_iq4_xs_m3) || defined(KERNEL_glm53_gemv_iq4_xs_m4) || \
+    defined(KERNEL_glm53_moe_gate_up_q1_0) || defined(KERNEL_glm53_moe_down_q1_0) || \
+    defined(KERNEL_glm53_moe_gate_up_iq1_s) || defined(KERNEL_glm53_moe_down_iq1_s) || \
+    defined(KERNEL_glm53_moe_gate_up_iq1_m) || defined(KERNEL_glm53_moe_down_iq1_m) || \
+    defined(KERNEL_glm53_moe_gate_up_iq2_xs) || defined(KERNEL_glm53_moe_down_iq2_xs)
 #define GLM53_INKLING_TYPES
 #endif
 #if !defined(KERNEL_glm53_moe_gate_up_iq2_xxs) && \
@@ -177,6 +185,9 @@
 #elif defined(KERNEL_glm53_gemv_nvfp4_m1) || defined(KERNEL_glm53_gemv_nvfp4_m2) || \
     defined(KERNEL_glm53_gemv_nvfp4_m3) || defined(KERNEL_glm53_gemv_nvfp4_m4)
 #define GEMV_TYPE GLM53_NVFP4
+#elif defined(KERNEL_glm53_gemv_q1_0_m1) || defined(KERNEL_glm53_gemv_q1_0_m2) || \
+    defined(KERNEL_glm53_gemv_q1_0_m3) || defined(KERNEL_glm53_gemv_q1_0_m4)
+#define GEMV_TYPE GLM53_Q1_0
 #elif defined(KERNEL_glm53_gemv_q2_0_m1) || defined(KERNEL_glm53_gemv_q2_0_m2) || \
     defined(KERNEL_glm53_gemv_q2_0_m3) || defined(KERNEL_glm53_gemv_q2_0_m4)
 #define GEMV_TYPE GLM53_Q2_0
@@ -226,6 +237,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq4_nl_m1) || \
     defined(KERNEL_glm53_gemv_iq2_s_m1) || \
     defined(KERNEL_glm53_gemv_mxfp4_m1) || defined(KERNEL_glm53_gemv_nvfp4_m1) || \
+    defined(KERNEL_glm53_gemv_q1_0_m1) || \
     defined(KERNEL_glm53_gemv_q2_0_m1) || defined(KERNEL_glm53_gemv_iq2_xs_m1) || \
     defined(KERNEL_glm53_gemv_iq3_xxs_m1) || defined(KERNEL_glm53_gemv_iq1_s_m1) || \
     defined(KERNEL_glm53_gemv_iq1_m_m1) || defined(KERNEL_glm53_gemv_iq4_xs_m1)
@@ -242,6 +254,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq4_nl_m2) || \
     defined(KERNEL_glm53_gemv_iq2_s_m2) || \
     defined(KERNEL_glm53_gemv_mxfp4_m2) || defined(KERNEL_glm53_gemv_nvfp4_m2) || \
+    defined(KERNEL_glm53_gemv_q1_0_m2) || \
     defined(KERNEL_glm53_gemv_q2_0_m2) || defined(KERNEL_glm53_gemv_iq2_xs_m2) || \
     defined(KERNEL_glm53_gemv_iq3_xxs_m2) || defined(KERNEL_glm53_gemv_iq1_s_m2) || \
     defined(KERNEL_glm53_gemv_iq1_m_m2) || defined(KERNEL_glm53_gemv_iq4_xs_m2)
@@ -258,6 +271,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq4_nl_m3) || \
     defined(KERNEL_glm53_gemv_iq2_s_m3) || \
     defined(KERNEL_glm53_gemv_mxfp4_m3) || defined(KERNEL_glm53_gemv_nvfp4_m3) || \
+    defined(KERNEL_glm53_gemv_q1_0_m3) || \
     defined(KERNEL_glm53_gemv_q2_0_m3) || defined(KERNEL_glm53_gemv_iq2_xs_m3) || \
     defined(KERNEL_glm53_gemv_iq3_xxs_m3) || defined(KERNEL_glm53_gemv_iq1_s_m3) || \
     defined(KERNEL_glm53_gemv_iq1_m_m3) || defined(KERNEL_glm53_gemv_iq4_xs_m3)
@@ -274,6 +288,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq4_nl_m4) || \
     defined(KERNEL_glm53_gemv_iq2_s_m4) || \
     defined(KERNEL_glm53_gemv_mxfp4_m4) || defined(KERNEL_glm53_gemv_nvfp4_m4) || \
+    defined(KERNEL_glm53_gemv_q1_0_m4) || \
     defined(KERNEL_glm53_gemv_q2_0_m4) || defined(KERNEL_glm53_gemv_iq2_xs_m4) || \
     defined(KERNEL_glm53_gemv_iq3_xxs_m4) || defined(KERNEL_glm53_gemv_iq1_s_m4) || \
     defined(KERNEL_glm53_gemv_iq1_m_m4) || defined(KERNEL_glm53_gemv_iq4_xs_m4)
@@ -2125,8 +2140,19 @@ void main() {
 }
 #endif
 
+#if defined(KERNEL_glm53_moe_gate_up_q2_k) || \
+    defined(KERNEL_glm53_moe_gate_up_iq1_m) || \
+    defined(KERNEL_glm53_moe_gate_up_iq2_xs) || \
+    defined(KERNEL_glm53_moe_gate_up_iq2_s)
 #if defined(KERNEL_glm53_moe_gate_up_q2_k)
 #define MOE_TYPE GLM53_Q2_K
+#elif defined(KERNEL_glm53_moe_gate_up_iq1_m)
+#define MOE_TYPE GLM53_IQ1_M
+#elif defined(KERNEL_glm53_moe_gate_up_iq2_xs)
+#define MOE_TYPE GLM53_IQ2_XS
+#else
+#define MOE_TYPE GLM53_IQ2_S
+#endif
 void main() {
     const uint K = arg_u32(6);
     const uint F = arg_u32(7);
@@ -2156,6 +2182,163 @@ void main() {
     au = subgroupAdd(au);
     if (gl_SubgroupInvocationID == 0u) {
         F32(arg(5)).v[slot * F + r] = glm53_moe_act(ag, au, limit, we);
+    }
+}
+#endif
+
+// IQ1_S routed gate/up (2 output rows per subgroup): cooperatively loads the
+// 4 KB packed IQ1_S grid and 2 KB 4-element FP16 LUT into shared memory once
+// per workgroup, loads each 32-element activation chunk once, and shares it
+// (plus its sum for the delta term) across gate[r], up[r], gate[r+1], up[r+1].
+#ifdef KERNEL_glm53_moe_gate_up_iq1_s
+shared uint glm53_sh_iq1s_p[1024];
+shared u16vec4 glm53_sh_iq1_4lut[256];
+float glm53_dot_iq1_s_sh(uint64_t row, uint t, in vec4 xa[4], in vec4 xb[4], float xsum) {
+    const uint64_t b = row + uint64_t(t >> 3u) * 50u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint qh = uint(U16(b + 34u).v[ib]);
+    const float dl = d * float(2u * ((qh >> 12u) & 7u) + 1u);
+    const float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+    const uint qs = uint(U16(b + 2u).v[2u * ib]) | (uint(U16(b + 2u).v[2u * ib + 1u]) << 16u);
+    float s = delta * xsum;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+        const uint p = (glm53_sh_iq1s_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
+        s += dot(vec4(uint16BitsToFloat16(glm53_sh_iq1_4lut[p & 0xffu])), xa[l])
+           + dot(vec4(uint16BitsToFloat16(glm53_sh_iq1_4lut[p >> 8u])), xb[l]);
+    }
+    return dl * s;
+}
+void main() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    glm53_sh_iq1s_p[li] = glm53_iq1s_grid_p[li];
+    glm53_sh_iq1s_p[256u + li] = glm53_iq1s_grid_p[256u + li];
+    glm53_sh_iq1s_p[512u + li] = glm53_iq1s_grid_p[512u + li];
+    glm53_sh_iq1s_p[768u + li] = glm53_iq1s_grid_p[768u + li];
+    glm53_sh_iq1_4lut[li] = u16vec4(
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 0, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 2, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 4, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 6, 2)))
+    );
+    barrier();
+    const uint K = arg_u32(6);
+    const uint F = arg_u32(7);
+    const uint row_bytes = arg_u32(8);
+    const uint used = arg_u32(9);
+    const float limit = arg_f32(10);
+    const uint slot = gl_WorkGroupID.y;
+    const uint i = slot / used;
+    const uint r = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
+    if (r >= F) return;
+    const bool has1 = (r + 1u) < F;
+    const uint e = U32(arg(3)).v[slot];
+    const float we = F32(arg(4)).v[slot];
+    const uint64_t off0 = (uint64_t(e) * F + r) * row_bytes;
+    const uint64_t gate0 = arg(0) + off0;
+    const uint64_t up0 = arg(1) + off0;
+    const uint64_t gate1 = gate0 + row_bytes;
+    const uint64_t up1 = up0 + row_bytes;
+    const uint64_t X = arg(2) + 4u * uint64_t(i) * K;
+    const uint tasks = K / GLM53_TASK;
+    float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+    for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
+        vec4 xa[4], xb[4];
+        vec4 sv = vec4(0.0);
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            xa[l] = F32x4(X).v[8u * t + 2u * l];
+            xb[l] = F32x4(X).v[8u * t + 2u * l + 1u];
+            sv += xa[l] + xb[l];
+        }
+        const float xs = (sv.x + sv.y) + (sv.z + sv.w);
+        ag0 += glm53_dot_iq1_s_sh(gate0, t, xa, xb, xs);
+        au0 += glm53_dot_iq1_s_sh(up0, t, xa, xb, xs);
+        if (has1) {
+            ag1 += glm53_dot_iq1_s_sh(gate1, t, xa, xb, xs);
+            au1 += glm53_dot_iq1_s_sh(up1, t, xa, xb, xs);
+        }
+    }
+    ag0 = subgroupAdd(ag0);
+    au0 = subgroupAdd(au0);
+    if (has1) {
+        ag1 = subgroupAdd(ag1);
+        au1 = subgroupAdd(au1);
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        F32(arg(5)).v[slot * F + r] = glm53_moe_act(ag0, au0, limit, we);
+        if (has1) F32(arg(5)).v[slot * F + r + 1u] = glm53_moe_act(ag1, au1, limit, we);
+    }
+}
+#endif
+
+// Q1_0 routed gate/up (2 output rows per subgroup): 1-bit weights (+/- d),
+// 18 bytes per 128 values. Uses a 16-entry FP16 nibble LUT in shared memory
+// and shares each activation load across gate[r], up[r], gate[r+1], up[r+1].
+#ifdef KERNEL_glm53_moe_gate_up_q1_0
+shared u16vec4 glm53_sh_q1_4lut[16];
+float glm53_dot_q1_0(uint64_t row, uint t, in vec4 xv[8]) {
+    const uint64_t b = row + uint64_t(t >> 2u) * 18u;
+    const uint q = t & 3u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint bits = uint(U16(b + 2u + 4u * q).v[0]) | (uint(U16(b + 2u + 4u * q).v[1]) << 16u);
+    float s = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        const uint nb = (bits >> (4u * i)) & 0xfu;
+        s += dot(vec4(uint16BitsToFloat16(glm53_sh_q1_4lut[nb])), xv[i]);
+    }
+    return d * s;
+}
+void main() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    if (li < 16u) {
+        glm53_sh_q1_4lut[li] = u16vec4(
+            float16BitsToUint16(float16_t((li & 1u) != 0u ? 1.0 : -1.0)),
+            float16BitsToUint16(float16_t((li & 2u) != 0u ? 1.0 : -1.0)),
+            float16BitsToUint16(float16_t((li & 4u) != 0u ? 1.0 : -1.0)),
+            float16BitsToUint16(float16_t((li & 8u) != 0u ? 1.0 : -1.0))
+        );
+    }
+    barrier();
+    const uint K = arg_u32(6);
+    const uint F = arg_u32(7);
+    const uint row_bytes = arg_u32(8);
+    const uint used = arg_u32(9);
+    const float limit = arg_f32(10);
+    const uint slot = gl_WorkGroupID.y;
+    const uint i = slot / used;
+    const uint r = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
+    if (r >= F) return;
+    const bool has1 = (r + 1u) < F;
+    const uint e = U32(arg(3)).v[slot];
+    const float we = F32(arg(4)).v[slot];
+    const uint64_t off0 = (uint64_t(e) * F + r) * row_bytes;
+    const uint64_t gate0 = arg(0) + off0;
+    const uint64_t up0 = arg(1) + off0;
+    const uint64_t gate1 = gate0 + row_bytes;
+    const uint64_t up1 = up0 + row_bytes;
+    const uint64_t X = arg(2) + 4u * uint64_t(i) * K;
+    const uint tasks = K / GLM53_TASK;
+    float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+    for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
+        vec4 xv[8];
+        [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(X).v[8u * t + q];
+        ag0 += glm53_dot_q1_0(gate0, t, xv);
+        au0 += glm53_dot_q1_0(up0, t, xv);
+        if (has1) {
+            ag1 += glm53_dot_q1_0(gate1, t, xv);
+            au1 += glm53_dot_q1_0(up1, t, xv);
+        }
+    }
+    ag0 = subgroupAdd(ag0);
+    au0 = subgroupAdd(au0);
+    if (has1) {
+        ag1 = subgroupAdd(ag1);
+        au1 = subgroupAdd(au1);
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        F32(arg(5)).v[slot * F + r] = glm53_moe_act(ag0, au0, limit, we);
+        if (has1) F32(arg(5)).v[slot * F + r + 1u] = glm53_moe_act(ag1, au1, limit, we);
     }
 }
 #endif
@@ -2442,8 +2625,16 @@ void main() {
 }
 #endif
 
+#if defined(KERNEL_glm53_moe_down_iq2_xxs) || \
+    defined(KERNEL_glm53_moe_down_iq2_xs) || \
+    defined(KERNEL_glm53_moe_down_iq2_s)
 #if defined(KERNEL_glm53_moe_down_iq2_xxs)
 #define MOE_TYPE GLM53_IQ2_XXS
+#elif defined(KERNEL_glm53_moe_down_iq2_xs)
+#define MOE_TYPE GLM53_IQ2_XS
+#else
+#define MOE_TYPE GLM53_IQ2_S
+#endif
 void main() {
     const uint F = arg_u32(5);
     const uint H = arg_u32(6);
@@ -2472,6 +2663,181 @@ void main() {
         // adds them (moe + shared).
         if (has_add) acc = acc + F32(arg(4)).v[i * H + r];
         F32(arg(3)).v[i * H + r] = acc;
+    }
+}
+#endif
+
+// IQ1_S / IQ1_M routed down (2 output rows per subgroup, flattened (s, t)
+// across used * tasks so non-multiple-of-32 task counts like F=1536 -> 48 tasks
+// keep all 32 lanes active, with 6 KB shared LUTs).
+#if defined(KERNEL_glm53_moe_down_iq1_s) || defined(KERNEL_glm53_moe_down_iq1_m)
+shared uint glm53_sh_iq1s_p[1024];
+shared u16vec4 glm53_sh_iq1_4lut[256];
+float glm53_down_iq1_sh(uint64_t row, uint t, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+#ifdef KERNEL_glm53_moe_down_iq1_s
+    const uint64_t b = row + uint64_t(t >> 3u) * 50u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint qh = uint(U16(b + 34u).v[ib]);
+    const float dl = d * float(2u * ((qh >> 12u) & 7u) + 1u);
+    const float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+    const uint qs = uint(U16(b + 2u).v[2u * ib]) | (uint(U16(b + 2u).v[2u * ib + 1u]) << 16u);
+    float s = delta * ((xsum[0] + xsum[1]) + (xsum[2] + xsum[3]));
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+        const uint p = (glm53_sh_iq1s_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
+        s += dot(vec4(uint16BitsToFloat16(glm53_sh_iq1_4lut[p & 0xffu])), xa[l])
+           + dot(vec4(uint16BitsToFloat16(glm53_sh_iq1_4lut[p >> 8u])), xb[l]);
+    }
+    return dl * s;
+#else
+    const uint64_t b = row + uint64_t(t >> 3u) * 56u;
+    const uint ib = t & 7u;
+    const u16vec4 sv = GlmU16x4(b + 48u).v[0];
+    const uint dbits = (uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0x00f0u)
+                     | ((uint(sv.z) >> 4u) & 0x0f00u) | (uint(sv.w) & 0xf000u);
+    const float d = glm53_h2f(dbits);
+    const uint sc = uint(sv[ib >> 1u]);
+    const uint sh = 6u * (ib & 1u);
+    const float dl1 = d * float(2u * ((sc >> sh) & 7u) + 1u);
+    const float dl2 = d * float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
+    const uint qs = U32(b).v[ib];
+    const uint qh = uint(U16(b + 32u).v[ib]);
+    float s0 = 0.0, s1 = 0.0;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint nib = (qh >> (4u * l)) & 0xfu;
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
+        const float delta = (nib & 8u) != 0u ? -0.125 : 0.125;
+        const uint p = (glm53_sh_iq1s_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
+        const float e = fma(delta, xsum[l],
+            dot(vec4(uint16BitsToFloat16(glm53_sh_iq1_4lut[p & 0xffu])), xa[l])
+          + dot(vec4(uint16BitsToFloat16(glm53_sh_iq1_4lut[p >> 8u])), xb[l]));
+        if (l < 2u) s0 += e; else s1 += e;
+    }
+    return fma(dl1, s0, dl2 * s1);
+#endif
+}
+void main() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    glm53_sh_iq1s_p[li] = glm53_iq1s_grid_p[li];
+    glm53_sh_iq1s_p[256u + li] = glm53_iq1s_grid_p[256u + li];
+    glm53_sh_iq1s_p[512u + li] = glm53_iq1s_grid_p[512u + li];
+    glm53_sh_iq1s_p[768u + li] = glm53_iq1s_grid_p[768u + li];
+    glm53_sh_iq1_4lut[li] = u16vec4(
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 0, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 2, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 4, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 6, 2)))
+    );
+    barrier();
+    const uint F = arg_u32(5);
+    const uint H = arg_u32(6);
+    const uint row_bytes = arg_u32(7);
+    const uint used = arg_u32(8);
+    const bool has_add = arg_u32(9) != 0u;
+    const uint i = gl_WorkGroupID.y;
+    const uint r = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
+    if (r >= H) return;
+    const bool has1 = (r + 1u) < H;
+    const uint tasks = F / GLM53_TASK;
+    const uint total = used * tasks;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint s = 0u;
+    uint t = gl_SubgroupInvocationID;
+    while (t >= tasks && s < used) { t -= tasks; s++; }
+    for (uint idx = gl_SubgroupInvocationID; idx < total; idx += 32u) {
+        const uint slot = i * used + s;
+        const uint e = U32(arg(2)).v[slot];
+        const uint64_t row0 = arg(0) + (uint64_t(e) * H + r) * row_bytes;
+        const uint64_t X = arg(1) + 4u * uint64_t(slot) * F;
+        vec4 xa[4], xb[4];
+        float xsum[4];
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            xa[l] = F32x4(X).v[8u * t + 2u * l];
+            xb[l] = F32x4(X).v[8u * t + 2u * l + 1u];
+            const vec4 sv = xa[l] + xb[l];
+            xsum[l] = (sv.x + sv.y) + (sv.z + sv.w);
+        }
+        acc0 += glm53_down_iq1_sh(row0, t, xa, xb, xsum);
+        if (has1) acc1 += glm53_down_iq1_sh(row0 + row_bytes, t, xa, xb, xsum);
+        t += 32u;
+        while (t >= tasks) { t -= tasks; s++; }
+    }
+    acc0 = subgroupAdd(acc0);
+    if (has1) acc1 = subgroupAdd(acc1);
+    if (gl_SubgroupInvocationID == 0u) {
+        if (has_add) acc0 = acc0 + F32(arg(4)).v[i * H + r];
+        F32(arg(3)).v[i * H + r] = acc0;
+        if (has1) {
+            if (has_add) acc1 = acc1 + F32(arg(4)).v[i * H + r + 1u];
+            F32(arg(3)).v[i * H + r + 1u] = acc1;
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_glm53_moe_down_q1_0
+shared u16vec4 glm53_sh_q1_4lut[16];
+float glm53_down_q1_0(uint64_t row, uint t, in vec4 xv[8]) {
+    const uint64_t b = row + uint64_t(t >> 2u) * 18u;
+    const uint q = t & 3u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint bits = uint(U16(b + 2u + 4u * q).v[0])
+                    | (uint(U16(b + 2u + 4u * q).v[1]) << 16u);
+    float s = 0.0;
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        const uint nb = (bits >> (4u * k)) & 0xfu;
+        s += dot(vec4(uint16BitsToFloat16(glm53_sh_q1_4lut[nb])), xv[k]);
+    }
+    return d * s;
+}
+void main() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+    if (li < 16u) {
+        glm53_sh_q1_4lut[li] = u16vec4(
+            float16BitsToUint16(float16_t((li & 1u) != 0u ? 1.0 : -1.0)),
+            float16BitsToUint16(float16_t((li & 2u) != 0u ? 1.0 : -1.0)),
+            float16BitsToUint16(float16_t((li & 4u) != 0u ? 1.0 : -1.0)),
+            float16BitsToUint16(float16_t((li & 8u) != 0u ? 1.0 : -1.0))
+        );
+    }
+    barrier();
+    const uint F = arg_u32(5);
+    const uint H = arg_u32(6);
+    const uint row_bytes = arg_u32(7);
+    const uint used = arg_u32(8);
+    const bool has_add = arg_u32(9) != 0u;
+    const uint i = gl_WorkGroupID.y;
+    const uint r = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
+    if (r >= H) return;
+    const bool has1 = (r + 1u) < H;
+    const uint tasks = F / GLM53_TASK;
+    const uint total = used * tasks;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint s = 0u;
+    uint t = gl_SubgroupInvocationID;
+    while (t >= tasks && s < used) { t -= tasks; s++; }
+    for (uint idx = gl_SubgroupInvocationID; idx < total; idx += 32u) {
+        const uint slot = i * used + s;
+        const uint e = U32(arg(2)).v[slot];
+        const uint64_t row0 = arg(0) + (uint64_t(e) * H + r) * row_bytes;
+        const uint64_t X = arg(1) + 4u * uint64_t(slot) * F;
+        vec4 xv[8];
+        [[unroll]] for (uint k = 0u; k < 8u; k++) xv[k] = F32x4(X).v[8u * t + k];
+        acc0 += glm53_down_q1_0(row0, t, xv);
+        if (has1) acc1 += glm53_down_q1_0(row0 + row_bytes, t, xv);
+        t += 32u;
+        while (t >= tasks) { t -= tasks; s++; }
+    }
+    acc0 = subgroupAdd(acc0);
+    if (has1) acc1 = subgroupAdd(acc1);
+    if (gl_SubgroupInvocationID == 0u) {
+        if (has_add) acc0 = acc0 + F32(arg(4)).v[i * H + r];
+        F32(arg(3)).v[i * H + r] = acc0;
+        if (has1) {
+            if (has_add) acc1 = acc1 + F32(arg(4)).v[i * H + r + 1u];
+            F32(arg(3)).v[i * H + r + 1u] = acc1;
+        }
     }
 }
 #endif

@@ -519,3 +519,85 @@ fn q5_1_and_iq1_m_dequant_and_row_bytes() {
         );
     }
 }
+
+#[test]
+fn q1_0_dequant_and_row_bytes() {
+    assert_eq!(GgmlType::from_id(41).unwrap(), GgmlType::Q1_0);
+    assert_eq!(GgmlType::Q1_0.block_values(), 128);
+    assert_eq!(GgmlType::Q1_0.block_bytes(), 18);
+    assert_eq!(GgmlType::Q1_0.name(), "Q1_0");
+    assert_eq!(GgmlType::Q1_0.row_bytes(5120).unwrap(), 40 * 18);
+    assert_eq!(GgmlType::Q1_0.row_bytes(2304).unwrap(), 18 * 18);
+    assert!(GgmlType::Q1_0.row_bytes(64).is_err());
+
+    let mut blk = vec![0u8; 18];
+    let d = half::f16::from_f32(1.75);
+    blk[0..2].copy_from_slice(&d.to_bits().to_le_bytes());
+    for i in 0..16 {
+        blk[2 + i] = (i as u8).wrapping_mul(0x35) ^ 0xA5;
+    }
+    let mut out = vec![0.0f32; 128];
+    dequantize(GgmlType::Q1_0, &blk, &mut out).unwrap();
+    let df = d.to_f32();
+    for j in 0..128 {
+        let bit = (blk[2 + j / 8] >> (j % 8)) & 1;
+        let expected = if bit != 0 { df } else { -df };
+        assert_eq!(out[j].to_bits(), expected.to_bits(), "val {j}");
+    }
+}
+
+#[test]
+fn multi_shard_gguf_merges_shards_and_reads_rows() {
+    fn write_shard(
+        split_no: u16,
+        split_count: u16,
+        tensor_name: &str,
+        values: &[f32],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(b"GGUF");
+        out.extend(3u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes()); // n_tensors
+        out.extend(2u64.to_le_bytes()); // n_kv: split.no, split.count
+        for (k, v) in [("split.no", split_no), ("split.count", split_count)] {
+            out.extend((k.len() as u64).to_le_bytes());
+            out.extend(k.as_bytes());
+            out.extend(2u32.to_le_bytes()); // U16
+            out.extend(v.to_le_bytes());
+        }
+        out.extend((tensor_name.len() as u64).to_le_bytes());
+        out.extend(tensor_name.as_bytes());
+        out.extend(1u32.to_le_bytes()); // 1D
+        out.extend((values.len() as u64).to_le_bytes());
+        out.extend((GgmlType::F32 as u32).to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        while out.len() % 32 != 0 {
+            out.push(0);
+        }
+        for &v in values {
+            out.extend(v.to_le_bytes());
+        }
+        out
+    }
+
+    let dir = std::env::temp_dir()
+        .join(format!("lily-multi-shard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("model-00001-of-00002.gguf");
+    let f2 = dir.join("model-00002-of-00002.gguf");
+    std::fs::write(&f1, write_shard(0, 2, "a.weight", &[1.0, 2.0, 3.0, 4.0])).unwrap();
+    std::fs::write(&f2, write_shard(1, 2, "b.weight", &[5.0, 6.0, 7.0, 8.0])).unwrap();
+
+    let g = Gguf::open(&f1).unwrap();
+    assert_eq!(g.shard_paths.len(), 2);
+    assert_eq!(g.shard_path(0), f1.as_path());
+    assert_eq!(g.shard_path(1), f2.as_path());
+    let ta = g.require("a.weight").unwrap();
+    let tb = g.require("b.weight").unwrap();
+    assert_eq!(ta.shard, 0);
+    assert_eq!(tb.shard, 1);
+    assert_eq!(g.read_rows_f32(ta, 0..1).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(g.read_rows_f32(tb, 0..1).unwrap(), vec![5.0, 6.0, 7.0, 8.0]);
+
+    std::fs::remove_dir_all(&dir).ok();
+}

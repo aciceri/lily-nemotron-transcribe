@@ -18,16 +18,21 @@ pub(crate) struct Mapped {
     lora: Option<std::rc::Rc<crate::lora::LoraSet>>,
 }
 
-/// Count the union of the selected file ranges in offset order. Gaps left
-/// by streamed weights cost nothing. Aliases count only once. This is a
-/// lower bound before page rounding, workspaces and the session cache.
+/// Count the union of the selected file ranges in `(shard, offset)` order.
+/// Gaps left by streamed weights cost nothing. Aliases count only once. This
+/// is a lower bound before page rounding, workspaces and the session cache.
 #[cfg(target_os = "linux")]
 fn check_mapping_size(
-    ranges: impl Iterator<Item = (u64, u64)>,
+    ranges: impl Iterator<Item = (usize, u64, u64)>,
     heap: u64,
 ) -> Result<()> {
+    let mut cur_shard: Option<usize> = None;
     let (mut end, mut needed) = (0u64, 0u64);
-    for (start, bytes) in ranges {
+    for (shard, start, bytes) in ranges {
+        if cur_shard != Some(shard) {
+            cur_shard = Some(shard);
+            end = 0;
+        }
         let next = start.checked_add(bytes).context("GGUF range overflow")?;
         needed += next.saturating_sub(start.max(end));
         end = end.max(next);
@@ -60,12 +65,12 @@ impl Mapped {
         const MAX_MAPPED_GAP: u64 = 1 << 20;
         let mut order: Vec<&TensorInfo> =
             g.tensors.iter().filter(|t| keep(t)).collect();
-        order.sort_by_key(|t| t.offset);
+        order.sort_by_key(|t| (t.shard, t.offset));
         // Metal's recommended working set is advisory. Vulkan mappings
         // all come from the same fixed heap on this backend.
         #[cfg(target_os = "linux")]
         check_mapping_size(
-            order.iter().map(|t| (t.offset, t.bytes)),
+            order.iter().map(|t| (t.shard, t.offset, t.bytes)),
             ctx.recommended_working_set() as u64,
         )
         .with_context(|| format!("mapping {}", g.path.display()))?;
@@ -73,19 +78,28 @@ impl Mapped {
         let mut buffers = Vec::new();
         let mut i = 0;
         while i < order.len() {
+            let shard = order[i].shard;
             let start = order[i].offset;
             let mut end = start + order[i].bytes;
             let mut j = i + 1;
             while j < order.len()
+                && order[j].shard == shard
                 && order[j].offset.saturating_sub(end) <= MAX_MAPPED_GAP
                 && order[j].offset + order[j].bytes - start <= REGION_BYTES
             {
                 end = order[j].offset + order[j].bytes;
                 j += 1;
             }
+            let shard_path = g.shard_path(shard);
             let (buf, inner) = ctx
-                .new_buffer_mapped(&g.path, start, usize::try_from(end - start)?)
-                .with_context(|| format!("mapping {} bytes at {start}", end - start))?;
+                .new_buffer_mapped(shard_path, start, usize::try_from(end - start)?)
+                .with_context(|| {
+                    format!(
+                        "mapping {} bytes at {start} of {}",
+                        end - start,
+                        shard_path.display()
+                    )
+                })?;
             for t in &order[i..j] {
                 let at = inner + usize::try_from(t.offset - start)?;
                 tensors.insert(t.name.clone(), (buf.clone(), at, (*t).clone()));

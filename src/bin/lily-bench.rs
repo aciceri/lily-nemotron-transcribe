@@ -43,6 +43,9 @@ struct Cli {
     /// Stream the paged n-gram table through the page cache before measuring.
     #[arg(long, default_value_t = false)]
     ngram_preload: bool,
+    /// Optional external n-gram / PLE engram table GGUF or checkpoint directory.
+    #[arg(long, alias = "ple")]
+    ngram_checkpoint: Option<PathBuf>,
     /// Draft tokens per step: measures speculative decoding through the
     /// checkpoint's draft head (or `--dflash2`) instead of the pipelined
     /// one-token loop. Defaults to 0, or 5 when `--dflash2` / `LILY_DFLASH2`
@@ -625,6 +628,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             )?,
             expert_usage_out: cli.expert_usage_out.clone(),
             kv_format: cli.kv_cache,
+            ngram_checkpoint: cli.ngram_checkpoint.clone(),
             repack_q8: cli.repack_q8,
             repack_q4k: cli.repack_q4k,
             lora: cli.lora.clone(),

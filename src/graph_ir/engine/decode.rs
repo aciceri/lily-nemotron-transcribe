@@ -165,6 +165,16 @@ pub(super) fn prepare_step_inputs(
         (GraphBackend::Inkling2(_), _, _) => {
             bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
         }
+        (
+            GraphBackend::Ds4(exec),
+            GraphStateInner::Ds4(st),
+            GraphScratchInner::Ds4(b),
+        ) => {
+            exec.prepare_step_inputs(st, &b.scratch, token)?;
+        }
+        (GraphBackend::Ds4(_), _, _) => {
+            bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
+        }
         _ => {}
     }
     Ok(())

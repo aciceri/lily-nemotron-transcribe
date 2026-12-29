@@ -78,6 +78,37 @@ fn check_patched(
     r
 }
 
+#[test]
+#[ignore = "requires LILY_DS41_GGUF"]
+fn real_v41_header_and_schema_validate() {
+    let path = std::env::var("LILY_DS41_GGUF").expect("LILY_DS41_GGUF");
+    let g = Gguf::open(std::path::Path::new(&path)).expect("open v41 gguf");
+    let c = Config::from_gguf(&g).expect("parse v41 config");
+    assert!(c.is_v41());
+    assert_eq!(c.n_layer, 40);
+    assert_eq!(c.hidden, 5120);
+    assert_eq!(c.vocab, 129280);
+    validate(&g, &c).expect("validate v41 schema");
+    let stops = crate::deepseek4::tokenizer::stop_ids(&g).expect("stop_ids");
+    assert!(!stops.is_empty());
+    let tok = crate::tokenizer::Tokenizer::from_gguf(std::path::Path::new(&path))
+        .expect("Tokenizer::from_gguf");
+    let conv = vec![crate::chat::Message::new_user("Write a fizzbuzz in Rust.")];
+    let rendered = tok
+        .render_chat(&conv, crate::tokenizer::Thinking::Enabled)
+        .expect("render_chat(Thinking::Enabled)");
+    let ids = tok
+        .encode_conversation(&conv, crate::tokenizer::Thinking::Enabled)
+        .expect("encode_conversation");
+    eprintln!("v41 rendered (len={}): {:?}", rendered.len(), rendered);
+    eprintln!("v41 ids (len={}): {:?}", ids.len(), ids);
+    assert!(!ids.is_empty());
+    let rendered_off = tok
+        .render_chat(&conv, crate::tokenizer::Thinking::Disabled)
+        .expect("render_chat(Thinking::Disabled)");
+    eprintln!("v41 rendered off (len={}): {:?}", rendered_off.len(), rendered_off);
+}
+
 /// The schema has the published file's 1 328 tensors, 86.7 GB of them.
 #[test]
 fn the_published_layout_validates() {
@@ -276,14 +307,14 @@ fn wrong_dspark_tables_are_refused() {
     let mut moved = t.clone();
     moved.iter_mut().find(|e| e.0 == "mtp.1.attn_kv.weight").unwrap().0 =
         "mtp.3.attn_kv.weight".into();
-    assert!(check_dspark("moved", &moved).is_err());
+    assert!(check_dspark("dspark-moved", &moved).is_err());
     let mut missing = t.clone();
     missing.retain(|e| e.0 != "mtp.2.confidence_head.proj.weight");
-    assert!(check_dspark("missing", &missing).is_err());
+    assert!(check_dspark("dspark-missing", &missing).is_err());
     let mut extra = t.clone();
     extra.push(("mtp.0.attn_compressor_norm.weight".into(), vec![512], GgmlType::F32));
     assert!(
-        format!("{:#}", check_dspark("extra", &extra).unwrap_err())
+        format!("{:#}", check_dspark("dspark-extra", &extra).unwrap_err())
             .contains("82 tensors")
     );
 }
