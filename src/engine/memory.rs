@@ -37,6 +37,67 @@ pub(crate) fn available_memory() -> Option<u64> {
     None
 }
 
+/// The lines of a `/proc/<pid>/maps` text that are a process's own memory, as
+/// `(start, length)`: heap, stacks, private anonymous memory, the program and
+/// its libraries. Model files and device memory are left out.
+#[cfg(target_os = "linux")]
+pub(crate) fn own_mappings(maps: &str, program: &str) -> Vec<(usize, usize)> {
+    let own = |line: &str| {
+        let mut words = line.split_whitespace();
+        let (start, end) = words.next()?.split_once('-')?;
+        let access = words.next()?;
+        let path = words.nth(3).unwrap_or("");
+        let library = path.ends_with(".so") || path.contains(".so.");
+        let own = path.is_empty()
+            || path.starts_with("[heap")
+            || path.starts_with("[stack")
+            || path.starts_with("[anon")
+            || path == program
+            || (path.starts_with('/') && library);
+        let start = usize::from_str_radix(start, 16).ok()?;
+        let end = usize::from_str_radix(end, 16).ok()?;
+        (own && access.starts_with('r') && access.ends_with('p'))
+            .then_some((start, end.checked_sub(start)?))
+    };
+    maps.lines().filter_map(own).collect()
+}
+
+/// Locks the process's own executable, shared libraries, heap, stacks, and
+/// private anonymous mappings on fault (`mlock2(..., MLOCK_ONFAULT)`), and
+/// returns the `(start, len)` ranges that succeeded so [`release_own_pages`]
+/// can unlock them when the pin is released.
+///
+/// With model weights kept resident on a memory-constrained machine, the
+/// server's own host pages remain reclaimable by the kernel and can fault back
+/// in during step encoding. Resident pages in each locked mapping stay locked
+/// immediately; untouched pages are locked on first fault. Calls that exceed
+/// `RLIMIT_MEMLOCK` fail silently and are omitted from the returned list.
+#[cfg(target_os = "linux")]
+pub fn keep_own_pages() -> Vec<(usize, usize)> {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return Vec::new();
+    };
+    let program = std::env::current_exe().unwrap_or_default();
+    own_mappings(&maps, &program.to_string_lossy())
+        .into_iter()
+        .filter(|&(start, len)| {
+            // SAFETY: locking does not change memory contents, and a mapping
+            // that disappeared since reading /proc/self/maps returns ENOMEM.
+            unsafe { libc::mlock2(start as *const _, len, libc::MLOCK_ONFAULT) == 0 }
+        })
+        .collect()
+}
+
+/// Unlocks host mappings previously returned by [`keep_own_pages`].
+#[cfg(target_os = "linux")]
+pub fn release_own_pages(ranges: &[(usize, usize)]) {
+    for &(start, len) in ranges {
+        // SAFETY: unlocking does not mutate memory; ranges unmapped since
+        // locking simply return ENOMEM and are ignored.
+        let _ = unsafe { libc::munlock(start as *const _, len) };
+    }
+}
+
 /// How far the driver's `heapBudget` must exceed the kernel's per-client
 /// unreclaimable share before [`parse_aurora_gpu_budget`] reads it as "the
 /// share does not bound the whole load". The stock driver admits half of RAM

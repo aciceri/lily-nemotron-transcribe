@@ -221,3 +221,60 @@ fn admission_uses_the_fallback_only_for_an_unknown_estimate() {
     assert_eq!(admission_size(None, || 123).unwrap(), 123);
     assert!(admission_size(None, || usize::MAX).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn own_mappings_leave_out_models_and_devices() {
+    let maps = "\
+10000-14000 r-xp 00000000 00:25 7 /opt/lily
+14000-18000 rw-p 00000000 00:00 0 [heap]
+20000-30000 r--s 00000000 00:25 8 /models/a.gguf
+30000-34000 rw-s 00000000 00:06 9 /dev/dri/renderD128
+34000-38000 r-xp 00000000 00:25 10 /usr/lib/libc.so.6
+38000-3c000 ---p 00000000 00:00 0
+3c000-40000 rw-p 00000000 00:00 0
+40000-44000 r--p 00000000 00:25 11 /usr/share/data.bin
+44000-48000 r-xp 00000000 00:00 0 [vdso]";
+    let step = 0x4000;
+    let own = super::own_mappings(maps, "/opt/lily");
+    assert_eq!(own, [0x10000, 0x14000, 0x34000, 0x3c000].map(|at| (at, step)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn keep_and_release_own_pages_toggle_vmflags_locked() {
+    fn has_lo_flag(start: usize) -> Option<bool> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+        let prefix = format!("{start:x}-");
+        let mut in_entry = false;
+        for line in smaps.lines() {
+            if line.starts_with(&prefix) {
+                in_entry = true;
+            } else if in_entry {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    return Some(flags.split_whitespace().any(|f| f == "lo"));
+                }
+                if line.contains('-') && line.contains(' ') {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    let locked = super::keep_own_pages();
+    if let Some(&(start, _)) = locked.first()
+        && let Some(is_locked) = has_lo_flag(start)
+    {
+        assert!(is_locked, "mapping {start:#x} should have VmFlags `lo` while locked");
+        super::release_own_pages(&locked);
+        if let Some(still_locked) = has_lo_flag(start) {
+            assert!(
+                !still_locked,
+                "mapping {start:#x} should clear VmFlags `lo` after release_own_pages"
+            );
+        }
+    } else {
+        super::release_own_pages(&locked);
+    }
+}

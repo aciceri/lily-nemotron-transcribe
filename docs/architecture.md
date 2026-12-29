@@ -518,6 +518,9 @@ model alongside worker threads handling HTTP/1.1 (`crates/lily-serve/src/http.rs
   memory priority to `1.0` while requests are active and lower it back to
   `0.5` after `--pin-hold`, under memory pressure (`warning` deferred until
   in-flight requests finish; `critical` immediately), or before idle unload.
+  While pinned on Linux, the server also locks its own executable, library,
+  heap, and stack mappings on fault (`mlock2(..., MLOCK_ONFAULT)`, within
+  `RLIMIT_MEMLOCK`) and unlocks them on release.
   Expert-cache slabs and paged n-gram tables are never pinned.
 - **Idle unload (`--idle-unload`):** spills resident sessions to disk, cancels
   any running n-gram preload, and drops weights and GPU buffers after an idle

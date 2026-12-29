@@ -46,7 +46,10 @@
 //! sets each buffer's memory priority to 1.0, which keeps it resident
 //! (VK_EXT_pageable_device_local_memory), and releasing sets the default
 //! 0.5 back. A device without that extension cannot pin: the first request
-//! of each active period logs `pin failed` and serves unpinned.
+//! of each active period logs `pin failed` and serves unpinned. With the
+//! weights the server also keeps what it uses of its own code and heap
+//! ([`lily::engine::memory::keep_own_pages`]), as far as `RLIMIT_MEMLOCK`
+//! allows, and unlocks them again when the pin is released.
 //!
 //! What is pinned: [`lily::engine::MemoryPolicy::weight_buffers`], the buffers the load
 //! read the weights into, the vision tower included. Never the expert
@@ -306,6 +309,10 @@ struct Shared {
 
 struct State {
     locks: Locks,
+    /// Host mappings locked by [`lily::engine::memory::keep_own_pages`] while
+    /// pinned, unlocked on every release.
+    #[cfg(target_os = "linux")]
+    own_locks: Vec<(usize, usize)>,
     /// Changed only through [`State::set_pinned`], which keeps `mirror` equal.
     pinned: bool,
     /// `pinned`, readable without this lock: the dashboard reads it from
@@ -363,6 +370,10 @@ impl State {
         self.deferred = None;
         if self.pinned {
             unlock_all(&self.locks);
+            #[cfg(target_os = "linux")]
+            lily::engine::memory::release_own_pages(&std::mem::take(
+                &mut self.own_locks,
+            ));
             self.set_pinned(false);
             eprintln!("{line}");
         }
@@ -490,6 +501,8 @@ impl WeightPin {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 locks,
+                #[cfg(target_os = "linux")]
+                own_locks: Vec::new(),
                 pinned: false,
                 mirror: Arc::new(AtomicBool::new(false)),
                 stop: false,
@@ -605,6 +618,10 @@ impl WeightPin {
         match lock_all(&state.locks) {
             Ok(()) => {
                 state.set_pinned(true);
+                #[cfg(target_os = "linux")]
+                {
+                    state.own_locks = lily::engine::memory::keep_own_pages();
+                }
                 self.pressure_logged = false;
                 self.shared.wake.notify_all();
                 eprintln!(

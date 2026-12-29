@@ -419,6 +419,8 @@ fn warning_waits_for_the_requests_in_flight_and_anything_above_it_does_not() {
 fn pinned_state(in_flight: usize) -> State {
     State {
         locks: Locks::default(),
+        #[cfg(target_os = "linux")]
+        own_locks: Vec::new(),
         pinned: true,
         mirror: Arc::new(AtomicBool::new(true)),
         stop: false,

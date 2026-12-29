@@ -416,7 +416,7 @@ The following KV sizes and defaults apply to Qwen3.8-Flash-Next.
 | `--cached-states` | `int8`: block-32 INT8 codes + BF16 scales for cached GDN recurrent-state checkpoints (~3.76x smaller than FP32; overridden by `LILY_CACHED_STATES`) | `exact`: uncompressed FP32 recurrent-state checkpoints |
 | `--cache-bytes` | the remaining working set after weights and headroom, subject to the model floor and memory limit | explicit budgets must meet the model's minimum. Without a model floor, bf16 requires at least 8 GiB |
 | `--max-batch` | 4 | 1 serves one request at a time |
-| `--pin-weights` / `--pin-hold` | `auto` / `1m`: sets Vulkan buffer memory priority to `1.0` (`VK_EXT_pageable_device_local_memory`) while requests are active, resetting to `0.5` after `--pin-hold` or under memory pressure | `always` pins whenever below the limit; `off` disables pinning (recommended on large GGUF loads where weights are read-only page-cache mappings) |
+| `--pin-weights` / `--pin-hold` | `auto` / `1m`: sets Vulkan buffer memory priority to `1.0` (`VK_EXT_pageable_device_local_memory`) and locks the server's own host mappings on fault (`mlock2`, within `RLIMIT_MEMLOCK`) while requests are active, resetting and unlocking after `--pin-hold` or under memory pressure | `always` pins whenever below the limit; `off` disables pinning (recommended on large GGUF loads where weights are read-only page-cache mappings) |
 | `--repack-q8` / `--repack-q4k` | off (`LILY_REPACK_Q8=1` / `LILY_REPACK_Q4K=1`) | repacks `Q8_0` or `Q4_K` projections into `16×32` NAX tiles at load time on matrix-unit GPUs for coalesced `U32x4` loads |
 
 q8 runs at the same speed as bf16, at a teacher-forced KL of about 2e-3 to
