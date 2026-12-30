@@ -76,9 +76,11 @@ use crate::tensor::{DType, Tensor};
 
 #[cfg(target_os = "linux")]
 mod ane;
+mod layer_major;
 mod load;
 mod speculation;
 
+use self::layer_major::LayerGroupScratch;
 use self::speculation::Gemma4GraphDraft;
 
 /// Prompt prefill chunk size. Each routed expert's weights are decoded once
@@ -116,7 +118,10 @@ const PASS_ARENAS: usize = 4 << 20;
 /// On a 16 GB tier 512-row runs prefill a 4K prompt 22% faster than 256-row
 /// ones for ~3.6K tokens of its 25K context (UD-IQ2_M, 2026-11-15). Preserve
 /// 16K tokens, or the shortest run's context when that is less.
-const PROMPT_RUN_POLICY: PrefillPolicy = PrefillPolicy::KeepContext(16384);
+const PROMPT_RUN_POLICY: PrefillPolicy = PrefillPolicy::KeepContext(RUN_CONTEXT);
+
+/// The context [`PROMPT_RUN_POLICY`] keeps before it widens a run.
+const RUN_CONTEXT: usize = 16384;
 
 /// Rows a state of `context` tokens may grow to with default narrow lookahead.
 fn capacity_cap(context: usize) -> usize {
@@ -338,8 +343,18 @@ enum Logits {
 #[derive(Clone, Copy)]
 struct ExecRun<'a> {
     state: &'a Gemma4GraphState,
+    /// Sequence position of the run's first row. A layer-major prefill runs
+    /// chunks ahead of the position the state has committed.
+    pos: usize,
     offset: usize,
     len: usize,
+}
+
+impl<'a> ExecRun<'a> {
+    /// A run that continues `state` at its own position.
+    fn new(state: &'a Gemma4GraphState, offset: usize, len: usize) -> Self {
+        Self { state, pos: state.core.pos(), offset, len }
+    }
 }
 
 /// Zero-allocation run container for single-sequence and small batched steps.
@@ -360,7 +375,17 @@ struct ExecLayout<'a> {
 impl<'a> ExecLayout<'a> {
     fn sequence(state: &'a Gemma4GraphState, len: usize) -> Self {
         Self {
-            runs: ExecRuns::Single(ExecRun { state, offset: 0, len }),
+            runs: ExecRuns::Single(ExecRun::new(state, 0, len)),
+            total_len: len,
+            sessions: false,
+        }
+    }
+
+    /// [`Self::sequence`] for a chunk that starts at `pos`, past chunks the
+    /// state does not count yet.
+    fn sequence_at(state: &'a Gemma4GraphState, pos: usize, len: usize) -> Self {
+        Self {
+            runs: ExecRuns::Single(ExecRun { state, pos, offset: 0, len }),
             total_len: len,
             sessions: false,
         }
@@ -379,6 +404,7 @@ impl<'a> ExecLayout<'a> {
                 (
                     ExecRun {
                         state: run.state,
+                        pos: run.pos + within,
                         offset: run.offset + within,
                         len: (run.len - within).min(limit),
                     },
@@ -412,6 +438,9 @@ pub(crate) struct Gemma4GraphExec {
     softcap: f32,
     swa_ring_slots: usize,
     prefill_rows: usize,
+    /// Prompt tokens a layer-major prefill takes together, 0 without one. The
+    /// loader sets it where its memory plan has room for the streams.
+    layer_group: usize,
     verify_max_rows: usize,
     draft: Option<Gemma4GraphDraft>,
     /// Optional multimodal projector (`gemma4v` vision and/or `gemma4a` audio
@@ -921,12 +950,11 @@ impl Gemma4GraphExec {
             let sc = &batch_scratch.scratch;
             sc.stage_tokens(core, &ids)?;
             let mut offset = 0usize;
-            let mut run_buf =
-                [ExecRun { state: &*blocks[0].row.state, offset: 0, len: 0 };
-                    scheduling::DEFAULT_MAX_BATCH];
+            let mut run_buf = [ExecRun::new(&*blocks[0].row.state, 0, 0);
+                scheduling::DEFAULT_MAX_BATCH];
             for (i, b) in blocks.iter().enumerate() {
                 let len = 1 + b.drafts.len();
-                run_buf[i] = ExecRun { state: &*b.row.state, offset, len };
+                run_buf[i] = ExecRun::new(&*b.row.state, offset, len);
                 offset += len;
             }
             let exec_layout = ExecLayout {
@@ -1054,8 +1082,10 @@ impl Gemma4GraphExec {
     }
 
     /// Feeds prompt `tokens` in chunks of [`PREFILL_CHUNK`] (using 1-layer
-    /// prefill pass pipelining with 2 passes in flight). Returns the last
-    /// row's logits when `logits` is true.
+    /// prefill pass pipelining with 2 passes in flight), layer by layer over
+    /// groups of chunks when experts stream from the SSD
+    /// ([`Self::prefill_layer_major`]). Returns the last row's logits when
+    /// `logits` is true.
     pub(crate) fn prefill(
         &self,
         ctx: &MetalContext,
@@ -1067,9 +1097,23 @@ impl Gemma4GraphExec {
         ensure!(!tokens.is_empty(), "empty Gemma 4 graph prefill");
         check_tokens(tokens, self.cfg.vocab)?;
         self.ensure_state_capacity(ctx, state, state.core.pos() + tokens.len())?;
-        let n_chunks = tokens.len().div_ceil(self.prefill_rows);
         let core = &batch_scratch.core;
         let sc = &batch_scratch.scratch;
+        let mut tokens = tokens;
+        if let Some(group) = &batch_scratch.layer_group {
+            while tokens.len() > self.prefill_rows {
+                let (now, later) = tokens.split_at(tokens.len().min(group.rows));
+                let want = if logits && later.is_empty() {
+                    Logits::Last
+                } else {
+                    Logits::None
+                };
+                self.prefill_layer_major(ctx, state, core, sc, group, now, want)?;
+                state.core.advance(now.len());
+                tokens = later;
+            }
+        }
+        let n_chunks = tokens.len().div_ceil(self.prefill_rows);
         for (i, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
             sc.stage_tokens(core, chunk)?;
             let want =
@@ -1179,13 +1223,12 @@ impl Gemma4GraphExec {
         let total_len = layout.len();
         let mut iter = layout.runs();
         if let Some(first) = iter.next() {
-            let mut stack =
-                [ExecRun { state: first.state, offset: first.offset, len: first.len };
-                    scheduling::DEFAULT_MAX_BATCH];
+            let mut stack = [ExecRun::new(first.state, first.offset, first.len);
+                scheduling::DEFAULT_MAX_BATCH];
             let mut count = 1usize;
             let mut overflow: Option<Vec<ExecRun<'_>>> = None;
             for r in iter {
-                let er = ExecRun { state: r.state, offset: r.offset, len: r.len };
+                let er = ExecRun::new(r.state, r.offset, r.len);
                 if let Some(v) = &mut overflow {
                     v.push(er);
                 } else if count < stack.len() {
@@ -1233,10 +1276,9 @@ impl Gemma4GraphExec {
         }
         if runs.len() <= scheduling::DEFAULT_MAX_BATCH {
             let (s0, o0, l0) = runs[0];
-            let mut stack = [ExecRun { state: s0, offset: o0, len: l0 };
-                scheduling::DEFAULT_MAX_BATCH];
+            let mut stack = [ExecRun::new(s0, o0, l0); scheduling::DEFAULT_MAX_BATCH];
             for (i, &(state, offset, len)) in runs.iter().enumerate().skip(1) {
-                stack[i] = ExecRun { state, offset, len };
+                stack[i] = ExecRun::new(state, offset, len);
             }
             let exec_layout = ExecLayout {
                 runs: ExecRuns::Slice(&stack[..runs.len()]),
@@ -1247,7 +1289,7 @@ impl Gemma4GraphExec {
         }
         let heap: Vec<ExecRun<'_>> = runs
             .into_iter()
-            .map(|(state, offset, len)| ExecRun { state, offset, len })
+            .map(|(state, offset, len)| ExecRun::new(state, offset, len))
             .collect();
         let exec_layout =
             ExecLayout { runs: ExecRuns::Slice(&heap), total_len, sessions };
@@ -1320,10 +1362,10 @@ impl Gemma4GraphExec {
         let core = &batch_scratch.core;
         let sc = &batch_scratch.scratch;
         sc.stage_tokens(core, tokens)?;
-        let mut stack = [ExecRun { state: &*states[0], offset: 0, len: 1 };
-            scheduling::DEFAULT_MAX_BATCH];
+        let mut stack =
+            [ExecRun::new(&*states[0], 0, 1); scheduling::DEFAULT_MAX_BATCH];
         for (i, st) in states.iter().enumerate().skip(1) {
-            stack[i] = ExecRun { state: st, offset: i, len: 1 };
+            stack[i] = ExecRun::new(st, i, 1);
         }
         let exec_layout = ExecLayout {
             runs: ExecRuns::Slice(&stack[..n]),
@@ -1728,7 +1770,7 @@ impl Gemma4GraphExec {
                 k_norm,
             };
             let layer_k_max = if swa { non_causal_k_max } else { 0 };
-            let pos = run.state.core.pos() + within;
+            let pos = run.pos;
             let off = run.offset;
             let n = run.len;
             let qo = sc.qo.view(off * qw, &[n * qw])?;
@@ -1852,7 +1894,7 @@ impl Gemma4GraphExec {
                                     k_rot: cfg.k_rot[il],
                                     k_norm,
                                 },
-                                r.state.core.pos(),
+                                r.pos,
                                 r.len,
                             )
                         },
@@ -2690,6 +2732,7 @@ impl Gemma4GraphState {
     }
 }
 
+#[derive(Clone)]
 struct MoeScratch {
     rlogits: Tensor,
     sel: Tensor,
@@ -2715,6 +2758,7 @@ impl Drop for Gemma4GraphState {
     }
 }
 
+#[derive(Clone)]
 struct PleScratch {
     /// U32[m]: per-row token IDs for `per_layer_token_embd` (0 on soft-token rows).
     tokens: Tensor,
@@ -2727,7 +2771,9 @@ struct PleScratch {
 
 /// Gemma 4-specific per-step intermediates for up to `rows` prefill rows and
 /// `verify_rows` exact-GEMV rows. Common token, logit, draw, sampler, and
-/// multimodal encoder scratch lives on [`UnifiedScratch`].
+/// multimodal encoder scratch lives on [`UnifiedScratch`]. A clone shares the
+/// tensors.
+#[derive(Clone)]
 pub(crate) struct Gemma4GraphScratch {
     rows: usize,
     verify_rows: usize,
@@ -3072,6 +3118,8 @@ impl Gemma4GraphScratch {
 pub(crate) struct Gemma4GraphBatchScratch {
     pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Gemma4GraphScratch,
+    /// The streams of a layer-major prefill, when `exec` runs one.
+    layer_group: Option<LayerGroupScratch>,
 }
 
 impl Gemma4GraphBatchScratch {
@@ -3107,7 +3155,11 @@ impl Gemma4GraphBatchScratch {
             sampler,
         );
         let scratch = exec.new_scratch(ctx, capacity)?;
-        Ok(Self { core, scratch })
+        let layer_group = exec
+            .layer_group_rows()
+            .map(|rows| LayerGroupScratch::new(ctx, rows, exec.cfg.hidden))
+            .transpose()?;
+        Ok(Self { core, scratch, layer_group })
     }
 
     /// Returns the persistent sampler for batch slot `slot`, if allocated.

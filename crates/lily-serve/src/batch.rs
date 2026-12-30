@@ -788,7 +788,7 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
                 let (board, chunk) = (
                     engine.board.clone(),
                     match media {
-                        PrefillMedia::Qwen4(_) => constraints
+                        PrefillMedia::Qwen4(_) | PrefillMedia::Gemma4(_) => constraints
                             .map(|c| c.max_chunk)
                             .or_else(|| engine.model.prefill_chunk_tokens()),
                         _ => engine.model.prefill_chunk_tokens(),

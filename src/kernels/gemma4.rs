@@ -1175,7 +1175,9 @@ fn moe_down_iq4_nl_xh_with_r(
     )
 }
 
-/// Scratch of [`moe_grouped`] for runs of up to `pairs` routed pairs.
+/// Scratch of [`moe_grouped`] for runs of up to `pairs` routed pairs. A clone
+/// shares the tensors.
+#[derive(Clone)]
 pub struct MoeGroupScratch {
     pairs: Tensor,
     tiles: Tensor,
