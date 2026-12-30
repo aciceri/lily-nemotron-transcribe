@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::Message;
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 fn conversation() -> Conversation {
     vec![
@@ -786,5 +787,385 @@ fn broken_generation_blocks_and_other_unknown_tags_are_refused() {
     ] {
         let err = render_generation(template).expect_err(template);
         assert!(err.to_string().contains("compiling the checkpoint's"), "{err:#}");
+    }
+}
+
+/// `encode_chat_prompt` as it was before the segment cache and the shared
+/// render values: every render converts and escapes the whole request anew,
+/// and every piece of text is encoded. The cached path must return exactly
+/// this.
+fn uncached_prompt(tok: &Tokenizer, chat: &ChatRender<'_>) -> Result<ChatPrompt> {
+    let render = |messages: &[serde_json::Value], add_generation_prompt: bool| {
+        let messages: Vec<_> = messages.iter().map(escape_marks).collect();
+        let tools: Option<Vec<_>> =
+            chat.tools.map(|tools| tools.iter().map(escape_marks).collect());
+        let mut ctx = serde_json::json!({
+            "messages": messages,
+            "tools": tools,
+            "add_generation_prompt": add_generation_prompt,
+            "enable_thinking": chat.enable_thinking,
+        });
+        if tok.tool_grammar == ToolGrammar::Glimmer && !chat.enable_thinking {
+            ctx["reasoning_effort"] = "low".into();
+        } else if let Some(effort) = chat.reasoning_effort {
+            ctx["reasoning_effort"] =
+                tok.template_effort(effort).unwrap_or(effort).into();
+        }
+        if let Some(flag) = chat.preserve_thinking {
+            ctx["preserve_thinking"] = flag.into();
+        }
+        if let Some(bos) = &tok.bos_token {
+            ctx["bos_token"] = mark_specials(bos, &tok.specials).into();
+        }
+        tok.env.get_template(MARKED_TEMPLATE)?.render(Value::from_serialize(ctx))
+    };
+    let encode = |marked: &str| {
+        let (mut ids, mut pending, mut rest) = (Vec::new(), String::new(), marked);
+        let flush = |text: &mut String, ids: &mut Vec<u32>| {
+            ids.extend_from_slice(tok.text.encode(&**text, false).unwrap().get_ids());
+            text.clear();
+        };
+        while let Some((before, after)) = rest.split_once(MARK_OPEN) {
+            pending.push_str(before);
+            let (index, tail) = after.split_once(MARK_CLOSE).unwrap();
+            if index.is_empty() {
+                pending.push(MARK_OPEN);
+            } else {
+                flush(&mut pending, &mut ids);
+                ids.push(tok.specials[index.parse::<usize>().unwrap()].1);
+            }
+            rest = tail;
+        }
+        pending.push_str(rest);
+        flush(&mut pending, &mut ids);
+        ids
+    };
+    let marked = render(chat.messages, true)?;
+    let ids = encode(&marked);
+    let mut follow_up = chat.messages.to_vec();
+    follow_up.push(serde_json::json!({"role": "assistant", "content": "x"}));
+    follow_up.push(serde_json::json!({"role": "user", "content": "x"}));
+    let mut reply_suffix = 0;
+    if let (Ok(history), Ok(follow_up)) =
+        (render(chat.messages, false), render(&follow_up, true))
+    {
+        let cut = shared_mark_end(&marked, &follow_up);
+        if marked.starts_with(&history) && cut >= history.len() {
+            let tail = encode(&marked[cut..]);
+            if ids.ends_with(&tail) {
+                reply_suffix = tail.len();
+            }
+        }
+    }
+    Ok(ChatPrompt { ids, reply_suffix })
+}
+
+/// Compares both paths on `chat`; the prompt's ids, or `None` when the
+/// template refuses the conversation, which both must do.
+fn assert_same_prompt(tok: &Tokenizer, chat: &ChatRender<'_>) -> Option<ChatPrompt> {
+    match (tok.encode_chat_prompt(chat), uncached_prompt(tok, chat)) {
+        (Ok(got), Ok(want)) => {
+            assert_eq!(got.ids, want.ids, "{:?}", chat.messages);
+            assert_eq!(got.reply_suffix, want.reply_suffix, "{:?}", chat.messages);
+            Some(got)
+        }
+        (Err(_), Err(_)) => None,
+        (got, want) => panic!(
+            "cached refused: {}, uncached refused: {}: {:?}",
+            got.is_err(),
+            want.is_err(),
+            chat.messages
+        ),
+    }
+}
+
+/// Template shapes that differ in how a follow-up continues the prompt:
+/// the toy's open `<think>`; one that adds a closed channel only after a
+/// tool result, so a sample conversation ending in a user turn would
+/// mispredict it; one that drops reasoning from older turns; one that
+/// refuses a conversation ending in an assistant turn.
+const PROMPT_TEMPLATES: [&str; 4] = [
+    TOY_TEMPLATE,
+    "{%- if tools %}<|im_start|>tools\n{{ tools | tojson }}<|im_end|>\n{% endif %}\
+     {%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n\
+     {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n\
+     {% if messages[-1].role == 'tool' %}<|image_pad|>none<|image_pad|>{% endif %}\
+     {% endif %}",
+    "{%- set ns = namespace(last=-1) %}{% for m in messages %}\
+     {% if m.role == 'user' %}{% set ns.last = loop.index0 %}{% endif %}{% endfor %}\
+     {%- for m in messages %}<|im_start|>{{ m.role }}\n{% if m.reasoning_content and \
+     (preserve_thinking or loop.index0 > ns.last) %}<think>{{ m.reasoning_content }}\
+     </think>{% endif %}{{ m.content }}{% for c in m.tool_calls or [] %}<tool_call>\
+     {{ c | tojson }}{% endfor %}<|im_end|>\n{% endfor %}\
+     {% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}",
+    "{%- if messages[-1].role == 'assistant' %}{{ raise_exception('no') }}{% endif %}\
+     {%- for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\
+     {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+];
+
+fn random_text(rng: &mut SmallRng) -> String {
+    // Pieces that merge with their neighbours, spell or half spell special
+    // tokens and marks, or change under NFC when a boundary moves.
+    const FRAGMENTS: &[&str] = &[
+        "user",
+        "use",
+        "us",
+        "er",
+        " ",
+        "  ",
+        "\n",
+        "\n\n",
+        "\t",
+        "\r\n",
+        "<",
+        "|",
+        ">",
+        "<|",
+        "|>",
+        "<|im_end|>",
+        "<|im_start|>",
+        "<|im_end|",
+        "<|image_pad|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "\u{FDD0}",
+        "\u{FDD1}",
+        "\u{FDD0}1\u{FDD1}",
+        "e",
+        "\u{301}",
+        "caf\u{e9}",
+        "\u{65e5}\u{672c}",
+        "\u{1F600}",
+        "\u{200d}",
+        "{",
+        "\"",
+        "\\",
+        "0",
+        "42",
+        "'s",
+        "fn main() {}",
+    ];
+    (0..rng.gen_range(0..14))
+        .map(|_| FRAGMENTS[rng.gen_range(0..FRAGMENTS.len())])
+        .collect()
+}
+
+fn random_message(rng: &mut SmallRng) -> serde_json::Value {
+    let text = random_text(rng);
+    match rng.gen_range(0..4) {
+        0 => serde_json::json!({"role": "user", "content": text}),
+        1 => {
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": text})
+        }
+        _ => {
+            let mut m = serde_json::json!({"role": "assistant", "content": text});
+            if rng.gen_bool(0.5) {
+                m["reasoning_content"] = random_text(rng).into();
+            }
+            if rng.gen_bool(0.5) {
+                let mut arguments = serde_json::Map::new();
+                arguments.insert(
+                    random_text(rng),
+                    serde_json::json!([random_text(rng), 1.5, null]),
+                );
+                m["tool_calls"] = serde_json::json!([{
+                    "id": "c1", "type": "function", "name": "grep",
+                    "function": {"name": "grep", "arguments": arguments.clone()},
+                    "arguments": arguments,
+                }]);
+            }
+            m
+        }
+    }
+}
+
+/// Random conversations that grow, are edited in the middle and lose turns
+/// at the end, as an agent's do, all through the same `tok`. The number of
+/// prompts compared.
+fn compare_random_conversations(tok: &Tokenizer, seed: u64, rounds: usize) -> usize {
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut compared = 0;
+    for _ in 0..rounds {
+        let tools = [serde_json::json!({"type": "function", "function": {
+            "name": "grep", "description": random_text(&mut rng),
+            "parameters": {"type": "object", "properties": {}}}})];
+        let mut messages =
+            vec![serde_json::json!({"role": "user", "content": random_text(&mut rng)})];
+        for _ in 0..10 {
+            let at = rng.gen_range(0..messages.len());
+            match rng.gen_range(0..6) {
+                0 => messages[at]["content"] = random_text(&mut rng).into(),
+                1 => messages.truncate(at.max(1)),
+                _ => messages.push(random_message(&mut rng)),
+            }
+            let chat = ChatRender {
+                messages: &messages,
+                tools: rng.gen_bool(0.5).then_some(&tools[..]),
+                enable_thinking: rng.gen_bool(0.5),
+                reasoning_effort: [None, Some("low"), Some("high")]
+                    [rng.gen_range(0..3)],
+                preserve_thinking: [None, Some(true), Some(false)][rng.gen_range(0..3)],
+            };
+            compared += usize::from(assert_same_prompt(tok, &chat).is_some());
+        }
+    }
+    compared
+}
+
+/// The cached prompt is the uncached one, id for id and suffix for suffix,
+/// whatever the cache holds: with room for everything, and with so little
+/// that nearly every prompt evicts.
+#[test]
+fn cached_prompts_are_the_uncached_ones() {
+    for (k, template) in PROMPT_TEMPLATES.iter().enumerate() {
+        for limits in [None, Some((6, 1 << 20)), Some((1000, 3000))] {
+            let mut tok = Tokenizer::new(
+                toy().inner,
+                &serde_json::Value::Null,
+                (*template).to_owned(),
+            )
+            .unwrap();
+            if let Some((entries, bytes)) = limits {
+                tok.segments = SegmentCache::with_limits(entries, bytes);
+            }
+            let compared = compare_random_conversations(&tok, k as u64, 60);
+            assert!(compared > 200, "template {k}: only {compared} compared");
+            let (entries, _) = tok.segments.usage();
+            assert!(entries > 0, "template {k}: nothing was cached");
+        }
+    }
+}
+
+/// Whether a follow-up leaves the prompt can depend on the conversation:
+/// this template closes a channel only after a tool result.
+#[test]
+fn the_suffix_follows_the_conversation_not_only_the_template() {
+    let tok = Tokenizer::new(
+        toy().inner,
+        &serde_json::Value::Null,
+        PROMPT_TEMPLATES[1].to_owned(),
+    )
+    .unwrap();
+    let mut messages = vec![serde_json::json!({"role": "user", "content": "list it"})];
+    assert_eq!(assert_same_prompt(&tok, &chat(&messages)).unwrap().reply_suffix, 0);
+    messages.push(serde_json::json!({"role": "assistant", "content": "ls"}));
+    messages.push(serde_json::json!({"role": "tool", "content": "a.rs b.rs"}));
+    let p = assert_same_prompt(&tok, &chat(&messages)).unwrap();
+    // `assistant\n`, the two channel marks and `none`: 10 + 2 + 4 byte ids.
+    assert_eq!(p.reply_suffix, 16);
+}
+
+/// Request threads share the cache; each still gets its own prompt's ids
+/// while the others evict what it uses.
+#[test]
+fn threads_sharing_the_cache_get_their_own_ids() {
+    let mut tok = toy();
+    tok.segments = SegmentCache::with_limits(16, 8000);
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            let tok = &tok;
+            // Pairs of threads send the same conversations.
+            scope.spawn(move || compare_random_conversations(tok, thread / 2, 20));
+        }
+    });
+    let (entries, bytes) = tok.segments.usage();
+    assert!(entries <= 16 && bytes <= 8000);
+}
+
+/// A coding agent's conversation: a system prompt, then `turns` of
+/// reasoning, a tool call and a tool result cut from this repository.
+fn agent_messages(turns: usize) -> Vec<serde_json::Value> {
+    let source = include_str!("../../src/vulkan.rs");
+    let lines: Vec<&str> = source.lines().collect();
+    let cut = |at: usize, n: usize| {
+        let at = at % (lines.len() - n);
+        lines[at..at + n].join("\n")
+    };
+    let mut messages = vec![
+        serde_json::json!({"role": "system", "content": cut(0, 400)}),
+        serde_json::json!({"role": "user", "content": "Find the leak in the submitter."}),
+    ];
+    for turn in 0..turns {
+        let id = format!("call_{turn}");
+        messages.push(serde_json::json!({
+            "role": "assistant", "content": format!("Reading part {turn}."),
+            "reasoning_content": cut(turn * 97, 8),
+            "tool_calls": [{"id": id, "type": "function", "function": {
+                "name": "read", "arguments": {"path": "src/vulkan.rs", "offset": turn}}}],
+        }));
+        messages.push(serde_json::json!({
+            "role": "tool", "tool_call_id": id, "content": cut(400 + turn * 131, 110)}));
+    }
+    messages
+}
+
+fn agent_tools() -> [serde_json::Value; 1] {
+    [serde_json::json!({"type": "function", "function": {
+        "name": "read", "description": "Reads a file from line `offset` on.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "offset": {"type": "integer"}},
+            "required": ["path"]}}})]
+}
+
+fn checkpoint_tokenizer() -> Tokenizer {
+    let path = std::env::var("LILY_TOKENIZER").expect("LILY_TOKENIZER");
+    Tokenizer::from_model_dir(Path::new(&path)).unwrap()
+}
+
+/// `LILY_TOKENIZER=<model directory or GGUF> cargo test --lib
+/// a_checkpoints_cached_prompts -- --ignored` (reads no weights).
+#[test]
+#[ignore = "requires LILY_TOKENIZER"]
+fn a_checkpoints_cached_prompts_are_the_uncached_ones() {
+    let tok = checkpoint_tokenizer();
+    let compared = compare_random_conversations(&tok, 7, 60);
+    let tools = agent_tools();
+    let messages = agent_messages(12);
+    let (mut agent, mut suffixes) = (0, Vec::new());
+    for end in 2..=messages.len() {
+        for enable_thinking in [true, false] {
+            let mut render = chat(&messages[..end]);
+            render.tools = Some(&tools);
+            render.enable_thinking = enable_thinking;
+            if let Some(p) = assert_same_prompt(&tok, &render) {
+                agent += 1;
+                suffixes.push(p.reply_suffix);
+            }
+        }
+    }
+    suffixes.sort_unstable();
+    suffixes.dedup();
+    eprintln!(
+        "{compared} random and {agent} agent prompts identical; suffixes {suffixes:?}"
+    );
+    assert!(compared > 0 && agent > 0);
+}
+
+/// What a turn of a long agent session costs before the engine sees it,
+/// with and without the cache.
+#[test]
+#[ignore = "timing only, requires LILY_TOKENIZER"]
+fn agent_turn_timing() {
+    let tok = checkpoint_tokenizer();
+    let tools = agent_tools();
+    let messages = agent_messages(56);
+    let ms = |start: std::time::Instant| start.elapsed().as_secs_f64() * 1e3;
+    // Ends at a tool result each time; the first turn meets a cold cache.
+    for end in (messages.len() - 10..=messages.len()).step_by(2) {
+        let mut render = chat(&messages[..end]);
+        render.tools = Some(&tools);
+        let start = std::time::Instant::now();
+        let want = uncached_prompt(&tok, &render).unwrap();
+        let uncached = ms(start);
+        let start = std::time::Instant::now();
+        let got = tok.encode_chat_prompt(&render).unwrap();
+        let cached = ms(start);
+        assert_eq!((got.ids, got.reply_suffix), (want.ids.clone(), want.reply_suffix));
+        eprintln!(
+            "{end} messages, {} tokens: uncached {uncached:.2} ms, cached {cached:.2} ms",
+            want.ids.len()
+        );
     }
 }
