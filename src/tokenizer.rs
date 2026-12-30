@@ -472,6 +472,7 @@ impl Tokenizer {
         config: &serde_json::Value,
         template: String,
     ) -> Result<Self> {
+        let template = scope_generation_blocks(template);
         let mut specials: Vec<(String, u32)> = inner
             .get_added_vocabulary()
             .get_added_tokens_decoder()
@@ -986,6 +987,33 @@ fn conversation_render(
         reasoning_effort: None,
         preserve_thinking: None,
     }
+}
+
+/// `template` with transformers' `{% generation %}...{% endgeneration %}`
+/// block (it marks the assistant's tokens for training masks and renders its
+/// body unchanged) spelled as an empty `{% with %}...{% endwith %}`. minijinja
+/// has no custom tags. `with` gives the body its own scope, as transformers
+/// does, and the tag's whitespace control stays as written.
+///
+/// minijinja's parser finds the tags: it reports the span of a statement it
+/// does not know, so the same text in a string, a comment or a `raw` block is
+/// left alone. Any other error is left for the caller's compile to report.
+fn scope_generation_blocks(mut template: String) -> String {
+    let env = Environment::new();
+    while let Some(err) = env.template_from_str(&template).err() {
+        let (tag, keyword) = match err.detail() {
+            Some("unknown statement generation") => ("generation", "with"),
+            Some("unknown statement endgeneration") => ("endgeneration", "endwith"),
+            _ => break,
+        };
+        match err.range() {
+            Some(span) if template.get(span.clone()) == Some(tag) => {
+                template.replace_range(span, keyword);
+            }
+            _ => break,
+        }
+    }
+    template
 }
 
 /// `template` with every special token's spelling replaced by its mark
