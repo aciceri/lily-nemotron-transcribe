@@ -121,6 +121,8 @@ const DESCRIPTORS: &[Descriptor] = &[
     d("max_sessions", CACHES, Kind::Int),
     d("disk_cache_dir", CACHES, Kind::Text),
     d("disk_cache_bytes", CACHES, Kind::Text).help("0 turns the disk tier off."),
+    d("disk_cache_daily_writes", CACHES, Kind::Text)
+        .help("GB written in any 24 hours; 0 sets no limit."),
     d("durable_min_tokens", CACHES, Kind::Int)
         .help("0 turns durable prefix entries off."),
     d("decode_checkpoint_tokens", CACHES, Kind::Int)

@@ -58,6 +58,7 @@ pub mod stream;
 pub mod timings;
 pub mod tools;
 pub mod transcript;
+mod write_budget;
 
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
@@ -305,6 +306,8 @@ pub struct ServeOptions {
     pub disk_cache_dir: Option<std::path::PathBuf>,
     /// Most bytes the disk tier may hold.
     pub disk_cache_bytes: u64,
+    /// Most bytes the disk tier may write in any 24 hours (0: no limit).
+    pub disk_cache_daily_writes: u64,
     /// Seconds an entry may go unused on disk before it is deleted (0: never).
     pub disk_cache_ttl_secs: u64,
     /// A prefix at least this long that two prompts shared without either
@@ -1345,13 +1348,14 @@ impl<M: LanguageModel> Engine<M> {
                 Some(format) => {
                     // No expiry pass before the database's TTL is known:
                     // the flag's could delete what the stored one keeps.
-                    let disk = disk::DiskStore::open_gated(
+                    let mut disk = disk::DiskStore::open_gated(
                         dir,
                         &format,
                         options.disk_cache_bytes,
                         settings.disk_cache_ttl_handle(),
                         settings.expiry_gate(),
-                    )?;
+                    )?
+                    .with_daily_writes(options.disk_cache_daily_writes);
                     eprintln!(
                         "session cache: disk tier at {} ({} entries, {} durable, {:.1}/{:.1} GB, entries expire after {}{}; \
                          durable prefix entries {})",
@@ -1374,6 +1378,13 @@ impl<M: LanguageModel> Engine<M> {
                             n => format!("from {n} shared tokens"),
                         },
                     );
+                    if let Some((limit, used)) = disk.daily_writes() {
+                        eprintln!(
+                            "session cache: at most {:.1} GB written to disk in 24 hours, {:.1} GB used",
+                            limit as f64 / 1e9,
+                            used as f64 / 1e9
+                        );
+                    }
                     sessions = sessions
                         .with_disk(disk)
                         .with_durable_min_tokens(settings.durable_min_tokens_handle());

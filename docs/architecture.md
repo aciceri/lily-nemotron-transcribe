@@ -484,6 +484,9 @@ recurrent-state checkpoints:
   `ExpertCache`) to `--disk-cache-dir` (default
   `$XDG_CACHE_HOME/lily/sessions`, `0700` dirs / `0600` files), bounded by
   `--disk-cache-bytes` (default `100G`) and `--disk-cache-ttl` (default `3d`).
+  `--disk-cache-daily-writes` (default `0`, no limit) bounds what the tier
+  writes in any 24 hours (`write_budget.rs`): writes are counted per hour in
+  `write-ledger.json` at the root of the directory, before they start.
   Below 8 GB of free space on the volume the least recently used entries make
   room for a real spill or durable prefix entry, which is refused only when
   that gives too little back; speculative write-ahead refuses without deleting

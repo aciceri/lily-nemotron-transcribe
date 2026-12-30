@@ -1634,6 +1634,7 @@ fn decode_checkpoint_interval_uses_64_token_blocks_by_default_and_honors_explici
         image_min_pixels: 0,
         disk_cache_dir: None,
         disk_cache_bytes: 0,
+        disk_cache_daily_writes: 0,
         disk_cache_ttl_secs: 0,
         durable_min_tokens: 0,
         decode_checkpoint_tokens: tokens,
