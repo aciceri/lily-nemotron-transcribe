@@ -236,26 +236,46 @@ impl Qwen4ExpGraphSnapshot {
     }
 
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
-        ensure!(
-            self.dflash2.is_none(),
-            "sessions with DFlash2 do not persist to the disk tier"
-        );
-        match &self.gdn_states {
-            CachedGdnStates::Exact(states) => Ok(recurrent_layout(
+        let mut out = match &self.gdn_states {
+            CachedGdnStates::Exact(states) => recurrent_layout(
                 self.pos,
                 states.iter().zip(&self.gdn_windows),
                 self.ple.as_ref().map(|(h, w)| (*h, w)),
                 self.mtp_hidden.as_ref(),
-            )),
-            CachedGdnStates::Int8 { codes, .. } => Ok(recurrent_layout_int8(
+            ),
+            CachedGdnStates::Int8 { codes, .. } => recurrent_layout_int8(
                 self.pos,
                 Segment::tensor(codes),
                 self.gdn_windows.iter(),
                 self.ple.as_ref().map(|(h, w)| (*h, w)),
                 self.mtp_hidden.as_ref(),
-            )),
+            ),
+        };
+        if let Some(d) = &self.dflash2 {
+            out.extend(d.section(self.pos, self.hybrid_mtp_valid));
         }
+        Ok(out)
     }
+}
+
+/// Reads the end of a snapshot file at `pos`: the DFlash2 rings, for a load with
+/// the drafter `draft` whose rings have the given slots, and whether the MTP
+/// caches beside them are current. Nobody vouches for those when the section is
+/// unusable.
+pub(super) fn read_drafter(
+    ctx: &MetalContext,
+    draft: Option<(&DFlash2Config, usize)>,
+    pos: usize,
+    r: &mut dyn Read,
+) -> Result<(Option<DFlash2Snapshot>, bool)> {
+    let Some((cfg, slots)) = draft else {
+        crate::dflash2::skip_section(r, "Qwen4Exp graph snapshot")?;
+        return Ok((None, true));
+    };
+    Ok(match DFlash2Snapshot::read_section(ctx, cfg, slots, pos, r)? {
+        Some((rings, mtp_valid)) => (Some(rings), mtp_valid),
+        None => (None, false),
+    })
 }
 
 /// Per-session KV caches, indexer keys, GDN recurrent states, PLE state, MTP
@@ -703,6 +723,8 @@ impl Qwen4ExpGraphState {
         ctx.blit_copy(&copies)?;
         match (&mut self.dflash2, &snapshot.dflash2) {
             (Some(dst), Some(snap)) => dst.restore(ctx, snap)?,
+            // Read from disk without a usable drafter section.
+            (Some(dst), None) => dst.reset(),
             (None, None) => {}
             _ => bail!("snapshot DFlash2 state mismatch"),
         }
@@ -735,13 +757,9 @@ impl Qwen4ExpGraphState {
             self.tree.as_ref().is_none_or(|t| !t.has_pending() && !t.has_deferred()),
             "tree verification or deferred tree GDN state is still pending"
         );
-        ensure!(
-            self.dflash2.is_none(),
-            "sessions with DFlash2 do not persist to the disk tier"
-        );
         let slot = self.conv_slot;
-        match self.cached_states {
-            CachedStates::Exact => Ok(recurrent_layout(
+        let mut out = match self.cached_states {
+            CachedStates::Exact => recurrent_layout(
                 self.pos,
                 self.layers.iter().filter_map(|l| match l {
                     LayerState::Gdn { state, conv_windows } => {
@@ -751,7 +769,7 @@ impl Qwen4ExpGraphState {
                 }),
                 self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
                 self.mtp.as_ref().map(|m| &m.hidden),
-            )),
+            ),
             CachedStates::Int8 => {
                 let mut codes = Vec::new();
                 let mut windows = Vec::new();
@@ -770,15 +788,20 @@ impl Qwen4ExpGraphState {
                         windows.push(&conv_windows[slot]);
                     }
                 }
-                Ok(recurrent_layout_int8(
+                recurrent_layout_int8(
                     self.pos,
                     Segment::Bytes(codes),
                     windows.into_iter(),
                     self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
                     self.mtp.as_ref().map(|m| &m.hidden),
-                ))
+                )
             }
+        };
+        if let Some(d) = &self.dflash2 {
+            let mtp_valid = self.hybrid.as_ref().is_none_or(|h| h.mtp_valid());
+            out.extend(d.section(self.pos, mtp_valid));
         }
+        Ok(out)
     }
 
     pub(crate) fn visit_prefix(
@@ -2213,3 +2236,7 @@ impl rows::BatchScratch for Qwen4ExpGraphBatchScratch {
         rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_disk.rs"]
+mod disk_tests;
