@@ -81,6 +81,18 @@ pub(super) fn matrix8_f16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> b
     })
 }
 
+/// Whether a device's cooperative matrix shapes include the subgroup
+/// 8 x 8 x 8 f32 product summed in f32.
+pub(super) fn matrix8_f32(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
+    use vk::ComponentTypeKHR as T;
+    props.iter().any(|p| {
+        p.scope == vk::ScopeKHR::SUBGROUP
+            && (p.m_size, p.n_size, p.k_size) == (8, 8, 8)
+            && (p.a_type, p.b_type) == (T::FLOAT32, T::FLOAT32)
+            && (p.c_type, p.result_type) == (T::FLOAT32, T::FLOAT32)
+    })
+}
+
 /// The SPIR-V capabilities a device without matrix units cannot run:
 /// BFloat16TypeKHR, BFloat16DotProductKHR, BFloat16CooperativeMatrixKHR,
 /// CooperativeMatrixKHR.
@@ -202,7 +214,12 @@ impl Dev {
             );
         }
         let needs_cmat = spirv_capabilities(words).any(|c| c == CAP_COOPERATIVE_MATRIX);
-        if needs_cmat && !self.matrix_units && !self.matrix8_bf16 && !self.matrix8_f16 {
+        if needs_cmat
+            && !self.matrix_units
+            && !self.matrix8_bf16
+            && !self.matrix8_f16
+            && !self.matrix8_f32_hw
+        {
             bail!(
                 "kernel '{name}' needs cooperative matrices (SPIR-V capability {CAP_COOPERATIVE_MATRIX}), which this GPU lacks"
             );
@@ -226,6 +243,17 @@ impl Dev {
         {
             bail!(
                 "kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks"
+            );
+        }
+        // The F32 GEMVs build their tiles lane by lane, so a driver with
+        // another 8x8 layout would run them and return wrong numbers.
+        if needs_cmat
+            && !self.matrix8_f32.load(Ordering::Relaxed)
+            && (name.starts_with("qg_cm8_gemv_")
+                || (name == "cm8_f32_layout_probe" && !self.matrix8_f32_hw))
+        {
+            bail!(
+                "kernel '{name}' needs the 8x8 F32 register layout, which this GPU lacks"
             );
         }
 

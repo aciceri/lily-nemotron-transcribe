@@ -529,11 +529,13 @@ impl Qwen4ExpGraphExec {
         } else if self.wide_row_invariant {
             self.draft_gate && max_n < GEMV_MAX_ROWS_WIDE
         } else {
-            self.draft_gate && max_n < CONCURRENT_ROWS_MAX && self.g16_row_invariant
+            self.draft_gate
+                && max_n < CONCURRENT_ROWS_MAX
+                && (self.g16_row_invariant || self.hybrid_reduction)
         };
         let base = if self.cfg.num_experts >= 512 {
             VerifyCost::LARGE_MOE
-        } else if self.cfg.gguf_down_cols.is_some() && self.wide_row_invariant {
+        } else if self.cfg.gguf_down_cols.is_some() && self.wide_verify {
             GGUF_BATCH_VERIFY_COST
         } else {
             VerifyCost::DEFAULT
@@ -611,9 +613,7 @@ impl Qwen4ExpGraphExec {
             }
             None => (total_rows.saturating_sub(requests.len()), requests.len()),
         };
-        let total_spare = if self.cfg.gguf_down_cols.is_some()
-            && self.wide_row_invariant
-        {
+        let total_spare = if self.cfg.gguf_down_cols.is_some() && self.wide_verify {
             if raw_spare == 0 {
                 return Ok(None);
             }
@@ -660,7 +660,7 @@ impl Qwen4ExpGraphExec {
         let proposals = run_dflash2_draft_batch(
             df,
             ctx,
-            &self.lm_head,
+            self.draft_lm_head(),
             &bsc.df_batch,
             &bsc.df_batch.dequant,
             &df_reqs,

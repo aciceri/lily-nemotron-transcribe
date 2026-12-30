@@ -335,6 +335,7 @@ fn gemv_reads_a_column_view_of_wider_rows() {
         layout: crate::kernels::glm53::QWeightLayout::RowMajor,
         mlx: None,
         lora: None,
+        reduction: Default::default(),
     };
     let (x, tx) = bf16_input(&ctx, &mut rng, cols);
     let y = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
@@ -9325,6 +9326,7 @@ fn gguf_project_mat_bf16_noncontiguous_m6_falls_back_cleanly() {
         layout: crate::kernels::glm53::QWeightLayout::RowMajor,
         mlx: None,
         lora: None,
+        reduction: Default::default(),
     };
 
     let (x_f32, x_t) = bf16_input(&ctx, &mut rng, m * k);
@@ -13051,6 +13053,398 @@ fn g16_gemv_q6_k_k4_i8_matches_cpu_and_invariant_m1_to_m8() {
     let want = 31.0 * 2.0f32.powi(112);
     assert_eq!(got[0], 0.0, "Q6_K q = 32 must stay exactly zero");
     assert!((got[1] - want).abs() <= want * 1e-5, "got {}, want {want}", got[1]);
+}
+
+/// A context whose GPU runs the `Cm8F32` GEMVs, or `None`. An Apple G13..G16
+/// must run them unless a switch turns them off, so that the tests below cannot
+/// pass there by doing nothing.
+fn cm8_ctx() -> Option<MetalContext> {
+    let ctx = ctx();
+    let runs = trunk_gemv_reduction(&ctx, true) == GemvReduction::Cm8F32;
+    // `g16` is false under `LILY_G16_KERNELS=0`.
+    if ctx.g16() && !ctx.matrix_units() && crate::kernels::linear::qg_cm8_enabled() {
+        assert!(runs, "an Apple G13..G16 without the Cm8F32 GEMVs");
+    }
+    if !runs {
+        eprintln!("skipping: this GPU does not run the Cm8F32 GEMVs");
+    }
+    runs.then_some(ctx)
+}
+
+/// Random `ty` rows on the GPU that take the `Cm8F32` GEMVs, and on the CPU.
+fn cm8_weight(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    ty: GgmlType,
+    cols: usize,
+    rows: usize,
+) -> (QWeight, Vec<f32>) {
+    let raw = random_blocks(rng, ty, rows * cols);
+    let mut w = QWeight::from_bytes(ctx, &raw, ty, cols, rows).unwrap();
+    w.reduction = GemvReduction::Cm8F32;
+    (w, decode(ty, &raw))
+}
+
+/// Bits of `y = w x` for `m` rows of `x`, `cols` apart, by whichever kernel
+/// [`gemv_sets`] selects.
+fn cm8_gemv_bits(ctx: &MetalContext, w: &QWeight, x: &Tensor, m: usize) -> Vec<u32> {
+    let y = Tensor::zeros(ctx, &[m * w.rows], DType::F32).unwrap();
+    run(ctx, |p| gemv(ctx, p, w, x, &y, m).unwrap());
+    y.to_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+}
+
+/// The kernels of [`CM8_MIN_ROWS`] to eight rows.
+const CM8_TYPES: [(GgmlType, [&str; 5]); 2] = [
+    (
+        GgmlType::Q5K,
+        [
+            "qg_cm8_gemv_q5_k_m4",
+            "qg_cm8_gemv_q5_k_m5",
+            "qg_cm8_gemv_q5_k_m6",
+            "qg_cm8_gemv_q5_k_m7",
+            "qg_cm8_gemv_q5_k_m8",
+        ],
+    ),
+    (
+        GgmlType::Q6K,
+        [
+            "qg_cm8_gemv_q6_k_m4",
+            "qg_cm8_gemv_q6_k_m5",
+            "qg_cm8_gemv_q6_k_m6",
+            "qg_cm8_gemv_q6_k_m7",
+            "qg_cm8_gemv_q6_k_m8",
+        ],
+    ),
+];
+
+/// Each output is within 1e-4 of the CPU's, relative to the output or, where
+/// its terms cancel, to a hundredth of the sum of their magnitudes. `N` = 1,
+/// 35 and 131 end in partial tiles, whose spare rows must not be written.
+#[test]
+fn cm8_gemv_matches_cpu() {
+    let Some(ctx) = cm8_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(1229);
+    for (ty, _) in CM8_TYPES {
+        for (cols, rows) in
+            [(256usize, 1usize), (512, 131), (2048, 35), (2048, 131), (4096, 64)]
+        {
+            let (w, c) = cm8_weight(&ctx, &mut rng, ty, cols, rows);
+            for m in CM8_MIN_ROWS..=8 {
+                let (x, tx) = bf16_input(&ctx, &mut rng, m * cols);
+                const GUARD: usize = 40;
+                let y = Tensor::from_f32(
+                    &ctx,
+                    &vec![f32::NAN; m * rows + GUARD],
+                    &[m * rows + GUARD],
+                )
+                .unwrap();
+                run(&ctx, |p| gemv(&ctx, p, &w, &tx, &y, m).unwrap());
+                let got = y.to_f32().unwrap();
+                assert!(
+                    got[m * rows..].iter().all(|v| v.is_nan()),
+                    "{ty:?} {rows}x{cols} m={m} wrote past its output"
+                );
+                for i in 0..m {
+                    let xi = &x[i * cols..(i + 1) * cols];
+                    for n in 0..rows {
+                        let wn = &c[n * cols..(n + 1) * cols];
+                        let want = dot(wn, xi);
+                        let size: f32 =
+                            wn.iter().zip(xi).map(|(a, b)| (a * b).abs()).sum();
+                        let g = got[i * rows + n];
+                        assert!(
+                            (g - want).abs() <= 1e-4 * want.abs().max(0.01 * size),
+                            "{ty:?} {rows}x{cols} m={m} row {i} output {n}: {g} for {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Up to four weights of different heights in one dispatch, into bfloat16 and
+/// f32, with rows of `x` and `y` further apart than they are long.
+#[cfg(target_os = "linux")]
+#[test]
+fn cm8_gemv_sets_match_single_dispatches() {
+    let Some(ctx) = cm8_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(1230);
+    let (cols, xs, ys) = (512usize, 512 + 8, 140usize);
+    let heights = [131usize, 32, 1, 70];
+    for (ty, _) in CM8_TYPES {
+        let ws = heights.map(|n| cm8_weight(&ctx, &mut rng, ty, cols, n).0);
+        for m in [4usize, 6, 8] {
+            let (_, tx) = bf16_input(&ctx, &mut rng, m * xs);
+            let ys_t: Vec<Tensor> = (0..4)
+                .map(|s| {
+                    let dt = if s % 2 == 0 { DType::F32 } else { DType::BF16 };
+                    Tensor::zeros(&ctx, &[m * ys], dt).unwrap()
+                })
+                .collect();
+            let sets: Vec<(&QWeight, &Tensor)> = ws.iter().zip(&ys_t).collect();
+            assert!(cm8_select(&ctx, &sets, &tx, m, xs).is_some());
+            assert_eq!(
+                gemv_sets_groups_x(&ctx, &tx, &sets, m, xs).unwrap(),
+                heights.iter().map(|n| n.div_ceil(32)).sum::<usize>()
+            );
+            run(&ctx, |p| {
+                gemv_sets(&ctx, p, &tx, &sets, m, xs, Some(ys)).unwrap();
+            });
+            for (s, (w, y)) in sets.iter().enumerate() {
+                let got = y.to_f32().unwrap();
+                let alone = Tensor::zeros(&ctx, &[m * ys], DType::F32).unwrap();
+                run(&ctx, |p| {
+                    gemv_sets(&ctx, p, &tx, &[(*w, &alone)], m, xs, Some(ys)).unwrap();
+                });
+                let alone = alone.to_f32().unwrap();
+                for i in 0..m {
+                    for n in 0..w.rows {
+                        let mut want = alone[i * ys + n];
+                        if y.dtype() == DType::BF16 {
+                            want = round_bf16(want);
+                        }
+                        assert_eq!(
+                            got[i * ys + n].to_bits(),
+                            want.to_bits(),
+                            "{ty:?} m={m} set {s} row {i} output {n}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The two sides of [`CM8_MIN_ROWS`]: from 4 to 8 rows a row has the same bits
+/// at every row count, and with 1 to 3 rows a tagged weight computes what an
+/// untagged one does.
+#[test]
+fn cm8_gemv_is_row_count_invariant() {
+    let Some(ctx) = cm8_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(1231);
+    for (ty, _) in CM8_TYPES {
+        for (cols, rows) in [(512usize, 131usize), (2048, 131), (4096, 64)] {
+            let (w, _) = cm8_weight(&ctx, &mut rng, ty, cols, rows);
+            let mut standard = w.clone();
+            standard.reduction = GemvReduction::Standard;
+            let (_, tx) = bf16_input(&ctx, &mut rng, 8 * cols);
+            let all = cm8_gemv_bits(&ctx, &w, &tx, 8);
+            for m in 1..=8 {
+                let got = cm8_gemv_bits(&ctx, &w, &tx, m);
+                let want = if m < CM8_MIN_ROWS {
+                    cm8_gemv_bits(&ctx, &standard, &tx, m)
+                } else {
+                    all[..m * rows].to_vec()
+                };
+                let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    (got.len(), off),
+                    (want.len(), 0),
+                    "{ty:?} {rows}x{cols}: m={m}"
+                );
+            }
+        }
+    }
+}
+
+/// A row has the same bits wherever it stands among the rows of its dispatch:
+/// each window of four rows against the same rows of all eight.
+#[test]
+fn cm8_gemv_is_row_position_invariant() {
+    let Some(ctx) = cm8_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(1232);
+    let (cols, rows) = (2048usize, 131usize);
+    for (ty, _) in CM8_TYPES {
+        let (w, _) = cm8_weight(&ctx, &mut rng, ty, cols, rows);
+        let (_, tx) = bf16_input(&ctx, &mut rng, 8 * cols);
+        let full = cm8_gemv_bits(&ctx, &w, &tx, 8);
+        for i in 0..=8 - CM8_MIN_ROWS {
+            let window = tx.view(i * cols, &[CM8_MIN_ROWS * cols]).unwrap();
+            let got = cm8_gemv_bits(&ctx, &w, &window, CM8_MIN_ROWS);
+            assert_eq!(
+                got,
+                full[i * rows..(i + CM8_MIN_ROWS) * rows],
+                "{ty:?} from {i}"
+            );
+        }
+    }
+}
+
+/// Only weights tagged `Cm8F32` take its kernels, for four to eight rows. Fewer
+/// or more rows, or a row of `x` off 16 bytes, go back to the `Standard` ones.
+#[test]
+fn cm8_gemv_is_selected_by_the_weight_and_its_input() {
+    let Some(ctx) = cm8_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(1233);
+    let (cols, rows) = (512usize, 40usize);
+    for (ty, names) in CM8_TYPES {
+        let (w, _) = cm8_weight(&ctx, &mut rng, ty, cols, rows);
+        let mut standard = w.clone();
+        standard.reduction = GemvReduction::Standard;
+        let (_, tx) = bf16_input(&ctx, &mut rng, 16 * cols);
+        let y = Tensor::zeros(&ctx, &[16 * rows], DType::F32).unwrap();
+        for (i, name) in names.into_iter().enumerate() {
+            let m = i + CM8_MIN_ROWS;
+            assert_eq!(
+                cm8_select(&ctx, &[(&w, &y)], &tx, m, cols),
+                Some((name, 32, 64))
+            );
+            assert_eq!(cm8_select(&ctx, &[(&standard, &y)], &tx, m, cols), None);
+            assert_eq!(cm8_select(&ctx, &[(&w, &y)], &tx, m, cols + 4), None);
+        }
+        for m in [0, 1, 2, 3, 9] {
+            assert_eq!(cm8_select(&ctx, &[(&w, &y)], &tx, m, cols), None, "m={m}");
+        }
+
+        let off = tx.view(4, &[4 * cols]).unwrap();
+        assert_eq!(cm8_select(&ctx, &[(&w, &y)], &off, 4, cols), None);
+        assert_eq!(
+            cm8_gemv_bits(&ctx, &w, &off, 4),
+            cm8_gemv_bits(&ctx, &standard, &off, 4)
+        );
+
+        // Summed two ways in one dispatch, a weight would change its bits with
+        // the company it is in.
+        let y2 = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+        let pass = ctx.begin().unwrap();
+        let sets = [(&w, &y), (&standard, &y2)];
+        let mixed = gemv_sets(&ctx, &pass, &tx, &sets, 1, cols, None);
+        assert!(mixed.is_err(), "{ty:?} sets of two reductions");
+    }
+}
+
+/// A weight must start, and its rows must follow each other, on what the kernels
+/// load at once: 16 bytes for `Q5_K`, 2 for `Q6_K`. [`Tensor::view`] makes no view
+/// off 4 bytes, so the odd and the 2-byte offsets are checked here only.
+#[test]
+fn cm8_rows_are_aligned_to_the_loads() {
+    for (ty, align) in [(GgmlType::Q5K, 16usize), (GgmlType::Q6K, 2)] {
+        let bytes = ty.row_bytes(512).unwrap();
+        for by in 0..=32usize {
+            let want = by.is_multiple_of(align);
+            assert_eq!(cm8_rows_aligned(ty, by, bytes), want, "{ty:?} at {by}");
+            assert_eq!(cm8_rows_aligned(ty, 0, bytes + by), want, "{ty:?} rows +{by}");
+        }
+    }
+    let q4_k = GgmlType::Q4K;
+    assert!(!cm8_rows_aligned(q4_k, 0, q4_k.row_bytes(512).unwrap()));
+}
+
+/// Activations that are not bfloat16 and weights off the alignment of the loads
+/// go to the `Standard` kernels, and one such weight takes its whole set along.
+#[test]
+fn cm8_gemv_refuses_other_dtypes_and_unaligned_weights() {
+    let Some(ctx) = cm8_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(1234);
+    let (cols, rows, m) = (512usize, 40usize, CM8_MIN_ROWS);
+    let (_, x) = bf16_input(&ctx, &mut rng, m * cols);
+    let y = Tensor::zeros(&ctx, &[m * rows], DType::F32).unwrap();
+    let takes = |sets: &[&QWeight], x: &Tensor| {
+        let sets: Vec<(&QWeight, &Tensor)> = sets.iter().map(|&w| (w, &y)).collect();
+        cm8_select(&ctx, &sets, x, m, cols).is_some()
+    };
+    for (ty, _) in CM8_TYPES {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        // The same rows, `by` bytes into their buffer.
+        let at = |by: usize| {
+            let bytes = [vec![0u8; by], raw.clone()].concat();
+            let all =
+                Tensor::from_bytes(&ctx, &bytes, &[bytes.len()], DType::I8).unwrap();
+            let t = all.view(by, &[raw.len()]).unwrap();
+            let mut w = QWeight::new(t, ty, cols, rows).unwrap();
+            w.reduction = GemvReduction::Cm8F32;
+            w
+        };
+        let w = at(0);
+        assert!(takes(&[&w], &x));
+        for dtype in [DType::F32, DType::F16] {
+            let other = Tensor::zeros(&ctx, &[m * cols], dtype).unwrap();
+            assert!(!takes(&[&w], &other), "{ty:?} with {dtype:?} activations");
+        }
+
+        let mut standard = w.clone();
+        standard.reduction = GemvReduction::Standard;
+        let standard = cm8_gemv_bits(&ctx, &standard, &x, m);
+        let cm8 = cm8_gemv_bits(&ctx, &w, &x, m);
+        for by in [4usize, 8, 12, 16] {
+            let off = at(by);
+            let aligned = ty == GgmlType::Q6K || by == 16;
+            assert_eq!(cm8_reads_weight(&off), aligned, "{ty:?} at {by}");
+            assert_eq!(takes(&[&off], &x), aligned, "{ty:?} at {by}");
+            assert_eq!(takes(&[&w, &off], &x), aligned, "{ty:?} set with one at {by}");
+            let want = if aligned { &cm8 } else { &standard };
+            assert_eq!(&cm8_gemv_bits(&ctx, &off, &x, m), want, "{ty:?} at {by}");
+        }
+        for by in [1usize, 2, 8, 16] {
+            let mut apart = w.clone();
+            apart.row_bytes += by;
+            let aligned = by == 16 || (ty == GgmlType::Q6K && by != 1);
+            assert_eq!(takes(&[&apart], &x), aligned, "{ty:?} rows +{by}");
+        }
+    }
+}
+
+/// Where [`CM8_MIN_ROWS`] belongs: Qwen4-35B-A3B's `Q5_K` and `Q6_K` trunk shapes
+/// under both reductions, interleaved (ABBA) over four weight copies. `Cm8F32`
+/// does the work of eight rows at every row count, so its 4-row kernel stands in
+/// for the 2 and 3 rows it is not built for.
+#[test]
+#[ignore = "timing only"]
+fn cm8_row_split_timing() {
+    let Some(ctx) = cm8_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(1235);
+    let repeat = timing_repeat();
+    let shapes = [
+        ("attn_qkv_gate Q5_K 12288x2048", GgmlType::Q5K, 2048usize, 12288usize),
+        ("attn_q Q6_K 8192x2048", GgmlType::Q6K, 2048, 8192),
+        ("ssm_out Q6_K 2048x4096", GgmlType::Q6K, 4096, 2048),
+    ];
+    for (label, ty, cols, rows) in shapes {
+        let ws: Vec<[QWeight; 2]> = (0..4)
+            .map(|_| {
+                let raw = random_blocks(&mut rng, ty, rows * cols);
+                let standard = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+                let mut cm8 = standard.clone();
+                cm8.reduction = GemvReduction::Cm8F32;
+                [standard, cm8]
+            })
+            .collect();
+        let (_, x) = bf16_input(&ctx, &mut rng, 8 * cols);
+        let y = Tensor::zeros(&ctx, &[8 * rows], DType::BF16).unwrap();
+        for m in 2..=8usize {
+            let mut times: [Vec<f64>; 2] = Default::default();
+            for round in 0..10usize {
+                let first = round % 2;
+                for arm in [first, 1 - first, 1 - first, first] {
+                    let rows_in = if arm == 1 { m.max(CM8_MIN_ROWS) } else { m };
+                    times[arm].push(timed_batch(&ctx, repeat, |p, r| {
+                        gemv(&ctx, p, &ws[r % ws.len()][arm], &x, &y, rows_in).unwrap();
+                    }));
+                }
+            }
+            let [(_, standard), (_, cm8)] = times.map(min_median);
+            println!(
+                "CM8_SPLIT {label} m={m} standard_us={:.1} cm8_us={:.1} speedup={:.3}",
+                standard * 1e6,
+                cm8 * 1e6,
+                standard / cm8
+            );
+        }
+    }
+}
+
+/// Sessions with drafts take `Cm8F32` on every Apple G13..G16 unless a switch
+/// turns it off. Those without drafts and GPUs with matrix units keep `Standard`.
+#[test]
+fn cm8_reduction_is_for_speculative_sessions() {
+    let ctx = ctx();
+    assert_eq!(trunk_gemv_reduction(&ctx, false), GemvReduction::Standard);
+    // `g16` is false under `LILY_G16_KERNELS=0`.
+    let takes =
+        ctx.g16() && !ctx.matrix_units() && crate::kernels::linear::qg_cm8_enabled();
+    let want = if takes { GemvReduction::Cm8F32 } else { GemvReduction::Standard };
+    assert_eq!(trunk_gemv_reduction(&ctx, true), want);
 }
 
 #[cfg(target_os = "linux")]

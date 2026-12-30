@@ -569,7 +569,7 @@ use matrix::{
 pub(crate) use matrix::{
     kernel_spirv, spirv_declared_capabilities, spirv_needs_matrix_units,
 };
-use matrix::{matrix8_bf16, matrix8_f16, matrix16, matrix16_int8};
+use matrix::{matrix8_bf16, matrix8_f16, matrix8_f32, matrix16, matrix16_int8};
 
 /// The device and what lives as long as it: shared by the context, its
 /// buffers and its two threads, destroyed with the last of them.
@@ -650,6 +650,14 @@ struct Dev {
     /// Whether VK_KHR_cooperative_matrix and shaderFloat16 are enabled with
     /// subgroup 8x8x8 FP16 -> F32 shapes.
     matrix8_f16: bool,
+    /// Whether VK_KHR_cooperative_matrix is enabled with subgroup 8x8x8
+    /// F32 -> F32 shapes.
+    matrix8_f32_hw: bool,
+    /// Whether `matrix8_f32_hw` is true and the startup probe confirmed the
+    /// lane layout `qwen_gguf_cm8_gemv.comp` builds its tiles in. The probe
+    /// runs only on an Apple G13..G16 without matrix units, and not under
+    /// `LILY_QG_CM8=0` or `LILY_G16_KERNELS=0`.
+    matrix8_f32: AtomicBool,
     /// Whether Vulkan 1.2 `shaderInt8` is enabled: shaders using `unpack8`
     /// (`OpCapability Int8`) require this feature.
     shader_int8: bool,
@@ -835,7 +843,11 @@ impl Dev {
             let want_matrix8_bf16 =
                 has_cmat_ext && has_bf16_ext && matrix8_bf16(&coop_props);
             let want_matrix8_f16 = has_cmat_ext && matrix8_f16(&coop_props);
-            let query_cmat = want_matrix_units || want_matrix8_bf16 || want_matrix8_f16;
+            let want_matrix8_f32 = has_cmat_ext && matrix8_f32(&coop_props);
+            let query_cmat = want_matrix_units
+                || want_matrix8_bf16
+                || want_matrix8_f16
+                || want_matrix8_f32;
             let query_bf16 = want_matrix_units || want_matrix8_bf16;
             let queue_family = instance
                 .get_physical_device_queue_family_properties(physical)
@@ -979,7 +991,9 @@ impl Dev {
                 && coop_ok
                 && v12_shader_float16
                 && v12_vulkan_memory_model;
-            let enable_cmat = matrix_units || matrix8_bf16 || matrix8_f16;
+            let matrix8_f32_hw = want_matrix8_f32 && coop_ok && v12_vulkan_memory_model;
+            let enable_cmat =
+                matrix_units || matrix8_bf16 || matrix8_f16 || matrix8_f32_hw;
             let enable_bf16 = matrix_units || matrix8_bf16;
             let enable_cooperative2 = matrix_units
                 && has_cooperative2
@@ -1306,6 +1320,8 @@ impl Dev {
                 matrix16_int8: AtomicBool::new(false),
                 matrix8_bf16,
                 matrix8_f16,
+                matrix8_f32_hw,
+                matrix8_f32: AtomicBool::new(false),
                 shader_int8,
                 shader_integer_dot_product,
                 cooperative_matrix_register_ops,
@@ -3342,12 +3358,21 @@ impl MetalContext {
         ctx.gemv_profile = crate::kernels::tuning::Profile::load(&ctx);
         let matrix_layout = ctx.dev.matrix_units
             && ctx.subgroup_arithmetic_vote()
-            && ctx.probe_matrix16_layout("cmat_bf16_layout_probe");
+            && ctx.probe_matrix_layout("cmat_bf16_layout_probe");
         ctx.dev.matrix_layout.store(matrix_layout, Ordering::Relaxed);
         if matrix_layout && ctx.dev.matrix16_int8_hw {
-            let ok = ctx.probe_matrix16_layout("cmat_i8_layout_probe");
+            let ok = ctx.probe_matrix_layout("cmat_i8_layout_probe");
             ctx.dev.matrix16_int8.store(ok, Ordering::Relaxed);
         }
+        // `g16` is false under `LILY_G16_KERNELS=0`. GPUs with matrix units have
+        // the 8x8 shape too, but no kernel that reads this layout.
+        let matrix8_f32 = ctx.dev.matrix8_f32_hw
+            && ctx.g16()
+            && !matrix_layout
+            && crate::kernels::linear::qg_cm8_enabled()
+            && ctx.subgroup_arithmetic_vote()
+            && ctx.probe_matrix_layout("cm8_f32_layout_probe");
+        ctx.dev.matrix8_f32.store(matrix8_f32, Ordering::Relaxed);
         if profile && stamps.is_none() {
             ctx.calibrate_profile()?;
         }
@@ -3356,7 +3381,7 @@ impl MetalContext {
 
     /// Check the lane coordinates against cooperative loads once at startup.
     /// Two drivers exposing the same shapes can distribute elements differently.
-    fn probe_matrix16_layout(&self, name: &'static str) -> bool {
+    fn probe_matrix_layout(&self, name: &'static str) -> bool {
         let before = self.profile.then(profile::take);
         let run = || -> Result<bool> {
             let kernel = self.pipeline(name, "", MslVersion::V4_0)?;
@@ -3622,7 +3647,8 @@ impl MetalContext {
             name.hash(&mut hash);
             bytes.hash(&mut hash);
         }
-        (self.g16(), self.matrix_units(), self.matrix16_int8()).hash(&mut hash);
+        (self.g16(), self.matrix_units(), self.matrix16_int8(), self.matrix8_f32())
+            .hash(&mut hash);
         format!(
             "{}-{}-{:016x}",
             env!("CARGO_PKG_VERSION"),
@@ -3763,6 +3789,13 @@ impl MetalContext {
     /// matrices (VK_KHR_cooperative_matrix + shaderFloat16).
     pub fn matrix8_f16(&self) -> bool {
         self.dev.matrix8_f16
+    }
+
+    /// Whether the GPU is an Apple G13..G16 without matrix units that supports
+    /// subgroup 8x8x8 F32 -> F32 cooperative matrices with a verified
+    /// `qwen_gguf_cm8_gemv.comp` register layout.
+    pub fn matrix8_f32(&self) -> bool {
+        self.dev.matrix8_f32.load(Ordering::Relaxed)
     }
 
     /// Whether the device supports Vulkan 1.2 `shaderInt8` (`OpCapability Int8`).

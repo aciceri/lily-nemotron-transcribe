@@ -989,6 +989,7 @@ impl Inkling2GraphExec {
                 .map(|l| l.view_rows(0, valid_vocab))
                 .transpose()?
                 .flatten(),
+            reduction: head.reduction,
         };
         let pred_logits = dsc.pred_logits.view(0, &[limit * valid_vocab])?;
         if head_valid.ty == GgmlType::Q8_0 && h.is_multiple_of(32) {

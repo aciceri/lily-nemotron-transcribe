@@ -1485,6 +1485,7 @@ impl GgufLoader<'_> {
                     layout: eh.layout,
                     mlx: None,
                     lora: None,
+                    reduction: eh.reduction,
                 }],
             }))
         };
@@ -3112,6 +3113,7 @@ impl Qwen4ExpGraphExec {
             embed_tokens,
             embed_paged,
             lm_head,
+            draft_lm_head: None,
             final_mixer,
             layers,
             mtp,
@@ -3148,6 +3150,8 @@ impl Qwen4ExpGraphExec {
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
+            wide_verify: wide_ok,
+            hybrid_reduction: false,
             hc_unfused: crate::env_tuning::knobs().qwen_hc_unfused,
             hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
                 .is_some(),
@@ -3173,6 +3177,7 @@ impl Qwen4ExpGraphExec {
             exec.configure_draft_depth(ctx);
             exec.prewarm_tree_pipelines(ctx)?;
         }
+        exec.configure_trunk_reduction(ctx);
         if let (Some(limit), Some(_)) = (exec.memory_limit, exec.cfg.gguf_down_cols) {
             let context = exec.fit_context(ctx, limit, checkpoints)?;
             let source = if options.memory_limit.is_some() {
@@ -3794,6 +3799,7 @@ impl Qwen4ExpGraphExec {
             embed_tokens,
             embed_paged: None,
             lm_head,
+            draft_lm_head: None,
             final_mixer,
             layers,
             mtp,
@@ -3834,6 +3840,8 @@ impl Qwen4ExpGraphExec {
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
+            wide_verify: wide_ok,
+            hybrid_reduction: false,
             hc_unfused: crate::env_tuning::knobs().qwen_hc_unfused,
             hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
                 .is_some(),
@@ -3860,6 +3868,34 @@ impl Qwen4ExpGraphExec {
             exec.prewarm_tree_pipelines(ctx)?;
         }
         Ok(exec)
+    }
+
+    /// Fixes how the target trunk's `Q5_K`/`Q6_K` GEMVs sum for the session
+    /// ([`trunk_gemv_reduction`]). Under `Cm8F32` a row's bits depend on the
+    /// rows of its pass, so the trunk stops being row-invariant: chains are no
+    /// longer trimmed at the end of a generation. The confidence gate still cuts
+    /// them ([`Self::hybrid_reduction`]). The MTP layer and the draft head keep
+    /// `Standard`: they only propose.
+    fn configure_trunk_reduction(&mut self, ctx: &MetalContext) {
+        let reduction = trunk_gemv_reduction(ctx, self.spec_max_drafts > 0);
+        if reduction == GemvReduction::default() {
+            return;
+        }
+        if let LinearWeights::Gguf(head) = &self.lm_head {
+            self.draft_lm_head = Some(LinearWeights::Gguf(head.clone()));
+        }
+        let mut hybrid = set_reduction(&mut self.lm_head, reduction);
+        for layer in &mut self.layers {
+            for w in layer.gemv_weights_mut() {
+                hybrid |= set_reduction(w, reduction);
+            }
+        }
+        if hybrid {
+            self.hybrid_reduction = true;
+            self.g16_row_invariant = false;
+            self.mtp_wide_row_invariant = false;
+            self.wide_row_invariant = false;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3931,6 +3967,11 @@ impl Qwen4ExpGraphExec {
         self.spec_max_drafts = outcome.spec_max_drafts;
     }
 
+    /// Whether a trunk row computes the same bits alone and in a verify pass of
+    /// up to [`GEMV_MAX_ROWS_WIDE`] rows. Not where a weight takes
+    /// [`GemvReduction::Cm8F32`], whose kernels, and so the rounding, change with
+    /// the row count; [`Self::configure_trunk_reduction`] sets it after this has
+    /// run and clears the flags itself.
     fn trunk_wide_row_invariant(
         ctx: &MetalContext,
         cfg: &Qwen4ExpConfig,
@@ -3965,7 +4006,8 @@ impl Qwen4ExpGraphExec {
                 return false;
             };
             g.parts.iter().all(|p| {
-                gemv_supports_wide(ctx, p.ty, p.cols, p.rows, GEMV_MAX_ROWS_WIDE)
+                p.reduction == GemvReduction::Standard
+                    && gemv_supports_wide(ctx, p.ty, p.cols, p.rows, GEMV_MAX_ROWS_WIDE)
             })
         };
         fn expert_one(w: &LinearWeights) -> Option<&QWeight> {

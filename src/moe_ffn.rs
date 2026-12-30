@@ -56,6 +56,7 @@ pub(crate) fn gguf_gemv_sets(
     };
     while !items.is_empty() {
         let (ty, cols, stride) = (items[0].0.ty, items[0].0.cols, stride_of(&items[0]));
+        let reduction = items[0].0.reduction;
         let can_mix_q8_bf16 = cfg!(target_os = "linux")
             && qwen_gguf::use_g16_kernels(ctx)
             && ctx.shader_int8()
@@ -157,7 +158,7 @@ pub(crate) fn gguf_gemv_sets(
                         && it.0.rows <= 512
                         && it.0.t.binding().1.is_multiple_of(16))
             } else {
-                it.0.ty == ty
+                it.0.ty == ty && it.0.reduction == reduction
             };
             if group.len() < 4
                 && type_ok

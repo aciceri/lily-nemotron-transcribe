@@ -2577,6 +2577,7 @@ impl Inkling2GraphExec {
                 layout: QWeightLayout::RowMajor,
                 mlx: None,
                 lora: None,
+                reduction: Default::default(),
             };
             (placeholder, Some(Arc::new(paged)))
         } else {
@@ -2662,6 +2663,7 @@ impl Inkling2GraphExec {
                     layout: QWeightLayout::RowMajor,
                     mlx: None,
                     lora: None,
+                    reduction: Default::default(),
                 };
                 (make_placeholder(gu_info), make_placeholder(dn_info))
             } else {
