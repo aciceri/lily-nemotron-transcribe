@@ -3029,6 +3029,10 @@ impl Qwen4ExpGraphExec {
                     !with_mtp,
                     "--loop-sidecar (num_passes > 1) cannot be combined with speculative decoding (--mtp-drafts > 0)"
                 );
+                ensure!(
+                    kv_format != KvFormat::Nvfp4H,
+                    "--loop-sidecar (num_passes > 1) cannot be combined with --kv-cache nvfp4h"
+                );
             }
             eprintln!(
                 "qwen4 loop: loaded core [{}..{}) T={}, adaptive={}, tau=({:.3}, {:.3}), {:.1} MiB from {}",
@@ -3712,6 +3716,10 @@ impl Qwen4ExpGraphExec {
                 ensure!(
                     !with_mtp,
                     "--loop-sidecar (num_passes > 1) cannot be combined with speculative decoding (--mtp-drafts > 0)"
+                );
+                ensure!(
+                    kv_format != KvFormat::Nvfp4H,
+                    "--loop-sidecar (num_passes > 1) cannot be combined with --kv-cache nvfp4h"
                 );
             }
             eprintln!(

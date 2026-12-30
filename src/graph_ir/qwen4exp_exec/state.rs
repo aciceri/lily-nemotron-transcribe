@@ -32,11 +32,13 @@ pub(super) fn alloc_attn_caches(
     kv_format: KvFormat,
     kv_heads: usize,
     head_dim: usize,
+    (rot, theta): (usize, f32),
     ratio: usize,
     capacity: usize,
 ) -> Result<LayerState> {
     Ok(LayerState::Attn {
-        k_cache: KvCache::zeros(ctx, kv_format, kv_heads, capacity, head_dim)?,
+        k_cache: KvCache::zeros(ctx, kv_format, kv_heads, capacity, head_dim)?
+            .for_keys(rot, theta)?,
         v_cache: KvCache::zeros(ctx, kv_format, kv_heads, capacity, head_dim)?,
         idx_keys: Tensor::zeros(ctx, &[capacity, INDEXER_D], DType::BF16)?,
         blk_keys: Tensor::zeros(
@@ -86,6 +88,11 @@ fn kv_copies<'t>(
     head_block_copies(&src.values, &dst.values, rows, out)?;
     if let (Some(s), Some(d)) = (&src.scales, &dst.scales) {
         head_block_copies(s, d, rows, out)?;
+    }
+    // The whole side store at any `rows`: its header says which bf16 rows it
+    // holds, and a reader takes no row past its own length.
+    if let (Some(s), Some(d)) = (&src.side, &dst.side) {
+        row_copy(s, d, 1, out)?;
     }
     Ok(())
 }
@@ -306,6 +313,8 @@ pub(crate) struct Qwen4ExpGraphState {
     pub(super) ahead: SpecAhead,
     pub(super) draft_vocab: DraftVocab,
     pub(super) kv_format: KvFormat,
+    /// Rotary dims and theta of the attention keys.
+    pub(super) key_rope: (usize, f32),
     pub(super) cached_states: CachedStates,
     pub(super) kv_heads: usize,
     pub(super) head_dim: usize,
@@ -412,7 +421,8 @@ impl Qwen4ExpGraphState {
         let per_token =
             2 * self.kv_heads * self.kv_format.row_bytes(self.head_dim) + INDEXER_D * 2;
         let blocks = block_key_rows(capacity, self.ratio) * INDEXER_D * 2;
-        attn_layers * (capacity * per_token + blocks)
+        let fixed = 2 * self.kv_format.fixed_bytes(self.kv_heads);
+        attn_layers * (capacity * per_token + blocks + fixed)
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -449,6 +459,7 @@ impl Qwen4ExpGraphState {
                 self.kv_format,
                 self.kv_heads,
                 self.head_dim,
+                self.key_rope,
                 self.ratio,
                 capacity,
             )?
@@ -849,6 +860,9 @@ impl Qwen4ExpGraphState {
                 for h in 0..heads {
                     visitor.rows(vs, h * capacity, tokens, skip, vs.shape()[2])?;
                 }
+            }
+            for side in k_cache.side.iter().chain(v_cache.side.iter()) {
+                visitor.rows(side, 0, 1, 0, side.numel())?;
             }
             visitor.rows(idx_keys, 0, tokens, skip, idx_keys.shape()[1])?;
             visitor.rows(
@@ -1672,7 +1686,7 @@ impl PrefillScratch {
                 .transpose()?,
             kv_staging: match kv_format {
                 KvFormat::Bf16 => None,
-                KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4 => {
+                KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
                     let cap = if cfg!(target_os = "linux")
                         && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
                     {
@@ -1693,7 +1707,10 @@ impl PrefillScratch {
                 &[
                     if matches!(
                         kv_format,
-                        KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4
+                        KvFormat::Q8
+                            | KvFormat::Q4
+                            | KvFormat::Nvfp4
+                            | KvFormat::Nvfp4H
                     ) {
                         sdpa_rows_split_q8_scratch_numel(
                             m.min(SDPA_ROWS_SPLIT_MAX_ROWS),

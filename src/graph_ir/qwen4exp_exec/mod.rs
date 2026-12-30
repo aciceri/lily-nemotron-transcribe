@@ -109,6 +109,7 @@ use crate::kernels::hc::{
     hc_mix_bf16, hc_read_down_q8, hc_read_down_q8_rows, hc_read_up_mix_q8,
     hc_read_up_mix_q8_rows, rmsnorm_grouped_bf16, silu_scaled_bf16,
 };
+use crate::kernels::kv_nvfp4h::kv_dequant_nvfp4h;
 use crate::kernels::loop_sidecar::{loop_hc_syndrome, loop_select_rows};
 use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::ple;
@@ -351,6 +352,7 @@ fn attn_layer_bytes(
         2 * cfg.num_key_value_heads * kv_format.row_bytes(cfg.head_dim) + INDEXER_D * 2;
     capacity * per_token
         + block_key_rows(capacity, cfg.indexer.compress_ratio) * INDEXER_D * 2
+        + 2 * kv_format.fixed_bytes(cfg.num_key_value_heads)
 }
 
 /// Which rows' logits a forward step computes.
@@ -1444,6 +1446,7 @@ impl Qwen4ExpGraphExec {
         let kd = cfg.linear_conv_kernel_dim;
         let heads = cfg.linear_num_value_heads;
         let ratio = cfg.indexer.compress_ratio;
+        let key_rope = (cfg.rotary_dim(), cfg.rope_parameters.rope_theta);
         let layers = self
             .layers
             .iter()
@@ -1464,6 +1467,7 @@ impl Qwen4ExpGraphExec {
                     self.kv_format,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
+                    key_rope,
                     ratio,
                     capacity,
                 ),
@@ -1491,6 +1495,7 @@ impl Qwen4ExpGraphExec {
                     self.kv_format,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
+                    key_rope,
                     ratio,
                     capacity,
                 )?,
@@ -1548,6 +1553,7 @@ impl Qwen4ExpGraphExec {
             ahead: Default::default(),
             draft_vocab: Default::default(),
             kv_format: self.kv_format,
+            key_rope,
             cached_states: self.cached_states,
             kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,

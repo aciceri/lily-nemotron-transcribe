@@ -796,7 +796,7 @@ fn run_dense_attn_tree_parity(format: KvFormat) {
                     kv_dequant_nvfp4(&ctx, &pass, &kc_s, &ks, pos0 + len).expect("dqk");
                     kv_dequant_nvfp4(&ctx, &pass, &vc_s, &vs, pos0 + len).expect("dqv");
                 }
-                KvFormat::Bf16 => unreachable!(),
+                KvFormat::Bf16 | KvFormat::Nvfp4H => unreachable!(),
             }
             pass.memory_barrier().expect("barrier");
             (ks, vs)

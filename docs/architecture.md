@@ -313,7 +313,7 @@ Kernels live in `src/kernels/*.rs` (Rust dispatch) and
   and two-bucket indirect sorted NAX MoE (`moe_sorted_nax.comp`) for wide
   `m = 17..=64` verification.
 - **Attention, GDN, and hyper-connections:** `attention` (dense, split-K,
-  non-NAX row-own SWA, `q8`/`q4`/`nvfp4`/`bf16` KV), `qsa` (sparse indexer +
+  non-NAX row-own SWA, `q8`/`q4`/`nvfp4`/`nvfp4h`/`bf16` KV), `qsa` (sparse indexer +
   gathered attention), `gdn` (token-serial `gdn_prefill_regscan`, chunked WY
   prefill, fused decode/verify + batched rollback replay), `hc` (4-stream
   read/inject), `ple` (n-gram gather).
@@ -430,7 +430,7 @@ Vulkan heap size, live Vulkan memory budget (`VK_EXT_memory_budget`), any
 from the page cache (`VK_EXT_external_memory_host`); paged n-gram tables and
 streamed experts live outside the GPU allocation counter.
 
-### K/V cache formats (`KvFormat::{Bf16, Q8, Q4, Nvfp4}`)
+### K/V cache formats (`KvFormat::{Bf16, Q8, Q4, Nvfp4, Nvfp4H}`)
 
 `--kv-cache` / `LILY_KV_CACHE` selects the attention K/V cache representation
 ("The 8-bit K/V cache" is the default on Qwen and non-matrix-unit Inkling 2):
@@ -446,6 +446,14 @@ streamed experts live outside the GPU allocation counter.
   full-attention models (`qwen36`, wired checkpoints).
 - **`nvfp4`**: block-16 packed E2M1 codes with one E4M3 scale byte per 16
   values (~1.9× smaller than `q8`, matching Qwen4's native QAT KV format).
+- **`nvfp4h`** (Qwen4 only): `nvfp4` rows hardened against outliers. The mean
+  of the keys (tokens 16 to 271, taken before RoPE) is subtracted before
+  quantization and its product with the query is added back to the score. Each
+  row is stored through a 256-point Walsh-Hadamard transform. The first 16 and
+  the newest 256 tokens are also kept in bf16 and read from there. The
+  additions take 280 640 B per cache whatever the context (7.0 MiB a session
+  on Qwen3.8-Flash-Next with its MTP layer). Drafts are verified as a line, not as a tree, and
+  a multi-pass `--loop-sidecar` is refused (`src/kernels/kv_nvfp4h.rs`).
 - **`bf16`**: full model precision (F16 on Inkling 2; 30 784 B/token on
   Qwen3.8-Flash-Next).
 

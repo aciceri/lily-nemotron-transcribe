@@ -369,7 +369,7 @@ pub(crate) fn qsa_stage_bf16_for(
     match kv_format {
         KvFormat::Bf16 => false,
         KvFormat::Q8 => !is_m5_ultra,
-        KvFormat::Q4 | KvFormat::Nvfp4 => true,
+        KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => true,
     }
 }
 
@@ -800,6 +800,7 @@ fn qsa_attention_named_inner<'t, 'c>(
         KvFormat::Q8 => ("qsa_attn_split_q8", combine),
         KvFormat::Q4 => ("qsa_attn_split_q4", combine),
         KvFormat::Nvfp4 => ("qsa_attn_split_nvfp4", combine),
+        KvFormat::Nvfp4H => ("qsa_attn_split_nvfp4h", combine),
     });
     let stage1 = ctx.pipeline(split_name, SOURCE, MslVersion::V3_1)?;
     let scales;
@@ -809,6 +810,7 @@ fn qsa_attention_named_inner<'t, 'c>(
         scales = [k_cache.scales()?, v_cache.scales()?];
         buffers.extend(scales.iter().map(|t| t.binding()));
     }
+    buffers.extend(Kv::side_bindings(&k_cache, &v_cache));
     buffers.extend([
         sel.binding(),
         n_sel.binding(),
@@ -991,7 +993,7 @@ pub fn qsa_attention_query<'t, 'c>(
     ensure!(base_pos.max + qb <= max_seq, "queries exceed the cache");
     let group = nq / kvh;
     ensure!(
-        !matches!(format, KvFormat::Nvfp4 | KvFormat::Q4),
+        !matches!(format, KvFormat::Nvfp4 | KvFormat::Nvfp4H | KvFormat::Q4),
         "qsa_attention_query expects bf16/q8 caches (stage q4/nvfp4 to bf16 or use qsa_attention)"
     );
     #[cfg(target_os = "linux")]
@@ -1008,7 +1010,7 @@ pub fn qsa_attention_query<'t, 'c>(
             let name = match format {
                 KvFormat::Bf16 => "qsa_attn_gqa_m8",
                 KvFormat::Q8 => "qsa_attn_gqa_m8_q8",
-                KvFormat::Q4 | KvFormat::Nvfp4 => {
+                KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
                     unreachable!("q4/nvfp4 staged to bf16 or routed to split")
                 }
             };
@@ -1058,7 +1060,7 @@ pub fn qsa_attention_query<'t, 'c>(
             KvFormat::Bf16 => "qsa_attn_union_nax",
             KvFormat::Q8 if use_q8q => "qsa_attn_union_nax_q8q",
             KvFormat::Q8 => "qsa_attn_union_nax_q8",
-            KvFormat::Q4 | KvFormat::Nvfp4 => {
+            KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
                 unreachable!("q4/nvfp4 staged to bf16 or routed to split")
             }
         };
@@ -1099,7 +1101,7 @@ pub fn qsa_attention_query<'t, 'c>(
         KvFormat::Bf16 => "qsa_attn_gqa_nax",
         KvFormat::Q8 if use_q8q => "qsa_attn_gqa_nax_q8q",
         KvFormat::Q8 => "qsa_attn_gqa_nax_q8",
-        KvFormat::Q4 | KvFormat::Nvfp4 => {
+        KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
             unreachable!("q4/nvfp4 staged to bf16 or routed to split")
         }
     };

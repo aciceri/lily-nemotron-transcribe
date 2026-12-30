@@ -168,8 +168,8 @@ fn check_memory_options(
 ) -> Result<()> {
     if small_machine {
         ensure!(
-            matches!(kv_format, KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4),
-            "--kv-cache bf16: the expert cache (small-machine mode) runs q8, q4, or nvfp4 K/V caches only"
+            kv_format != KvFormat::Bf16,
+            "--kv-cache bf16: the expert cache (small-machine mode) runs q8, q4, nvfp4, or nvfp4h K/V caches only"
         );
         if let Some(n) = max_batch {
             ensure!(

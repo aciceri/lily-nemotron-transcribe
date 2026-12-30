@@ -2634,10 +2634,18 @@ fn qsa_stage_bf16_policy_gates_m5u_q8_and_preserves_q4_nvfp4() {
     assert!(qsa_stage_bf16_for(false, KvFormat::Q4, None));
     assert!(qsa_stage_bf16_for(true, KvFormat::Nvfp4, None));
     assert!(qsa_stage_bf16_for(false, KvFormat::Nvfp4, None));
+    assert!(qsa_stage_bf16_for(true, KvFormat::Nvfp4H, None));
+    assert!(qsa_stage_bf16_for(false, KvFormat::Nvfp4H, None));
 
     // Explicit `LILY_QSA_STAGE_BF16=1` and `=0` override every format/GPU.
     for is_m5u in [false, true] {
-        for fmt in [KvFormat::Bf16, KvFormat::Q8, KvFormat::Q4, KvFormat::Nvfp4] {
+        for fmt in [
+            KvFormat::Bf16,
+            KvFormat::Q8,
+            KvFormat::Q4,
+            KvFormat::Nvfp4,
+            KvFormat::Nvfp4H,
+        ] {
             assert!(qsa_stage_bf16_for(is_m5u, fmt, Some(true)));
             assert!(!qsa_stage_bf16_for(is_m5u, fmt, Some(false)));
         }
