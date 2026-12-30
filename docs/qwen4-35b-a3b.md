@@ -614,7 +614,8 @@ evicted past DFlash2's 2,048-token sliding window:
   BF16), a compact `window + 32` sliding KV ring (`2080` slots instead of
   `4096`), plus `1.72 GB` for `blk.40` when hybrid mode is active.
   Draft `lm_head` uses the narrow 98K head (`DRAFT_LOW_ROWS` + special tokens,
-  widening automatically via `DraftVocab` on non-ASCII tokens;
+  widening automatically via `DraftVocab` while 2 of the last 128 tokens are
+  outside it, as in Polish or Chinese text;
   `LILY_DRAFT_HEAD=full` disables), and `topk16_f32` skips the `-inf` gap
   (`49` vs `122` workgroups). Cumulative selector-confidence gating
   (`gate_dflash2_proposals`) trims low-confidence verify rows when the trunk
