@@ -5168,6 +5168,36 @@ fn sgemm_fp16_partial_overflow_falls_back_to_f32() {
     }
 }
 
+/// One-hot activations read every decoded weight back: the tile's sums add
+/// only zeros to it, so a row of Y is the weights as f16, bit for bit.
+#[test]
+fn sgemm_low_bit_weights_are_exact() {
+    let ctx = ctx();
+    if ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x1b17_0003);
+    // Two blocks a row; a full and a partial tile of weight rows.
+    let (k, n) = (512usize, 130usize);
+    let mut one_hot = vec![0.0f32; k * k];
+    for i in 0..k {
+        one_hot[i * k + i] = 1.0;
+    }
+    let x = tensor(&ctx, &one_hot);
+    for ty in [GgmlType::Iq3Xxs, GgmlType::Iq4Xs] {
+        let raw = random_blocks(&mut rng, ty, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        let cpu = mat(ty, &raw, n, k);
+        let y = zeros(&ctx, k * n);
+        run(&ctx, |p| gemm(&ctx, p, &w, &x, &y, k).unwrap());
+        for (i, &got) in y.to_f32().unwrap().iter().enumerate() {
+            let (col, row) = (i / n, i % n);
+            let want = half::f16::from_f32(cpu.w[row * k + col]).to_f32();
+            assert_eq!(got, want, "{ty:?} weight row {row} col {col}");
+        }
+    }
+}
+
 #[test]
 fn sgemm_m8_preserves_fp16_precision_and_recovers_fp32_overflow() {
     let ctx = ctx();
