@@ -73,6 +73,24 @@ pub(super) struct LayerSpan<'a> {
     pub(super) epilogue: bool,
     /// Where the DFlash2 taps of the batch go, instead of the shared buffer.
     pub(super) aux: Option<&'a Tensor>,
+    /// Nothing reads the rows the last layer leaves
+    /// ([`Qwen4ExpGraphExec::last_rows_unread`]): it only fills its caches.
+    pub(super) last_rows_unread: bool,
+}
+
+/// Whether anything reads the rows that the last trunk layer, `last`, leaves in
+/// a prefill chunk: logits, a draw, the MTP head's catch-up, a looped core, or
+/// one of the DFlash2 `taps` that the chunk fills. A session keeps none of these
+/// rows, so nothing else can ask for them later.
+pub(super) fn last_rows_read(
+    logits: Logits,
+    draws: bool,
+    mtp: bool,
+    looped: bool,
+    taps: &[usize],
+    last: usize,
+) -> bool {
+    logits != Logits::None || draws || mtp || looped || taps.iter().any(|&t| t >= last)
 }
 
 impl Qwen4ExpGraphExec {
@@ -2454,23 +2472,15 @@ impl Qwen4ExpGraphExec {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn attn_batched_theta(
-        &self,
+    /// The input projections of a batched attention layer: Q and its gate, K,
+    /// V and the indexer's rows.
+    fn attn_batched_project(
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         w: &AttnW,
         dequant: &Tensor,
         ps: &PrefillScratch,
-        k_cache: &KvCache,
-        v_cache: &KvCache,
-        idx_keys: &Tensor,
-        blk_keys: &Tensor,
-        at: AttnPos<'_>,
-        theta: f32,
-        rope: Rope<'_>,
-        hc_inject: Option<HcInjectTarget<'_>>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let grouped = gguf_project_sets(
             ctx,
             pass,
@@ -2501,7 +2511,55 @@ impl Qwen4ExpGraphExec {
                 dequant,
             )?;
         }
-        pass.level_barrier(&[&ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk])?;
+        pass.level_barrier(&[&ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk])
+    }
+
+    /// What a batched attention layer leaves in the session, and nothing else:
+    /// the K/V rows, the raw indexer keys and the block keys they complete.
+    ///
+    /// Q is projected too, though nothing reads it. The kernels that project
+    /// and store K and V are chosen for the whole group, so without Q they
+    /// could be others, with other bits.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batched_caches_only(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnW,
+        dequant: &Tensor,
+        ps: &PrefillScratch,
+        k_cache: &KvCache,
+        v_cache: &KvCache,
+        idx_keys: &Tensor,
+        blk_keys: &Tensor,
+        at: AttnPos<'_>,
+        theta: f32,
+        rope: Rope<'_>,
+    ) -> Result<()> {
+        Self::attn_batched_project(ctx, pass, w, dequant, ps)?;
+        self.attn_batched_fill_caches(
+            ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attn_batched_theta(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnW,
+        dequant: &Tensor,
+        ps: &PrefillScratch,
+        k_cache: &KvCache,
+        v_cache: &KvCache,
+        idx_keys: &Tensor,
+        blk_keys: &Tensor,
+        at: AttnPos<'_>,
+        theta: f32,
+        rope: Rope<'_>,
+        hc_inject: Option<HcInjectTarget<'_>>,
+    ) -> Result<bool> {
+        Self::attn_batched_project(ctx, pass, w, dequant, ps)?;
         #[cfg(target_os = "linux")]
         let i8_target = if ps.gate.binding().1.is_multiple_of(4)
             && ps.attn_o.binding().1.is_multiple_of(4)
@@ -2593,14 +2651,11 @@ impl Qwen4ExpGraphExec {
         Ok(())
     }
 
-    /// Runs batched attention and its output gate; when `fuse_i8_scratch` is
-    /// `Some((dequant, use_g64))` and the unfused `sigmoid_mul_bf16` epilogue
-    /// is reached, fuses `attn_gate_mul_to_i8_g{32,64}_b_qs` directly into
-    /// `dequant` and returns `Ok(true)` so the caller can dispatch
-    /// `quant::gemm_quant_i8_sets_prequantized` without materializing
-    /// `ps.attn_gated` or taking an extra barrier.
+    /// Writes a batch's K/V rows, raw indexer keys and completed block keys from
+    /// [`Self::attn_batched_project`]'s output, and prepares Q, its gate and the
+    /// indexer queries for the attention that follows.
     #[allow(clippy::too_many_arguments)]
-    fn attn_batched_core_inner(
+    pub(super) fn attn_batched_fill_caches(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
@@ -2613,8 +2668,7 @@ impl Qwen4ExpGraphExec {
         at: AttnPos<'_>,
         theta: f32,
         rope: Rope<'_>,
-        fuse_i8_scratch: Option<(&Tensor, bool)>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let eps = cfg.rms_norm_eps;
         let rot = cfg.rotary_dim();
@@ -2849,6 +2903,39 @@ impl Qwen4ExpGraphExec {
             scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
             pass.level_barrier(&[&ps.q, &k_cache.values, &v_cache.values])?;
         }
+        Ok(())
+    }
+
+    /// Runs batched attention and its output gate; when `fuse_i8_scratch` is
+    /// `Some((dequant, use_g64))` and the unfused `sigmoid_mul_bf16` epilogue
+    /// is reached, fuses `attn_gate_mul_to_i8_g{32,64}_b_qs` directly into
+    /// `dequant` and returns `Ok(true)` so the caller can dispatch
+    /// `quant::gemm_quant_i8_sets_prequantized` without materializing
+    /// `ps.attn_gated` or taking an extra barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batched_core_inner(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnW,
+        ps: &PrefillScratch,
+        k_cache: &KvCache,
+        v_cache: &KvCache,
+        idx_keys: &Tensor,
+        blk_keys: &Tensor,
+        at: AttnPos<'_>,
+        theta: f32,
+        rope: Rope<'_>,
+        fuse_i8_scratch: Option<(&Tensor, bool)>,
+    ) -> Result<bool> {
+        self.attn_batched_fill_caches(
+            ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
+        )?;
+        let cfg = &self.cfg;
+        let m = ps.m;
+        let idx = &cfg.indexer;
+        let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
+        let pos = at.pos;
 
         let dense_kv = |len: usize| -> Result<(&Tensor, &Tensor)> {
             match &ps.kv_staging {
@@ -3332,6 +3419,24 @@ impl Qwen4ExpGraphExec {
         Ok(false)
     }
 
+    /// Whether a prefill chunk leaves its last layer's output rows unread, so
+    /// that the layer only has to fill its caches ([`last_rows_read`]).
+    pub(super) fn last_rows_unread(
+        &self,
+        logits: Logits,
+        draws: bool,
+        dflash2_tail: usize,
+    ) -> bool {
+        let last = self.layers.len() - 1;
+        let taps = match &self.dflash2 {
+            Some(df) if dflash2_tail > 0 => df.config.target_layer_ids.as_slice(),
+            _ => &[],
+        };
+        let looped = self.loop_sidecar.as_deref().is_some_and(|sc| sc.num_passes > 1);
+        matches!(self.layers[last].mixer, MixerW::Attn(_))
+            && !last_rows_read(logits, draws, self.mtp.is_some(), looped, taps, last)
+    }
+
     /// Encodes a batched trunk pass (prefill or speculative verify) without
     /// committing. Returns the [`EncodedPass`] with `s.sync.signal_done`
     /// already recorded.
@@ -3371,6 +3476,12 @@ impl Qwen4ExpGraphExec {
             prologue: true,
             epilogue: true,
             aux: None,
+            last_rows_unread: match mode {
+                BatchMode::Prefill { logits, draw, dflash2_tail, .. } => {
+                    self.last_rows_unread(logits, draw.is_some(), dflash2_tail)
+                }
+                BatchMode::Verify { .. } => false,
+            },
         };
         self.encode_batch_span(
             ctx,
@@ -3693,6 +3804,30 @@ impl Qwen4ExpGraphExec {
                     skip,
                     count,
                 )?;
+            }
+
+            if span.last_rows_unread
+                && li + 1 == num_layers
+                && let (
+                    MixerW::Attn(w),
+                    LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                ) = (&layer.mixer, lstate)
+            {
+                self.attn_batched_caches_only(
+                    ctx,
+                    pass,
+                    w,
+                    &s.dequant,
+                    ps,
+                    k_cache,
+                    v_cache,
+                    idx_keys,
+                    blk_keys,
+                    AttnPos::host(pos),
+                    cfg.rope_parameters.rope_theta,
+                    rope,
+                )?;
+                return Ok(false);
             }
 
             let mixer_hc = fuse_mixer_epilogue.then_some(HcInjectTarget {

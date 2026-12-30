@@ -1609,5 +1609,9 @@ mod burst_copy_tests;
 mod layer_major_tests;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_last_layer.rs"]
+mod last_layer_tests;
+
+#[cfg(test)]
 #[path = "../../../tests/unit/graph_ir/qwen4exp_trunk_reduction.rs"]
 mod trunk_reduction_tests;
