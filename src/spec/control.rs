@@ -147,7 +147,12 @@ pub fn decide_mtp_load(
 /// Whether the narrow draft vocabulary head is enabled (`LILY_DRAFT_HEAD`).
 /// Set `LILY_DRAFT_HEAD=full` to force the whole LM head.
 pub fn narrow_head_env() -> bool {
-    !std::env::var("LILY_DRAFT_HEAD").is_ok_and(|v| v == "full")
+    narrow_head_from(std::env::var("LILY_DRAFT_HEAD").ok().as_deref())
+}
+
+/// [`narrow_head_env`] for a given value of the variable.
+pub(crate) fn narrow_head_from(value: Option<&str>) -> bool {
+    value != Some("full")
 }
 
 /// Whether speculative decoding trace logging is enabled (`LILY_TRACE_SPEC`).
