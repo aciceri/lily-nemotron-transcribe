@@ -625,7 +625,7 @@ evicted past DFlash2's 2,048-token sliding window:
   picks the per-step verify depth. All 11 custom GLSL kernels use
   `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
   capabilities.
-- **Server notes:** Sessions with DFlash2 do not persist to the disk tier.
+- **Server notes:** Sessions persist to the disk tier with their DFlash2 context.
   Resident Qwen4 loads with DFlash2 support continuous batching and wide
   batched verification (`m = 17..=64`); see [docs/server.md](server.md#batching).
 - **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`

@@ -61,7 +61,7 @@ use crate::engine::ngram::{
 use crate::engine::proposals::queue_draft;
 use crate::engine::{
     BatchRow, Draw, LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower,
-    checkpoint, expect_layout_end, rows, scheduling,
+    checkpoint, rows, scheduling,
 };
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder};
 use crate::experts::expert_prefetch::PrefetchSetup;
@@ -182,7 +182,9 @@ mod tree;
 use batch_draft::Qwen4BatchDraftScratch;
 
 use load::{compute_session_bytes_for, compute_session_peak};
-use state::{CachedGdnStates, MtpState, PleState, SpecScratch, alloc_attn_caches};
+use state::{
+    CachedGdnStates, MtpState, PleState, SpecScratch, alloc_attn_caches, read_drafter,
+};
 pub(crate) use state::{
     LayerState, Qwen4ExpGraphBatchScratch, Qwen4ExpGraphScratch, Qwen4ExpGraphSnapshot,
     Qwen4ExpGraphState,
@@ -1317,8 +1319,15 @@ impl Qwen4ExpGraphExec {
             CachedStates::Exact => String::new(),
             CachedStates::Int8 => ";states=int8".to_string(),
         };
+        // The drafter section behind the target's state carries its own
+        // identity, so DFlash2 alone shares entries with a plain load. Beside
+        // it the MTP caches can be stale, which an MTP load could not tell.
+        let hybrid = match (&self.dflash2, &self.mtp) {
+            (Some(_), Some(_)) => ";hybrid",
+            _ => "",
+        };
         format!(
-            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format}{cached_states}{};checkpoint={}",
+            "{};layers={};kv={}x{};indexer={}/{};mtp={}{hybrid}{kv_format}{cached_states}{};checkpoint={}",
             crate::qwen4exp::config::FORMAT,
             cfg.num_hidden_layers,
             cfg.num_key_value_heads,
@@ -1408,15 +1417,17 @@ impl Qwen4ExpGraphExec {
             }
             None => None,
         };
-        expect_layout_end(r, "Qwen4Exp graph snapshot")?;
+        let draft =
+            self.dflash2.as_ref().map(|df| (&df.config, self.dflash2_ring_slots(df)));
+        let (dflash2, hybrid_mtp_valid) = read_drafter(ctx, draft, pos, r)?;
         Ok(Qwen4ExpGraphSnapshot {
             pos,
             gdn_states,
             gdn_windows,
             ple,
             mtp_hidden,
-            dflash2: None,
-            hybrid_mtp_valid: true,
+            dflash2,
+            hybrid_mtp_valid,
             draft_vocab: DraftVocab::after_disk_restore(pos),
         })
     }

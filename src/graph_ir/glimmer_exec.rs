@@ -285,8 +285,40 @@ impl GlimmerGraphSnapshot {
     }
 
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
-        ensure!(self.draft.is_none(), "Glimmer DFlash2 snapshot cannot be persisted");
-        self.core.layout()
+        let mut out = self.core.layout()?;
+        if let Some(d) = &self.draft {
+            out.extend(d.section(self.pos(), false));
+        }
+        Ok(out)
+    }
+
+    /// Reads what [`Self::layout`] wrote, for a load with the drafter `draft`
+    /// whose rings have the given slots.
+    pub(crate) fn read(
+        ctx: &MetalContext,
+        plans: &[LayerStatePlan],
+        max_seq: usize,
+        draft: Option<(&DFlash2Config, usize)>,
+        r: &mut dyn Read,
+    ) -> Result<Self> {
+        let core = UnifiedState::read_snapshot_head(
+            ctx,
+            plans,
+            max_seq,
+            crate::kernels::state_codec::CachedStates::Exact,
+            r,
+        )?;
+        let draft = match draft {
+            Some((cfg, slots)) => {
+                DFlash2Snapshot::read_section(ctx, cfg, slots, core.pos(), r)?
+                    .map(|(d, _)| Rc::new(d))
+            }
+            None => {
+                crate::dflash2::skip_section(r, "Glimmer snapshot")?;
+                None
+            }
+        };
+        Ok(Self { core, draft })
     }
 }
 
@@ -301,7 +333,17 @@ pub(crate) struct GlimmerGraphState {
 impl GlimmerGraphState {
     #[cfg(test)]
     pub(crate) fn from_core(core: UnifiedState) -> Self {
-        Self { core, draft: None, pending: None }
+        Self::from_parts(core, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(core: UnifiedState, draft: Option<DFlash2State>) -> Self {
+        Self { core, draft, pending: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft(&self) -> Option<&DFlash2State> {
+        self.draft.as_ref()
     }
 
     pub(crate) fn pos(&self) -> usize {
@@ -411,6 +453,8 @@ impl GlimmerGraphState {
         self.core.restore(ctx, &snapshot.core)?;
         match (&mut self.draft, &snapshot.draft) {
             (Some(d), Some(snap)) => d.restore(ctx, snap)?,
+            // Read from disk without a usable drafter section.
+            (Some(d), None) => d.reset(),
             (None, None) => {}
             _ => bail!("incompatible Glimmer draft snapshot"),
         }
@@ -420,8 +464,11 @@ impl GlimmerGraphState {
     }
 
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
-        ensure!(self.draft.is_none(), "Glimmer DFlash2 state cannot be persisted");
-        self.core.live_layout()
+        let mut out = self.core.live_layout()?;
+        if let Some(d) = &self.draft {
+            out.extend(d.section(self.pos(), false));
+        }
+        Ok(out)
     }
 
     pub(crate) fn copy_prefix_from(
@@ -1746,10 +1793,9 @@ impl GlimmerGraphExec {
         if self.max_batch_rows() > 0 { VERIFY - 1 } else { 0 }
     }
 
+    /// The tag of the target's state. The drafter section behind it carries
+    /// its own identity, so loads with and without a drafter share entries.
     pub(crate) fn persistence_format(&self) -> Option<String> {
-        if self.draft.is_some() {
-            return None;
-        }
         if self.canonical
             && self.layers.len() == CANONICAL_LAYERS
             && self.window == CANONICAL_WINDOW
@@ -1794,10 +1840,13 @@ impl GlimmerGraphExec {
         ctx: &MetalContext,
         r: &mut dyn Read,
     ) -> Result<GlimmerGraphSnapshot> {
-        ensure!(self.draft.is_none(), "invalid Glimmer snapshot");
-        let core =
-            UnifiedState::read_snapshot(ctx, &self.state_plans(), self.max_seq, r)?;
-        Ok(GlimmerGraphSnapshot { core, draft: None })
+        // As many slots as `new_state` gives them: a restore takes the
+        // snapshot's rings, and a prefill chunk has to fit past the window.
+        let draft = self
+            .draft
+            .as_ref()
+            .map(|d| (&d.config, d.config.ring_slots.max(self.ring_slots)));
+        GlimmerGraphSnapshot::read(ctx, &self.state_plans(), self.max_seq, draft, r)
     }
 
     pub(crate) fn new_state(

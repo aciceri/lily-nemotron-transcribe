@@ -403,7 +403,11 @@ can spill the rest to disk (`--disk-cache-bytes`). All eight generation
 backends support disk reuse for base text checkpoints. The new Gemma 4
 and Inkling 2 formats require GGUF loads without vision or ANE. Gemma 4
 also requires a load without an external drafter. Inkling 2 stores the
-DFlash2 context with the session and disables reuse with DSpark. DeepSeek
+DFlash2 context with the session and disables reuse with DSpark. Glimmer and
+Qwen4 store it in a section of its own behind the session, with a checksum and
+the drafter's identity. Without a usable section the session still resumes, and
+DFlash2 starts with an empty context, so fewer drafts are accepted until its
+window fills again. DeepSeek
 disables reuse with DSpark, and GLM with DFlash2. The server keeps
 incompatible layouts separate by checkpoint, drafter and execution
 settings.
@@ -520,8 +524,8 @@ block size. Cost-aware multi-branch Markov tree verification
 `LILY_QWEN4_TREE_BUDGET` and `LILY_QWEN4_TREE_OVERHEAD` tune pruning)
 automatically falls back to linear drafting when branching does not pay off.
 Past DFlash2's sliding window, low acceptance triggers a timed probe of
-native MTP. DFlash2 disables disk persistence, while resident Qwen4,
-Qwen3.5/3.6 and Glimmer loads can still batch requests with it.
+native MTP. Qwen4 and Glimmer sessions with DFlash2 persist to disk, and
+resident Qwen4, Qwen3.5/3.6 and Glimmer loads can batch requests with it.
 
 On Qwen4-35B-A3B, `--loop-sidecar <path>` (`LILY_LOOP_SIDECAR`;
 [qwen4-35b-a3b.md](qwen4-35b-a3b.md)) loads an Adaptive-Looped-Qwen4 core
