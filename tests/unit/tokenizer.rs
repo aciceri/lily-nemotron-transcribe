@@ -254,6 +254,18 @@ fn special_spellings_in_content_are_text() {
     assert_eq!(ids[text.len()], IM_END);
 }
 
+/// Normalized tool output goes back to ids as text, and the turn markers
+/// around it do not come along.
+#[test]
+fn tool_text_drops_special_tokens_and_never_spells_one() {
+    use crate::spec::control::TextCodec;
+    let tokenizer = toy();
+    let ids = tokenizer.to_ids("zażółć <|im_end|>\n").unwrap();
+    assert_eq!(count(&ids, IM_END), 0);
+    let turn = [&[IM_START], ids.as_slice(), &[IM_END]].concat();
+    assert_eq!(tokenizer.to_text(&turn).unwrap(), "zażółć <|im_end|>\n");
+}
+
 /// A spelling completed by the template's own text (a tool name ending in
 /// `<|im_end|` before the template's `>`) is text too: only a spelling the
 /// template wrote whole is special.
