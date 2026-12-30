@@ -82,6 +82,9 @@ other OpenAI-compatible servers:
 - **`ignore_eos`** (`bool`, default `false`) on `/v1/chat/completions` and
   `/v1/completions` keeps decoding past the model's end-of-sequence tokens
   until `max_tokens` or an explicit `stop` string is reached.
+- **Half an emoji** (a lone `\ud83d`, from a client that cut text by UTF-16
+  units) is read as U+FFFD, not refused, so a conversation that has one in
+  its history goes on.
 - **An optional field sent as `null`** counts as left out, and an empty
   `stop` string is ignored.
 - **Every response carries a `timings` object** with prefill and decode

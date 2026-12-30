@@ -47,6 +47,7 @@ pub mod data_uri;
 pub mod disk;
 pub(crate) mod embedding;
 pub mod http;
+mod lenient_json;
 pub mod machine;
 pub mod mistral_embed_serve;
 pub mod pin;
@@ -2836,7 +2837,7 @@ fn answer_embedding(
     held: BodyHeld<'_>,
 ) -> std::result::Result<Value, EmbedError> {
     let refused = |status, kind, why: &str| (status, kind, why.to_owned());
-    let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
+    let parsed = lenient_json::from_slice::<api::EmbeddingRequest>(&mut request.body)
         .context("parsing the embedding request")
         .and_then(|r| {
             let _media = r.may_decode_media().then(|| {
@@ -3934,7 +3935,7 @@ fn handle(front: &Front, stream: TcpStream) {
             // change made while it runs never reaches it.
             let snapshot = front.shared.settings.snapshot();
             let prepared = if path == "/v1/chat/completions" {
-                serde_json::from_slice::<api::ChatRequest>(&request.body)
+                lenient_json::from_slice::<api::ChatRequest>(&mut request.body)
                     .context("parsing the chat request")
                     .and_then(|r| {
                         api::prepare_chat(
@@ -3946,7 +3947,7 @@ fn handle(front: &Front, stream: TcpStream) {
                         )
                     })
             } else {
-                serde_json::from_slice::<api::CompletionRequest>(&request.body)
+                lenient_json::from_slice::<api::CompletionRequest>(&mut request.body)
                     .context("parsing the completion request")
                     .and_then(|r| {
                         api::prepare_completion(
