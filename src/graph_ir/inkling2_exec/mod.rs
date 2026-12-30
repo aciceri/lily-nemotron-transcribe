@@ -1657,6 +1657,13 @@ fn route_delays(
     delays
 }
 
+/// Whether `visit` waits for its own experts only. A visit that also ends the
+/// wait of deferred ones must raise `routed`, which the service thread needs
+/// before it reads their ids, so it cannot be answered inside the pass.
+fn waits_alone(delays: &[usize], visit: usize) -> bool {
+    delays[visit] == 0 && (visit == 0 || delays[visit - 1] == 0)
+}
+
 impl Inkling2GraphScratch {
     /// Allocates scratch sized for `exec`'s `prefill_rows`.
     pub(crate) fn new(ctx: &MetalContext, exec: &Inkling2GraphExec) -> Result<Self> {

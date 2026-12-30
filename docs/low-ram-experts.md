@@ -112,7 +112,8 @@ Environment and CLI controls:
    events again. A read that stalls for more than about a second ends the
    wait: the pass reports an error, its results are refused, and the model
    has to be reloaded, where the events would have waited up to 30 s. Passes
-   that route more than 256 ids always use the events.
+   that route more than 256 ids always use the events, and so does an Inkling
+   visit whose wait also covers earlier visits to resident layers.
 
    A Qwen4 text prompt longer than one chunk runs layer by layer over groups
    of up to 8192 tokens: every chunk of the group passes a layer before the
