@@ -610,6 +610,30 @@ impl<M: LanguageModel> PrefillChunks<M> for Alone {
     }
 }
 
+/// The images of a prompt as the session cache identifies them.
+pub(super) fn cached_images(p: &Prepared) -> Vec<CachedImage> {
+    let mut images: Vec<CachedImage> =
+        p.images.iter().map(|i| CachedImage::new(i.span, i.digest)).collect();
+    for item in &p.gemma4_media {
+        for (ci, sp) in item.spans.iter().enumerate() {
+            let (grid_h, grid_w) = match &item.payload {
+                api::Gemma4MediaPayload::Image(v) => (v.grid_h, v.grid_w),
+                api::Gemma4MediaPayload::Audio(_) => (0, ci),
+            };
+            images.push(CachedImage::new(
+                lily::qwen4exp::ImageSpan {
+                    start: sp.start,
+                    len: sp.len,
+                    grid_h,
+                    grid_w,
+                },
+                item.digest,
+            ));
+        }
+    }
+    images
+}
+
 impl<M: LanguageModel> Engine<M> {
     /// Everything before a request's decode: the session cache lookup, the
     /// vision tower, the durable prefix entry, the prefill up to the last
@@ -639,27 +663,13 @@ impl<M: LanguageModel> Engine<M> {
             return Err(ContextExceeded { prompt, context }.into());
         }
         let n = p.prompt.len();
-        let mut images: Vec<CachedImage> =
-            p.images.iter().map(|i| CachedImage::new(i.span, i.digest)).collect();
-        let mut image_tokens: usize = p.images.iter().map(|i| i.span.len).sum();
-        for item in &p.gemma4_media {
-            for (ci, sp) in item.spans.iter().enumerate() {
-                let (grid_h, grid_w) = match &item.payload {
-                    api::Gemma4MediaPayload::Image(v) => (v.grid_h, v.grid_w),
-                    api::Gemma4MediaPayload::Audio(_) => (0, ci),
-                };
-                images.push(CachedImage::new(
-                    lily::qwen4exp::ImageSpan {
-                        start: sp.start,
-                        len: sp.len,
-                        grid_h,
-                        grid_w,
-                    },
-                    item.digest,
-                ));
-                image_tokens += sp.len;
-            }
-        }
+        let images = cached_images(&p);
+        let image_tokens: usize = p.images.iter().map(|i| i.span.len).sum::<usize>()
+            + p.gemma4_media
+                .iter()
+                .flat_map(|m| &m.spans)
+                .map(|s| s.len)
+                .sum::<usize>();
         let media_count = p.images.len() + p.gemma4_media.len();
         // The diagnostics' samples: the engine thread's counters and the
         // system's paging counters, here, at the end of the prefill and at

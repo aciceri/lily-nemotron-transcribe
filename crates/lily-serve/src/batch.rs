@@ -30,6 +30,16 @@
 //! stretch returns with nothing in flight, so everything else that needs
 //! the GPU, the batched scratch or a row's state runs between stretches.
 //!
+//! A job whose session is only on disk does not start at once while rows are
+//! running: its session is read back on a background thread first
+//! ([`SessionStore::start_restore`]), with a row place and its bytes kept for
+//! it. The job then starts like any other and finds the session resident.
+//! Other jobs may start meanwhile, except one that needs the disk as well:
+//! there is one restore at a time. With no row running there is nobody to
+//! stall, and the admission reads the session itself.
+//!
+//! [`SessionStore::start_restore`]: super::session::SessionStore::start_restore
+//!
 //! Admission and the answer are the ones `Engine::run` uses
 //! (`serve/request.rs`): [`Engine::admit`] with [`Interleaved`] running the
 //! prefill, which puts decode steps of the running rows between its chunks
@@ -45,9 +55,10 @@ pub(crate) mod verify;
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 
@@ -88,6 +99,10 @@ const MAX_PASSED: usize = lily::engine::scheduling::DEFAULT_MAX_BATCH;
 /// next write starts soon after this one ends and not only once a row
 /// finishes.
 const WRITE_AHEAD_STEPS: usize = 64;
+
+/// With nothing to decode while a session is read back, how often the
+/// scheduler looks for new jobs. The end of the read wakes it at once.
+const RESTORE_POLL: Duration = Duration::from_millis(5);
 
 // --- bookkeeping (host only, unit-tested) -----------------------------------
 
@@ -254,6 +269,27 @@ impl EngineQueue {
         let mut held = self.held();
         held.jobs.push_front(job);
         held.passed = 0;
+    }
+}
+
+/// What ends a stretch of decoding early: a waiting job that could start
+/// (`jobs`, `None` while none could: stopping for it would only spin), or
+/// the session of the job being restored is there (`restored`).
+#[derive(Clone, Copy, Default)]
+struct Cue<'a> {
+    jobs: Option<&'a EngineQueue>,
+    restored: Option<&'a AtomicBool>,
+}
+
+impl Cue<'_> {
+    fn now(self) -> bool {
+        self.restored.is_some_and(|ready| ready.load(Ordering::Acquire))
+            || self.jobs.is_some_and(EngineQueue::has_waiting)
+    }
+
+    /// Whether it can come at all.
+    fn possible(self) -> bool {
+        self.jobs.is_some() || self.restored.is_some()
     }
 }
 
@@ -1074,8 +1110,9 @@ impl<M: LanguageModel> Engine<M> {
     /// Serves `first` and every job that arrives while anything is active,
     /// up to `max_batch` decoding together (see the module docs). Returns the
     /// GPU fault the context recorded, if any; every request still active
-    /// then got a 503, as did `first` if the fault came before it started,
-    /// and the engine must be replaced. Held jobs stay in `queue` for the
+    /// then got a 503, as did `first` if the fault came before it started
+    /// and a job whose session was being read back, and the engine must be
+    /// replaced. Held jobs stay in `queue` for the
     /// next engine.
     pub(super) fn serve_batched(
         &mut self,
@@ -1093,6 +1130,11 @@ impl<M: LanguageModel> Engine<M> {
             return None;
         }
         let mut next = Some(first);
+        // The job whose session is being read back, and the flag that rises
+        // when it is there.
+        let mut restoring: Option<(Job, Arc<AtomicBool>)> = None;
+        // The job that was about to start when its restore met a GPU fault.
+        let mut unserved = None;
         let mut seq = 0u64;
         let neural_active = self.neural_batch_verify_active();
         let mut batch_spec = BatchSpecScheduler::new(
@@ -1104,15 +1146,33 @@ impl<M: LanguageModel> Engine<M> {
         let mut prefill_scheduler = std::mem::take(&mut self.prefill_scheduler);
         prefill_scheduler.clear_debt();
         while self.ctx.fault().is_none() {
-            let job = next.take().or_else(|| {
-                queue.next_job(
-                    rx,
-                    self.shutdown.requested(),
-                    rows.len() < self.schedule.max_active,
-                    &|job| self.fits(job, &rows),
-                )
-            });
+            let restored =
+                restoring.take_if(|(_, ready)| ready.load(Ordering::Acquire));
+            let is_restored = restored.is_some();
+            let job = match restored {
+                // Its place and its bytes were kept: it fits.
+                Some((job, _)) => Some(job),
+                None => next.take().or_else(|| {
+                    queue.next_job(
+                        rx,
+                        self.shutdown.requested(),
+                        self.free_row(&rows),
+                        &|job| self.fits(job, &rows),
+                    )
+                }),
+            };
             if let Some(job) = job {
+                if !is_restored {
+                    if let Some(ready) = self.start_restore(&job, &rows) {
+                        restoring = Some((job, ready));
+                        continue;
+                    }
+                    // Allocating the state can run on the GPU.
+                    if self.ctx.fault().is_some() {
+                        unserved = Some(job);
+                        break;
+                    }
+                }
                 if !rows.is_empty() && prefill_scheduler.owes_decode() {
                     // Repay decode debt left by the previous admission's
                     // tail before starting another prefill, preventing
@@ -1136,8 +1196,26 @@ impl<M: LanguageModel> Engine<M> {
                     );
                     prefill_scheduler.clear_debt();
                     if self.ctx.fault().is_some() {
-                        queue.put_back(job);
+                        if is_restored {
+                            unserved = Some(job);
+                        } else {
+                            queue.put_back(job);
+                        }
                         break;
+                    }
+                }
+                if is_restored {
+                    // Right before the job takes it: a row that finished in
+                    // between could evict it.
+                    self.sessions.finish_restore(&self.ctx, &self.model);
+                    if self.ctx.fault().is_some() {
+                        unserved = Some(job);
+                        break;
+                    }
+                    if self.shutdown.requested() {
+                        // It has not begun, like a job in the queue.
+                        job.reject(503, "the server is shutting down");
+                        continue;
                     }
                 }
                 seq += 1;
@@ -1152,10 +1230,22 @@ impl<M: LanguageModel> Engine<M> {
                 continue;
             }
             prefill_scheduler.clear_debt();
+            if rows.is_empty() && restoring.is_some() {
+                std::thread::park_timeout(RESTORE_POLL);
+                continue;
+            }
             // Nothing starts now, so what the next evictions need on disk
             // can be written while the rows decode.
             self.write_ahead_beside(&rows, 0);
+            // A held job cannot start before a row or the restore finishes
+            // (the sessions in flight only grow), and with every row taken
+            // none can.
             let barred = queue.held().barred();
+            let can_admit = !barred && self.free_row(&rows);
+            let cue = Cue {
+                jobs: can_admit.then_some(queue),
+                restored: restoring.as_ref().map(|(_, ready)| ready.as_ref()),
+            };
             match self.schedule.next(rows.len(), barred, false) {
                 Next::Done => break,
                 Next::Solo { preempt } => {
@@ -1163,7 +1253,7 @@ impl<M: LanguageModel> Engine<M> {
                         &generator,
                         &mut rows,
                         &mut slots,
-                        preempt.then_some(queue),
+                        Cue { jobs: cue.jobs.filter(|_| preempt), ..cue },
                         None,
                         0,
                     );
@@ -1173,18 +1263,15 @@ impl<M: LanguageModel> Engine<M> {
                         &generator,
                         &mut rows,
                         &mut slots,
-                        None,
+                        Cue::default(),
                         Some(BATCH_SPEC_QUANTUM),
                         0,
                     );
                 }
                 Next::Step => {
-                    // A stretch of steps until a row finishes or a new job
-                    // could be admitted. A held job cannot start before a
-                    // row finishes (the sessions in flight only grow), and
-                    // with every row taken none can.
-                    let can_admit = !barred && rows.len() < self.schedule.max_active;
-                    let admission = || can_admit && queue.has_waiting();
+                    // A stretch of steps until a row finishes or a job could
+                    // be admitted.
+                    let admission = || cue.now();
                     let width = rows.len();
                     let shortest = rows
                         .iter()
@@ -1226,12 +1313,9 @@ impl<M: LanguageModel> Engine<M> {
                         }
                         BatchMode::ProbeSpec | BatchMode::Spec => {
                             let t0 = Instant::now();
-                            if let Some(tokens) = self.step_spec_rr(
-                                &generator,
-                                &mut rows,
-                                &mut slots,
-                                can_admit.then_some(queue),
-                            ) {
+                            if let Some(tokens) = self
+                                .step_spec_rr(&generator, &mut rows, &mut slots, cue)
+                            {
                                 batch_spec
                                     .observe_spec(tokens, t0.elapsed().as_secs_f64());
                             }
@@ -1250,17 +1334,53 @@ impl<M: LanguageModel> Engine<M> {
             for row in rows.drain(..) {
                 self.fail_row(row, &mut slots, Some(fault), &error);
             }
-            // The fault was there before the first iteration.
-            if let Some(job) = next.take() {
+            // Taken from the queue and not started: `next` when the fault was
+            // there before the first iteration.
+            let restoring = restoring.take().map(|(job, _)| job);
+            for job in next.take().into_iter().chain(restoring).chain(unserved) {
                 job.fail_unstarted(&self.board, fault, &error);
             }
         }
         debug_assert!(rows.is_empty() && next.is_none() && slots.in_use() == 0);
+        debug_assert!(restoring.is_none());
         self.sessions.set_in_flight_bytes(0);
         fault
     }
 
-    /// Whether `job` may be admitted beside `rows` (see [`admits`]). Rotating
+    /// Whether a row place is free, the restore's taken into account.
+    fn free_row(&self, rows: &[Row<'_, M>]) -> bool {
+        let restoring = usize::from(self.sessions.restoring_bytes().is_some());
+        rows.len() + restoring < self.schedule.max_active
+    }
+
+    /// Starts reading back the session `job` resumes when it is only on disk
+    /// and `rows` would have to wait for the read; returns the flag that rises
+    /// when it is there. `None`: the job starts now.
+    fn start_restore(
+        &mut self,
+        job: &Job,
+        rows: &[Row<'_, M>],
+    ) -> Option<Arc<AtomicBool>> {
+        let p = &job.prepared;
+        // The admission refuses a prompt past the window.
+        if rows.is_empty() || p.prompt.len() >= self.max_seq || job.sink.cancelled() {
+            return None;
+        }
+        let (client, shutdown) = (job.sink.cancelled.clone(), self.shutdown.clone());
+        self.sessions.set_in_flight_bytes(Self::in_flight(rows));
+        self.sessions.start_restore(
+            &self.ctx,
+            &self.model,
+            &p.prompt,
+            &request::cached_images(p),
+            p.cache_key.as_deref(),
+            Arc::new(move || client.load(Ordering::Relaxed) || shutdown.requested()),
+        )
+    }
+
+    /// Whether `job` may be admitted beside `rows` (see [`admits`]). A
+    /// session being read back counts as one more row with its bytes, and a
+    /// job that needs the disk too waits for it. Rotating
     /// sessions use the full reserve. With GPU batching the session is
     /// estimated at the prompt plus [`ADMIT_GROWTH_TOKENS`] of
     /// decode (clients that leave `max_tokens` unset get the whole remaining
@@ -1276,13 +1396,18 @@ impl<M: LanguageModel> Engine<M> {
             let checkpoints = 1 + self.sessions.decode_checkpoints_within(growth);
             self.model.session_bytes(tokens, checkpoints).unwrap_or(0) as usize
         });
+        let restoring = self.sessions.restoring_bytes();
         admits(
-            rows.len(),
+            rows.len() + usize::from(restoring.is_some()),
             self.schedule.max_active,
-            Self::in_flight(rows),
+            Self::in_flight(rows) + restoring.unwrap_or(0),
             estimate,
             self.sessions.budget_bytes().min(self.admission_bytes),
-        )
+        ) && (restoring.is_none() || {
+            let p = &job.prepared;
+            let images = request::cached_images(p);
+            self.sessions.disk_hit(&p.prompt, &images, p.cache_key.as_deref()).is_none()
+        })
     }
 
     /// Bytes the requests in `rows` hold checked out, which the store
@@ -1308,14 +1433,12 @@ impl<M: LanguageModel> Engine<M> {
         generator: &'g Generator,
         rows: &mut Vec<Row<'g, M>>,
         slots: &mut Slots,
-        preempt: Option<&EngineQueue>,
+        preempt: Cue<'_>,
     ) -> Option<usize> {
         let mut produced = 0;
         let width = rows.len();
         for _ in 0..width {
-            if preempt.is_some_and(EngineQueue::has_waiting)
-                || self.ctx.fault().is_some()
-            {
+            if preempt.now() || self.ctx.fault().is_some() {
                 return None;
             }
             if self.model.supports_speculation_turns() {
@@ -1344,7 +1467,7 @@ impl<M: LanguageModel> Engine<M> {
         generator: &'g Generator,
         rows: &mut Vec<Row<'g, M>>,
         slots: &mut Slots,
-        preempt: Option<&EngineQueue>,
+        preempt: Cue<'_>,
         burst: Option<usize>,
         extra_in_flight: usize,
     ) -> usize {
@@ -1369,7 +1492,7 @@ impl<M: LanguageModel> Engine<M> {
         &mut self,
         generator: &Generator,
         row: &mut Row<'_, M>,
-        preempt: Option<&EngineQueue>,
+        preempt: Cue<'_>,
         burst: Option<usize>,
     ) -> Result<()> {
         let Engine { ctx, model, scratch, shutdown, drafts, batch_verify, .. } = self;
@@ -1377,7 +1500,7 @@ impl<M: LanguageModel> Engine<M> {
         // give it a `SpeculationTurn` so yielding finishes its verified block
         // cleanly and preserves its in-flight draft proposals for the joined
         // batch instead of discarding them.
-        if preempt.is_some()
+        if preempt.possible()
             && *drafts > 0
             && batch_verify.enabled
             && model.supports_speculation_turns()
@@ -1419,8 +1542,7 @@ impl<M: LanguageModel> Engine<M> {
                 out.deliver(events, sink);
                 let terminal = sink.cancelled() || parser.stopped || shutdown.cancel();
                 let burst_done = burst.is_some_and(|limit| emitted >= limit);
-                let waiting =
-                    burst_done || preempt.is_some_and(EngineQueue::has_waiting);
+                let waiting = burst_done || preempt.now();
                 let keep_going = stop.observe(terminal, waiting);
                 if let Some(turn) = turn
                     && stop.yielded_only()
@@ -1783,7 +1905,7 @@ impl<M: LanguageModel> Engine<M> {
                     generator,
                     rows,
                     slots,
-                    None,
+                    Cue::default(),
                     Some(left),
                     extra_in_flight,
                 ),

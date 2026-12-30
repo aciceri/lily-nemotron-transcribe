@@ -7,8 +7,8 @@ use lily::kernels::sample::SamplingParams;
 use lily::thinking::ThinkingSettings;
 
 use super::{
-    BatchMode, BatchSpecScheduler, BatchStats, Cmd, EngineQueue, Job, MAX_PASSED, Next,
-    RowAhead, Schedule, ScheduleExt, Sink, Slots, SoloStop, admits, park_next,
+    BatchMode, BatchSpecScheduler, BatchStats, Cmd, Cue, EngineQueue, Job, MAX_PASSED,
+    Next, RowAhead, Schedule, ScheduleExt, Sink, Slots, SoloStop, admits, park_next,
 };
 use crate::Out;
 use crate::api::{Kind, Prepared};
@@ -58,6 +58,21 @@ fn one_row_decodes_alone_and_is_preempted_only_for_a_job_that_could_start() {
     assert_eq!(next_action(1, true), Next::Solo { preempt: false });
     assert_eq!(next_action(2, false), Next::Step);
     assert_eq!(next_action(4, true), Next::Step);
+}
+
+#[test]
+fn a_stretch_ends_for_a_restored_session_and_for_a_job_that_could_start() {
+    let queue = crate::EngineQueue::new(4);
+    let ready = std::sync::atomic::AtomicBool::new(false);
+    let restoring = Cue { jobs: Some(&queue), restored: Some(&ready) };
+    let full = Cue { jobs: None, ..restoring };
+    assert!(!restoring.now());
+    assert!(queue.admit());
+    assert!(restoring.now(), "the job could start beside the restore");
+    assert!(!full.now(), "with the last row kept for the restore it could not");
+    ready.store(true, std::sync::atomic::Ordering::Release);
+    assert!(full.now(), "the restored session always ends the stretch");
+    assert!(full.possible() && !Cue::default().possible());
 }
 
 #[test]
