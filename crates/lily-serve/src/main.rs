@@ -415,6 +415,14 @@ struct Cli {
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
     strict_thinking: bool,
 
+    /// End a chat turn (`finish_reason: "stop"`) when the model makes the
+    /// same tool call this many times in a row since the last user message,
+    /// with the same arguments and, where the client answered, the same
+    /// result. The last call is withheld. 0 (the default) never does; 1 is
+    /// refused, as it would withhold every call.
+    #[arg(long, default_value_t = 0, value_parser = parse_tool_loop_max_repeats)]
+    tool_loop_max_repeats: usize,
+
     /// JSON file replacing the texts the thinking controls insert:
     /// `{"close": ["..."], "nudges": [{"at": 0.5, "texts": ["..."]}]}`.
     #[arg(long)]
@@ -473,6 +481,13 @@ struct Cli {
     /// be exercised end to end.
     #[arg(long, hide = true)]
     debug_inject_metal_fault: Option<u64>,
+}
+
+fn parse_tool_loop_max_repeats(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>().map_err(|e| format!("{e}"))? {
+        1 => Err("use 0 (off) or at least 2".to_owned()),
+        n => Ok(n),
+    }
 }
 
 fn parse_positive_usize(text: &str) -> Result<usize, String> {
@@ -735,6 +750,7 @@ fn run() -> Result<()> {
             strict_thinking: cli.strict_thinking,
             grace: cli.thinking_budget_grace,
         },
+        tool_loop_max_repeats: cli.tool_loop_max_repeats,
         thinking_texts: cli.thinking_texts,
         queue: cli.queue,
         max_batch: cli.max_batch,
@@ -809,6 +825,17 @@ mod tests {
                     .expect("parse");
             assert_eq!(cli.mtp_drafts, Some(cap.parse().expect("cap")));
         }
+    }
+
+    #[test]
+    fn the_tool_loop_guard_is_off_unless_given_and_refuses_one() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["lily", "--model", "m"][..], args].concat())
+                .map(|cli| cli.tool_loop_max_repeats)
+        };
+        assert_eq!(parse(&[]).expect("parse"), 0);
+        assert_eq!(parse(&["--tool-loop-max-repeats", "3"]).expect("parse"), 3);
+        assert!(parse(&["--tool-loop-max-repeats", "1"]).is_err());
     }
 
     /// `--kv-cache` and `--max-batch` stay unset unless given, so the server

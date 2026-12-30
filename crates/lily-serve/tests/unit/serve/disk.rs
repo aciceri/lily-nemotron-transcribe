@@ -890,3 +890,27 @@ fn without_a_daily_limit_nothing_is_refused_and_no_ledger_is_kept() {
     assert!(children(&root, Kind::File).is_empty());
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A reader that has the meta file open keeps a whole one: a touch puts a
+/// new file in its place, so there is no moment with half a file.
+#[test]
+fn a_touch_replaces_the_meta_file_instead_of_rewriting_it() {
+    let root = temp_root("touch-replace");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
+    let id = store_fake(&mut store, &[1, 2, 3], 10, Some("k")).expect("stored");
+    let entry = root.join("fmt").join(&id);
+    let read_meta = || fs::read_to_string(entry.join(META)).expect("meta");
+    // A time of its own, so the touch changes the text.
+    let mut old: serde_json::Value = serde_json::from_str(&read_meta()).expect("json");
+    old["last_used"] = 1.into();
+    fs::write(entry.join(META), old.to_string()).expect("write");
+
+    let mut open = File::open(entry.join(META)).expect("open meta");
+    store.touch(&id);
+    let mut held = String::new();
+    open.read_to_string(&mut held).expect("read");
+    assert_eq!(held, old.to_string());
+    assert_ne!(read_meta(), held);
+    assert!(!entry.join(META_NEW).exists());
+    let _ = fs::remove_dir_all(&root);
+}

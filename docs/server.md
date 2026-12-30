@@ -55,10 +55,23 @@ other OpenAI-compatible servers:
   requests (checked before the body is read) and past twice `--queue` plus
   64 open connections, the answer is 503. A response written in one piece
   must be taken by the client within 30 s, and a streamed one is given up
-  when the client has taken nothing for 120 s while bytes wait for it.
+  when the client has taken nothing for 120 s while bytes wait for it, or
+  is 4 096 messages (about as many tokens) behind the engine.
   These limits are per server, not per client: all clients share them, and
   one that keeps its connections open to their limits leaves fewer for the
   others.
+- **A silent stream stays open.** A tool call is sent whole once it is
+  complete, which can take minutes for one that carries a file. After every
+  10 s without output a streamed response gets an SSE comment
+  (`: keepalive`), which clients skip, so their read timeouts do not fire.
+- **`--tool-loop-max-repeats N`** (default `0`, off; at least 2) ends a chat
+  turn when the model makes the same tool call N times in a row. Counted are
+  the calls since the last user message, those in the request's history
+  included, with the same name, the same arguments and, where the client
+  answered them, the same result. The N-th call is withheld, the response
+  ends with `finish_reason: "stop"` and the log names the tool. It also stops
+  a deliberate poll whose result never changes, and does not notice a loop
+  whose calls vary.
 - **Message text is always text.** A special token spelled in a message, a
   tool result or a tool definition (`<|im_end|>`, `<|image_pad|>`) is
   tokenized as the characters it is, never as conversation structure or an
