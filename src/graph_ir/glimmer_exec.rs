@@ -908,10 +908,28 @@ fn select_repack_tensors(
     (repack_names, extra_bytes)
 }
 
+/// Embedding tables that [`gemma4::embed`] decodes on the GPU.
+fn supported_embedding(ty: GgmlType) -> bool {
+    use GgmlType::*;
+    matches!(ty, Q4K | Q5K | Q6K | Q8_0 | Bf16 | Iq3Xxs)
+}
+
+/// Projection weights with a GEMV and both prompt GEMMs in [`glm53`].
 fn supported_canonical_weight(ty: GgmlType) -> bool {
+    use GgmlType::*;
     matches!(
         ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16
+        Q4K | Q5K
+            | Q6K
+            | Q8_0
+            | Bf16
+            | Iq1M
+            | Iq2Xxs
+            | Iq2Xs
+            | Iq2S
+            | Iq3Xxs
+            | Iq3S
+            | Iq4Xs
     )
 }
 
@@ -1332,21 +1350,20 @@ impl GlimmerGraphExec {
             && logit_softcap.is_some_and(|c| (c - DEFAULT_LOGIT_SOFTCAP).abs() < 1e-6);
 
         if canonical {
-            for name in [&embed_name, &lm_head_name] {
-                let t = gguf.require(name)?;
-                ensure!(
-                    supported_canonical_weight(t.ty),
-                    "expected {name} in {{Q4K, Q5K, Q6K, Q8_0, Bf16}}, got {:?}",
-                    t.ty
-                );
-            }
+            // A tied table has to pass both checks.
+            let ty = gguf.require(&embed_name)?.ty;
+            ensure!(supported_embedding(ty), "no Glimmer embedding over {ty:?}");
+            let ty = gguf.require(&lm_head_name)?.ty;
+            ensure!(
+                supported_canonical_weight(ty),
+                "no Glimmer kernels for {lm_head_name} in {ty:?}"
+            );
             for ls in &layer_specs {
                 for name in LayerWeights::repackable_names(ls) {
-                    let t = gguf.require(name)?;
+                    let ty = gguf.require(name)?.ty;
                     ensure!(
-                        supported_canonical_weight(t.ty),
-                        "expected {name} in {{Q4K, Q5K, Q6K, Q8_0, Bf16}}, got {:?}",
-                        t.ty
+                        supported_canonical_weight(ty),
+                        "no Glimmer kernels for {name} in {ty:?}"
                     );
                 }
             }
@@ -1551,15 +1568,8 @@ impl GlimmerGraphExec {
             buffers.extend(lora.buffers());
         }
 
-        let embed_gpu_ok = d.hidden_size.is_multiple_of(32)
-            && matches!(
-                embed.ty,
-                GgmlType::Q8_0
-                    | GgmlType::Q5K
-                    | GgmlType::Q6K
-                    | GgmlType::Q4K
-                    | GgmlType::Bf16
-            );
+        let embed_gpu_ok =
+            d.hidden_size.is_multiple_of(32) && supported_embedding(embed.ty);
         let embed_host = if embed_gpu_ok {
             None
         } else {

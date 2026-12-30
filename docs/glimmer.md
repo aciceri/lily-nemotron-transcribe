@@ -4,6 +4,8 @@ The Linux Vulkan backend runs text generation from Meta's
 [INT4 Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
 It also accepts llama.cpp GGUF conversions with Q4_K, Q5_K, Q6_K, Q8_0 or
 BF16 weights, including mixtures such as Q4_K with Q6_K value projections.
+Projections and the output table can also use IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS, IQ3_S or IQ4_XS, and the embedding table IQ3_XXS.
 Norms must be F32. The memory example below uses Meta's Q4_K weights.
 The [DFlash2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
 is optional. Use its safetensors directory. The loader checks the target's

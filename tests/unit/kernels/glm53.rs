@@ -126,6 +126,9 @@ fn gemv_and_gemm_match_cpu_for_inkling2_types() {
         GgmlType::Iq1M,
         GgmlType::Iq4Xs,
         GgmlType::Bf16,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq2S,
+        GgmlType::Iq3S,
     ] {
         for (cols, rows) in [(2304usize, 72usize), (1152, 64)] {
             if !cols.is_multiple_of(ty.block_values()) {
@@ -5429,6 +5432,7 @@ fn wide_gemv_names_cover_quantized_types() {
         (GgmlType::Q2_0, "q2_0"),
         (GgmlType::Iq2Xs, "iq2_xs"),
         (GgmlType::Iq3Xxs, "iq3_xxs"),
+        (GgmlType::Iq3S, "iq3_s"),
         (GgmlType::Iq1S, "iq1_s"),
         (GgmlType::Iq4Xs, "iq4_xs"),
         (GgmlType::Iq1M, "iq1_m"),
@@ -5490,6 +5494,71 @@ fn wide_gemv_quantized_rows_match_one_row() {
             }
         }
     }
+}
+
+/// A Glimmer GGUF mixes low-bit types inside one projection group. Up to 16
+/// rows each result must match its one-row GEMV bit for bit, or a verify pass
+/// could pick other tokens than plain decode. Row 17 moves the run to the GEMMs.
+#[cfg(target_os = "linux")]
+#[test]
+fn low_bit_projection_rows_match_one_row_and_cpu() -> Result<()> {
+    use crate::kernels::projection::ProjectionRows;
+    use GgmlType::{Iq1M, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q5K};
+
+    let ctx = ctx();
+    let cols = 2048;
+    let mut rng = StdRng::seed_from_u64(0x1935);
+    let mut weights = Vec::new();
+    for (i, ty) in
+        [Iq1M, Iq3S, Iq4Xs, Q5K, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs].into_iter().enumerate()
+    {
+        let rows = 8 * (i + 1);
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows)?;
+        weights.push((w, mat(ty, &raw, rows, cols)));
+    }
+    let x = f32s(&mut rng, 17 * cols, -1.0, 1.0);
+    let tx = tensor(&ctx, &x);
+    let xb = Tensor::zeros(&ctx, &[17 * cols], DType::BF16)?;
+    let project = |first: usize, m: usize| -> Result<Vec<Vec<f32>>> {
+        let ys: Vec<_> = weights.iter().map(|(w, _)| zeros(&ctx, m * w.rows)).collect();
+        let sets: Vec<_> = weights.iter().map(|(w, _)| w).zip(&ys).collect();
+        let xv = tx.view(first * cols, &[m * cols])?;
+        let pass = ctx.begin()?;
+        ProjectionRows { len: m, gemv_limit: 16 }.project_with_scratch(
+            &ctx,
+            &pass,
+            &xb,
+            &xv,
+            &sets,
+            GemvMode::Standard,
+        )?;
+        pass.commit_wait()?;
+        ys.iter().map(Tensor::to_f32).collect()
+    };
+    let single = (0..16).map(|i| project(i, 1)).collect::<Result<Vec<_>>>()?;
+    for m in [1, 4, 5, 8, 9, 16, 17] {
+        let got = project(0, m)?;
+        for (s, (w, cpu)) in weights.iter().enumerate() {
+            if m > 16 {
+                let y = zeros(&ctx, m * w.rows);
+                run(&ctx, |p| gemm(&ctx, p, w, &tx, &y, m).unwrap());
+                assert_eq!(bytemuck::cast_slice::<_, u8>(&got[s]), y.raw_bytes());
+                continue;
+            }
+            let want: Vec<f32> =
+                x[..m * cols].chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+            assert_close(&got[s], &want, 1e-3, 1e-4);
+            for (i, row) in got[s].chunks_exact(w.rows).enumerate() {
+                crate::cpu_ref::assert_same_bits::<4>(
+                    bytemuck::cast_slice(row),
+                    bytemuck::cast_slice(&single[i][s]),
+                    format_args!("{:?} m={m} row={i}", w.ty),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Calibrate only existing, eligible kernels. Each pair uses the same input
