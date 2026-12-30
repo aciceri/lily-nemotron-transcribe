@@ -19,10 +19,28 @@ fn uniform(rng: &mut StdRng, n: usize, lo: f32, hi: f32) -> Vec<f32> {
 /// carry across calls; Nemotron-H's ratios at smaller sizes.
 #[test]
 fn mamba2_mixer_matches_cpu_across_calls() {
-    let ctx = MetalContext::new().expect("metal context");
-    let mut rng = StdRng::seed_from_u64(3505);
     let dims = ScanDims { heads: 8, head_dim: 16, groups: 2, state: 64 };
-    let k = 4usize;
+    check_mamba2_mixer(dims, 4, &[7, 1], 3505);
+}
+
+/// Prefill-sized calls: Nemotron-H's head dim and state (the staged scan's
+/// blocks of 16 tokens, a chunk ending mid-block), a call shorter than the
+/// conv window (its window keeps old entries), then decode; and a head dim
+/// that is not a multiple of 32 (the unstaged scan).
+#[test]
+fn mamba2_mixer_matches_cpu_on_long_and_short_chunks() {
+    let dims = ScanDims { heads: 4, head_dim: 64, groups: 2, state: 128 };
+    check_mamba2_mixer(dims, 4, &[150, 2, 37, 1], 2688);
+    // The staged scan's longest blocks (64 tokens of a 32-entry state).
+    let small = ScanDims { heads: 2, head_dim: 32, groups: 1, state: 32 };
+    check_mamba2_mixer(small, 4, &[100, 3], 128);
+    let odd = ScanDims { heads: 4, head_dim: 12, groups: 2, state: 32 };
+    check_mamba2_mixer(odd, 4, &[70, 1], 1856);
+}
+
+fn check_mamba2_mixer(dims: ScanDims, k: usize, calls: &[usize], seed: u64) {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(seed);
     let inner = dims.inner();
     let conv_dim = dims.conv_dim();
     let stride = inner + conv_dim + dims.heads;
@@ -40,7 +58,7 @@ fn mamba2_mixer_matches_cpu_across_calls() {
     let twin = t(&win);
     let tstate = t(&state);
     let eps = 1e-5;
-    for m in [7usize, 1] {
+    for &m in calls {
         let proj = round_bf16(&uniform(&mut rng, m * stride, -1.0, 1.0));
         let tproj = Tensor::from_f32_as_bf16(&ctx, &proj, &[m * stride]).unwrap();
         let xbc = Tensor::zeros(&ctx, &[m * conv_dim], DType::F32).unwrap();
@@ -135,4 +153,60 @@ fn sigmoid_router_matches_host() {
             assert_close(&gw[r * k..(r + 1) * k], &ew, 1e-6, 1e-5);
         }
     }
+}
+
+/// Wall time of the scan at Nemotron-H's geometry over a 2048-token chunk
+/// (`--ignored --nocapture`; `LILY_MAMBA2_STAGED=0` for the unstaged one).
+#[test]
+#[ignore = "timing"]
+fn mamba2_scan_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(64);
+    let dims = ScanDims { heads: 64, head_dim: 64, groups: 8, state: 128 };
+    let m = 2048usize;
+    let inner = dims.inner();
+    let conv_dim = dims.conv_dim();
+    let stride = inner + conv_dim + dims.heads;
+    let t = |v: &[f32]| Tensor::from_f32(&ctx, v, &[v.len()]).unwrap();
+    let a: Vec<f32> = (0..dims.heads).map(|h| -((h + 1) as f32) * 0.05).collect();
+    let (ta, td, tdt) = (
+        t(&a),
+        t(&uniform(&mut rng, dims.heads, 0.5, 1.5)),
+        t(&uniform(&mut rng, dims.heads, -3.0, 0.0)),
+    );
+    let tstate = Tensor::zeros(&ctx, &[inner * dims.state], DType::F32).unwrap();
+    let proj = uniform(&mut rng, m * stride, -1.0, 1.0);
+    let tproj = Tensor::from_f32_as_bf16(&ctx, &proj, &[m * stride]).unwrap();
+    let xbc = t(&uniform(&mut rng, m * conv_dim, -1.0, 1.0));
+    let y = Tensor::zeros(&ctx, &[m * inner], DType::F32).unwrap();
+    let go = || {
+        run(&ctx, |p| {
+            for _ in 0..10 {
+                scan(
+                    &ctx,
+                    p,
+                    dims,
+                    &xbc,
+                    &tproj,
+                    stride,
+                    inner + conv_dim,
+                    &ta,
+                    &td,
+                    &tdt,
+                    &tstate,
+                    &y,
+                    m,
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+            }
+        })
+    };
+    go();
+    let start = std::time::Instant::now();
+    go();
+    eprintln!(
+        "mamba2 scan, 2048 tokens: {:.3} ms",
+        start.elapsed().as_secs_f64() * 100.0
+    );
 }

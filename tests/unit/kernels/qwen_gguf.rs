@@ -14433,11 +14433,16 @@ fn ungated_relu2_experts_match_cpu() {
             let (x, tx) = bf16_input(&ctx, &mut rng, m * h);
             let sel: Vec<u32> =
                 (0..m * used).map(|_| rng.gen_range(0..experts as u32)).collect();
-            let scores: Vec<f32> = (0..m * used).map(|_| rng.gen_range(0.0..0.5)).collect();
+            let scores: Vec<f32> =
+                (0..m * used).map(|_| rng.gen_range(0.0..0.5)).collect();
             let (so, tso) = bf16_input(&ctx, &mut rng, m * h);
-            let tsel =
-                Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[sel.len()], DType::U32)
-                    .unwrap();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[sel.len()],
+                DType::U32,
+            )
+            .unwrap();
             let tsc = Tensor::from_f32(&ctx, &scores, &[scores.len()]).unwrap();
             let open = Tensor::from_f32(&ctx, &vec![20.0f32; m], &[m]).unwrap();
             let act = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
@@ -14455,7 +14460,8 @@ fn ungated_relu2_experts_match_cpu() {
                 let (i, e) = (slot / used, sel[slot] as usize);
                 for r in 0..ff {
                     let row = (e * ff + r) * h;
-                    let u = round_bf16(dot(&cu[row..row + h], &x[i * h..(i + 1) * h])).max(0.0);
+                    let u = round_bf16(dot(&cu[row..row + h], &x[i * h..(i + 1) * h]))
+                        .max(0.0);
                     eact[slot * ff + r] = round_bf16(u * u);
                 }
             }
@@ -14468,7 +14474,8 @@ fn ungated_relu2_experts_match_cpu() {
                     for s in 0..used {
                         let slot = i * used + s;
                         let row = (sel[slot] as usize * h + r) * ff;
-                        let v = dot(&cd[row..row + ff], &gact[slot * ff..(slot + 1) * ff]);
+                        let v =
+                            dot(&cd[row..row + ff], &gact[slot * ff..(slot + 1) * ff]);
                         c += scores[slot] * round_bf16(v);
                         slack += scores[slot] * v.abs() / 128.0;
                     }
@@ -14479,6 +14486,134 @@ fn ungated_relu2_experts_match_cpu() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Nemotron-H's ungated experts grouped by expert on the matrix units
+/// (`moe_grouped_relu2`, the prefill path): the activations are the CPU's
+/// relu(up · x)² over the weights rounded to bfloat (the GEMM's operands),
+/// and the combined output agrees with the per-slot kernels
+/// (`moe_up_relu2` + `moe_down`) up to that rounding. Hidden 2688 / FF 1856
+/// (29 tiles of 64, not a multiple of 128), m from a handful of rows to past
+/// the 128-row tile switch.
+#[test]
+fn grouped_ungated_relu2_experts_match_cpu_and_per_slot() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        eprintln!("no matrix units: grouped ungated experts not run");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(1856);
+    let (h, ff, experts, used) = (2688usize, 1856usize, 8usize, 6usize);
+    for ty in [GgmlType::Iq4Nl, GgmlType::Q8_0, GgmlType::Bf16] {
+        let raw_u = random_blocks(&mut rng, ty, experts * ff * h);
+        let raw_d = random_blocks(&mut rng, ty, experts * h * ff);
+        let wu = QWeight::from_bytes(&ctx, &raw_u, ty, h, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &raw_d, ty, ff, experts * h).unwrap();
+        let cu: Vec<f32> = decode(ty, &raw_u).into_iter().map(round_bf16).collect();
+        for m in [3usize, 41, 300] {
+            let (x, tx) = bf16_input(&ctx, &mut rng, m * h);
+            // Distinct experts per row, as the router picks them.
+            let sel: Vec<u32> = (0..m)
+                .flat_map(|_| {
+                    let mut e: Vec<u32> = (0..experts as u32).collect();
+                    for i in 0..used {
+                        let j = rng.gen_range(i..experts);
+                        e.swap(i, j);
+                    }
+                    e.truncate(used);
+                    e
+                })
+                .collect();
+            let scores: Vec<f32> =
+                (0..m * used).map(|_| rng.gen_range(0.0..0.5)).collect();
+            let (_, tso) = bf16_input(&ctx, &mut rng, m * h);
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[sel.len()],
+                DType::U32,
+            )
+            .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[scores.len()]).unwrap();
+            let open = Tensor::from_f32(&ctx, &vec![20.0f32; m], &[m]).unwrap();
+            let act = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
+            let want = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let got = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let sc = MoeGroupScratch::new(&ctx, m * used, experts, ff, h).unwrap();
+            run(&ctx, |p| {
+                moe_up_relu2(&ctx, p, &wu, ff, &tx, &tsel, &act, m, used).unwrap();
+                p.memory_barrier().unwrap();
+                let shared = Some(SharedAdd { out: &tso, gate: &open });
+                moe_down(
+                    &ctx, p, &wd, ff, h, &act, &tsel, &tsc, shared, &want, m, used,
+                )
+                .unwrap();
+                moe_grouped_relu2(
+                    &ctx,
+                    p,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tso, gate: &open },
+                    &got,
+                    &sc,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            });
+            let gact = sc.act.to_f32().unwrap();
+            let gact = &gact[..m * used * ff];
+            // Compared in u = sqrt(act) space: the matrix units' sums of
+            // 2688 products land within 0.4% of the dot products' RMS of the
+            // CPU's (measured worst 0.21% for Q8_0, RMS 0.13%), plus the
+            // bfloat roundings of u and of its square (2^-8 relative each).
+            let mut eu = vec![0f32; m * used * ff];
+            for slot in 0..m * used {
+                let (i, e) = (slot / used, sel[slot] as usize);
+                for r in 0..ff {
+                    let row = (e * ff + r) * h;
+                    eu[slot * ff + r] = dot(&cu[row..row + h], &x[i * h..(i + 1) * h]);
+                }
+            }
+            let u_rms = (eu.iter().map(|u| f64::from(*u).powi(2)).sum::<f64>()
+                / eu.len() as f64)
+                .sqrt();
+            let mut sq = 0f64;
+            for (j, (&g, &u)) in gact.iter().zip(&eu).enumerate() {
+                let (gu, wu) = (g.sqrt(), u.max(0.0));
+                let tol = 4e-3 * u_rms as f32 + wu / 64.0;
+                assert!(
+                    (gu - wu).abs() <= tol,
+                    "{ty:?} m {m} act {j}: sqrt {gu} vs relu(u) {wu} (tol {tol})"
+                );
+                sq += f64::from(gu - wu).powi(2);
+            }
+            let act_rms = (sq / eu.len() as f64).sqrt();
+            eprintln!(
+                "{ty:?} m {m}: act rms diff (u space) {act_rms:.3e} of u rms {u_rms:.3e}"
+            );
+            assert!(act_rms <= 2e-3 * u_rms, "{ty:?} m {m}: act rms diff {act_rms}");
+            let (w, g) = (want.to_f32().unwrap(), got.to_f32().unwrap());
+            let rms =
+                (w.iter().zip(&g).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
+                    / w.len() as f64)
+                    .sqrt();
+            let out_rms = (w.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                / w.len() as f64)
+                .sqrt();
+            eprintln!("{ty:?} m {m}: rms diff {rms:.3e} of rms {out_rms:.3e}");
+            // Same budget as `grouped_experts_match_the_gathers`: the down
+            // GEMM's bfloat weights and other summation order.
+            assert_close(&g, &w, 0.06 * out_rms as f32, 1.0 / 128.0);
+            assert!(rms <= 0.01 * out_rms, "{ty:?} m {m}: rms diff {rms} of {out_rms}");
         }
     }
 }

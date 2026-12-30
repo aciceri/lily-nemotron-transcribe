@@ -417,7 +417,8 @@ pub fn validate_spec(
                 GraphOp::Mamba2Block { .. } => {
                     errors.push(ValidationError::InvalidOp {
                         context: ctx,
-                        message: "mamba2_block is supported for GGUF checkpoints only".into(),
+                        message: "mamba2_block is supported for GGUF checkpoints only"
+                            .into(),
                     });
                 }
                 GraphOp::GdnBlock {
@@ -1412,6 +1413,30 @@ pub fn validate_spec(
     }
 }
 
+/// The recurrent cache uses whole state-width tiles. Reject impossible shapes
+/// before either validation or loading computes tensor sizes from a sidecar.
+pub(crate) fn supports_mamba2_block(
+    dims: crate::kernels::mamba2::ScanDims,
+    taps: usize,
+) -> bool {
+    if !dims.supported()
+        || !(2..=crate::kernels::mamba2::MAX_CONV_KERNEL).contains(&taps)
+    {
+        return false;
+    }
+    let Some(inner) = dims.heads.checked_mul(dims.head_dim) else {
+        return false;
+    };
+    inner.is_multiple_of(dims.state)
+        && dims
+            .groups
+            .checked_mul(2 * dims.state)
+            .and_then(|bc| bc.checked_add(inner))
+            .and_then(|conv| conv.checked_add(inner))
+            .and_then(|xzbc| xzbc.checked_add(dims.heads))
+            .is_some_and(|width| u32::try_from(width).is_ok())
+}
+
 /// Strictly validates `spec` against a GGUF checkpoint: schema version, dims,
 /// schedule, SSA liveness, ggml-order tensor shapes, float/quant types, and
 /// 100% tensor coverage.
@@ -1661,13 +1686,13 @@ pub fn validate_spec_gguf(
                     ..
                 } => {
                     num_gdn_layers += 1;
-                    if *heads == 0
-                        || *head_dim == 0
-                        || *groups == 0
-                        || !heads.is_multiple_of(*groups)
-                        || *state_size == 0
-                        || *conv_kernel < 2
-                    {
+                    let dims = crate::kernels::mamba2::ScanDims {
+                        heads: *heads,
+                        head_dim: *head_dim,
+                        groups: *groups,
+                        state: *state_size,
+                    };
+                    if !supports_mamba2_block(dims, *conv_kernel) {
                         errors.push(ValidationError::InvalidOp {
                             context: ctx,
                             message: format!(
@@ -1908,7 +1933,8 @@ pub fn validate_spec_gguf(
                     }
                     if *relu2
                         && shared_gate_weight.is_none()
-                        && let (Some(su), Some(sd)) = (shared_up_weight, shared_down_weight)
+                        && let (Some(su), Some(sd)) =
+                            (shared_up_weight, shared_down_weight)
                     {
                         let su_name = resolve_gguf_tensor_name(
                             gguf,

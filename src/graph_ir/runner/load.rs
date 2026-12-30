@@ -2352,10 +2352,10 @@ impl LoadedGraph {
                             state: *state_size,
                         };
                         ensure!(
-                            dims.supported()
-                                && (2..=crate::kernels::mamba2::MAX_CONV_KERNEL)
-                                    .contains(conv_kernel)
-                                && dims.inner().is_multiple_of(dims.state),
+                            crate::graph_ir::validate::supports_mamba2_block(
+                                dims,
+                                *conv_kernel
+                            ),
                             "layer {layer_idx}: unsupported Mamba-2 geometry {dims:?}, \
                              conv {conv_kernel}"
                         );

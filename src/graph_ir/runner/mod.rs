@@ -773,12 +773,16 @@ impl MoeScratchCfg {
             && u.parts.len() == 1
             && d.parts.len() == 1
             && moe.num_experts <= 512
-            && !moe.relu2
         {
-            let (gq, dq) = (&g.parts[0], &d.parts[0]);
-            if qwen_gguf::moe_grouped_supports(gq.ty, dq.ty)
-                || qwen_gguf::moe_grouped_sgemm_supports(gq.ty, dq.ty)
-            {
+            let (gq, uq, dq) = (&g.parts[0], &u.parts[0], &d.parts[0]);
+            let grouped = if moe.relu2 {
+                // `experts::run_relu2_moe_block`'s grouped prefill.
+                qwen_gguf::moe_grouped_relu2_supports(uq.ty, dq.ty)
+            } else {
+                qwen_gguf::moe_grouped_supports(gq.ty, dq.ty)
+                    || qwen_gguf::moe_grouped_sgemm_supports(gq.ty, dq.ty)
+            };
+            if grouped {
                 if let Some(entry) = self
                     .gguf_groups
                     .iter_mut()
@@ -1905,6 +1909,11 @@ pub(crate) struct ExecScratch {
     gdn: Option<GdnScratch>,
     moe: Option<MoeScratch>,
     mamba: Option<MambaScratch>,
+    /// Soft-token rows for the next forward pass: `(row within the packed
+    /// rows, BF16 [len, hidden])`, copied over the looked-up embeddings
+    /// (speech prompts, `GraphModel::prefill_until_media`). Set right before
+    /// a chunk and cleared right after it.
+    pub(crate) media_rows: std::cell::RefCell<Vec<(usize, Tensor)>>,
     #[cfg(target_os = "linux")]
     ane: Option<AneExecScratch>,
     acts: ActPool,
@@ -2072,6 +2081,7 @@ impl ExecScratch {
             gdn,
             moe,
             mamba,
+            media_rows: std::cell::RefCell::new(Vec::new()),
             #[cfg(target_os = "linux")]
             ane,
             acts: ActPool::new(ctx, max_m, &graph.act_slots)?,

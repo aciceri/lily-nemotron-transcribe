@@ -910,6 +910,26 @@ fn run_relu2_moe_block<'a>(
         dequant_scratch,
         f32_gemm_scratch,
     )?;
+    // Prefill groups the (row, slot) pairs by expert so each expert's
+    // weights are read once per tile of rows instead of once per pair (the
+    // per-slot kernels below spend most of a long prompt re-reading them).
+    // `LILY_RELU2_GROUPED=0` keeps prefill on the per-slot kernels (A/B).
+    static GROUPED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let grouped_on = *GROUPED_ON.get_or_init(|| {
+        crate::kernels::linear::env_flag_default_on("LILY_RELU2_GROUPED")
+    });
+    let grouped = (m > 1
+        && grouped_on
+        && ctx.matrix_units()
+        && e <= 512
+        && qwen_gguf::moe_grouped_relu2_supports(uq.ty, dq.ty)
+        && inter == dq.cols
+        && inter.is_multiple_of(64)
+        && h.is_multiple_of(64)
+        && dq.cols.is_multiple_of(64))
+    .then(|| ms.gguf_group(dq.cols, h))
+    .flatten()
+    .filter(|sc| sc.capacity() >= m * k);
     {
         let p = open_pass(ctx, pass)?;
         crate::kernels::mamba2::sigmoid_router_topk(
@@ -926,37 +946,92 @@ fn run_relu2_moe_block<'a>(
             m_cfg.routed_scale,
         )?;
         p.memory_barrier()?;
-        qwen_gguf::moe_up_relu2(ctx, p, uq, inter, inp, &topk_idx, &expert_act, m, k)?;
-        p.memory_barrier()?;
-    }
-    let has_shared = if let (Some(su), Some(sd)) = (&m_cfg.shared_up, &m_cfg.shared_down) {
-        let si = su.out_features();
-        let u_s =
-            ms.shared_u.as_ref().context("shared_u scratch missing")?.view(0, &[m, si])?;
-        let a_s =
-            ms.shared_a.as_ref().context("shared_a scratch missing")?.view(0, &[m, si])?;
-        dispatch_linear_pass(ctx, pass, su, inp, &u_s, m, dequant_scratch, f32_gemm_scratch)?;
-        {
-            let p = open_pass(ctx, pass)?;
-            elementwise::squared_relu_bf16(ctx, p, &u_s, &a_s, None)?;
+        if grouped.is_none() {
+            qwen_gguf::moe_up_relu2(
+                ctx,
+                p,
+                uq,
+                inter,
+                inp,
+                &topk_idx,
+                &expert_act,
+                m,
+                k,
+            )?;
             p.memory_barrier()?;
         }
-        dispatch_linear_pass(
+    }
+    let has_shared =
+        if let (Some(su), Some(sd)) = (&m_cfg.shared_up, &m_cfg.shared_down) {
+            let si = su.out_features();
+            let u_s = ms
+                .shared_u
+                .as_ref()
+                .context("shared_u scratch missing")?
+                .view(0, &[m, si])?;
+            let a_s = ms
+                .shared_a
+                .as_ref()
+                .context("shared_a scratch missing")?
+                .view(0, &[m, si])?;
+            dispatch_linear_pass(
+                ctx,
+                pass,
+                su,
+                inp,
+                &u_s,
+                m,
+                dequant_scratch,
+                f32_gemm_scratch,
+            )?;
+            {
+                let p = open_pass(ctx, pass)?;
+                elementwise::squared_relu_bf16(ctx, p, &u_s, &a_s, None)?;
+                p.memory_barrier()?;
+            }
+            dispatch_linear_pass(
+                ctx,
+                pass,
+                sd,
+                &a_s,
+                &shared_buf,
+                m,
+                dequant_scratch,
+                f32_gemm_scratch,
+            )?;
+            true
+        } else {
+            false
+        };
+    if let Some(sc) = grouped {
+        let shared_out = if has_shared {
+            shared_buf
+        } else {
+            ms.shared_zero_buf.view(0, &[m, h])?
+        };
+        let shared = qwen_gguf::SharedAdd { out: &shared_out, gate: &shared_gate_open };
+        let p = open_pass(ctx, pass)?;
+        qwen_gguf::moe_grouped_relu2(
             ctx,
-            pass,
-            sd,
-            &a_s,
-            &shared_buf,
+            p,
+            uq,
+            dq,
+            inter,
+            h,
+            inp,
+            &topk_idx,
+            &topk_scores,
+            shared,
+            out,
+            sc,
             m,
-            dequant_scratch,
-            f32_gemm_scratch,
+            k,
+            e,
         )?;
-        true
-    } else {
-        false
-    };
-    let shared =
-        has_shared.then(|| qwen_gguf::SharedAdd { out: &shared_buf, gate: &shared_gate_open });
+        return p.memory_barrier();
+    }
+    let shared = has_shared
+        .then_some(qwen_gguf::SharedAdd { out: &shared_buf, gate: &shared_gate_open });
     let p = open_pass(ctx, pass)?;
     qwen_gguf::moe_down(
         ctx,

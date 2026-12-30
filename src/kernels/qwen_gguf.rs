@@ -2341,7 +2341,10 @@ pub fn moe_up_relu2(
             &u32_bytes(used),
             &u32_bytes(up.rows / ff),
         ],
-        Grid::Threadgroups { groups: (ff.div_ceil(8), m * used, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(8), m * used, 1),
+            threadgroup: (256, 1, 1),
+        },
     )
 }
 
@@ -2943,6 +2946,107 @@ pub fn moe_grouped(
     pass.memory_barrier()?;
     dispatch_moe_grouped_gate_up(
         ctx, pass, gate, up, down, ff, x, sc, used, max_tiles, r128,
+    )?;
+    pass.memory_barrier()?;
+    dispatch_moe_grouped_down(ctx, pass, down, hidden, sc, max_tiles, r128)?;
+    pass.memory_barrier()?;
+    moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
+}
+
+fn grouped_up_relu2_name(ty: GgmlType, r128: bool) -> Option<&'static str> {
+    Some(match (ty, r128) {
+        (GgmlType::Q8_0, false) => "qg_gemm_moe_up_relu2_q8_0",
+        (GgmlType::Q6K, false) => "qg_gemm_moe_up_relu2_q6_k",
+        (GgmlType::Q5K, false) => "qg_gemm_moe_up_relu2_q5_k",
+        (GgmlType::Q4K, false) => "qg_gemm_moe_up_relu2_q4_k",
+        (GgmlType::Iq4Nl, false) => "qg_gemm_moe_up_relu2_iq4_nl",
+        (GgmlType::Bf16, false) => "qg_gemm_moe_up_relu2_bf16",
+        (GgmlType::Q8_0, true) => "qg_gemm_moe_up_relu2_q8_0_r128",
+        (GgmlType::Q6K, true) => "qg_gemm_moe_up_relu2_q6_k_r128",
+        (GgmlType::Q5K, true) => "qg_gemm_moe_up_relu2_q5_k_r128",
+        (GgmlType::Q4K, true) => "qg_gemm_moe_up_relu2_q4_k_r128",
+        (GgmlType::Iq4Nl, true) => "qg_gemm_moe_up_relu2_iq4_nl_r128",
+        (GgmlType::Bf16, true) => "qg_gemm_moe_up_relu2_bf16_r128",
+        _ => return None,
+    })
+}
+
+/// Whether [`moe_grouped_relu2`] has matrix-unit kernels for `(up, down)`.
+pub fn moe_grouped_relu2_supports(up: GgmlType, down: GgmlType) -> bool {
+    grouped_up_relu2_name(up, false).is_some()
+        && grouped_down_name(down, false).is_some()
+}
+
+/// Routed experts without a gate (Nemotron-H) over a run of `m` rows grouped
+/// by expert, on the matrix units: the output of [`moe_up_relu2`] then
+/// [`moe_down`] with the shared expert, up to the operands' rounding to
+/// bfloat. Each expert's weights are read once per 64 (or 128) of its rows
+/// instead of once per (row, slot), which is what makes prefill fast. `ff`
+/// must be a multiple of 64: the up tiles write 64 activation columns at a
+/// time and the down GEMM reads `down.cols` of them, so no column past `ff`
+/// may be written.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_relu2(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    ensure!(
+        moe_grouped_relu2_supports(up.ty, down.ty),
+        "no grouped ungated expert kernels for up {:?} and down {:?}",
+        up.ty,
+        down.ty
+    );
+    ensure!(ff.is_multiple_of(64), "grouped ungated experts of {ff} rows");
+    let (pairs, n_slots, r128) = validate_moe_grouped_routed(
+        up, up, down, ff, hidden, x, sel, sc, None, m, used, experts, false,
+    )?;
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "grouped MoE output"
+    );
+    let tile_rows = if r128 { 128 } else { 64 };
+    let max_tiles = dispatch_moe_group(
+        ctx, pass, sel, sc, None, pairs, experts, n_slots, tile_rows, 1024, true,
+    )?;
+    pass.memory_barrier()?;
+    let name = grouped_up_relu2_name(up.ty, r128)
+        .ok_or_else(|| anyhow::anyhow!("no grouped ungated up over {:?}", up.ty))?;
+    let up_k = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &up_k,
+        &[
+            x.binding(),
+            up.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(up.cols),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(up.cols),
+            &u32_bytes(down.cols),
+        ],
+        Grid::Threadgroups {
+            groups: (ff / 64, max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
     )?;
     pass.memory_barrier()?;
     dispatch_moe_grouped_down(ctx, pass, down, hidden, sc, max_tiles, r128)?;

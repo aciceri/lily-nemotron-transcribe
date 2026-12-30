@@ -133,6 +133,10 @@ impl GraphModel {
                 let cfg = crate::nemotron_h::Config::from_gguf(g)?;
                 let mut spec = presets::nemotron_h_spec_from_config(&cfg);
                 spec.dims.eos_token_ids = crate::nemotron_h::stop_ids(g)?;
+                // A speech LLM's decoder (Nemotron Transcribe) draws greedily
+                // over bfloat16 logits, as NeMo-Speech.cpp does.
+                spec.embeddings.logits_bf16 =
+                    g.get("nemo_speech.speech_model").is_some();
                 spec
             }
             _ => return Ok(None),

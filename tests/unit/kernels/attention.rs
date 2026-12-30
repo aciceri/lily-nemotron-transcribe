@@ -547,6 +547,24 @@ fn sdpa_prefill_matches_cpu_causal() {
     check_sdpa_prefill(33, 8, 2, 256, 96, 47, 25);
 }
 
+/// The head-dim-128 prefill kernel (Nemotron-H: 32 query heads on 2 key
+/// heads) against the CPU: one key, tile-edge rows, a base misaligning its
+/// 64-key tiles, a chunk crossing many tiles after a long base.
+#[test]
+fn sdpa_prefill_d128_matches_cpu_causal() {
+    if !sdpa_prefill_d128_supported(&MetalContext::new().expect("metal context")) {
+        eprintln!("skipping head-dim-128 prefill without matrix units");
+        return;
+    }
+    let k = SDPA_PREFILL_D128_KERNEL;
+    check_sdpa_prefill_with(k, 1, 32, 2, 128, 64, 0, 61);
+    check_sdpa_prefill_with(k, 6, 4, 2, 128, 64, 9, 62);
+    check_sdpa_prefill_with(k, 16, 8, 2, 128, 64, 0, 63);
+    check_sdpa_prefill_with(k, 40, 32, 2, 128, 128, 9, 64);
+    check_sdpa_prefill_with(k, 33, 8, 1, 128, 160, 47, 65);
+    check_sdpa_prefill_with(k, 200, 32, 2, 128, 1024, 700, 66);
+}
+
 /// The name [`check_sdpa_prefill_with`] takes for [`sdpa_rows_split`].
 #[cfg(target_os = "linux")]
 const SDPA_ROWS_SPLIT: &str = "sdpa_rows_split";

@@ -330,6 +330,25 @@ impl LoadedGraph {
             }
             _ => bail!("invalid token input combination"),
         }
+        // Soft-token rows (speech embeddings) replace the looked-up rows of
+        // their placeholders, before any scaling: the reference splices the
+        // encoder's projected rows straight into the decoder's input.
+        {
+            let rows = exec.media_rows.borrow();
+            if !rows.is_empty() {
+                let p = open_pass(ctx, pass)?;
+                for (row, src) in rows.iter() {
+                    let len = src.shape().first().copied().unwrap_or(0);
+                    ensure!(
+                        len > 0 && row + len <= m && src.numel() == len * h,
+                        "media rows {row}+{len} outside the chunk of {m} rows"
+                    );
+                    let dst = x_init.view(row * h, &[len, h])?;
+                    elementwise::copy_words(ctx, p, src, &dst)?;
+                }
+                p.memory_barrier()?;
+            }
+        }
         if let Some(s) = self.spec.embeddings.embed_scale
             && s != 1.0
         {
@@ -1574,6 +1593,22 @@ impl LoadedGraph {
                                             *scale,
                                         )?;
                                     }
+                                } else if *head_dim == 128
+                                    && kv_k.kv().format()? == KvFormat::Bf16
+                                    && attention::sdpa_prefill_d128_supported(ctx)
+                                {
+                                    // Nemotron-H: one flash-attention pass instead
+                                    // of a decode kernel per prompt row.
+                                    attention::sdpa_prefill_d128(
+                                        ctx,
+                                        p,
+                                        &q_v,
+                                        &kv_k.values,
+                                        &kv_v.values,
+                                        &out_v,
+                                        run.pos,
+                                        *scale,
+                                    )?;
                                 } else {
                                     // `sdpa_prefill` requires head_dim == 256; run causal
                                     // `sdpa_decode` per query row for arbitrary head dims.
@@ -2120,6 +2155,11 @@ impl LoadedGraph {
                 scale.unwrap_or(1.0),
                 cap.unwrap_or(0.0),
             )?;
+            p.memory_barrier()?;
+        }
+        if self.spec.embeddings.logits_bf16 {
+            let p = open_pass(ctx, pass)?;
+            elementwise::round_bf16_f32(ctx, p, logits)?;
             p.memory_barrier()?;
         }
         Ok(())

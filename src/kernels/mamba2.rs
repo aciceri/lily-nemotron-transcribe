@@ -19,9 +19,15 @@ pub const MAX_STATE: usize = 256;
 /// The most experts `sigmoid_router_topk` scores in shared memory.
 pub const MAX_ROUTER_EXPERTS: usize = 512;
 
+/// Rows up to which [`conv`] walks the rows in one pass (decode, verify)
+/// instead of a thread per row and a second pass for the window.
+const CONV_SERIAL_MAX_ROWS: usize = 16;
+
 /// Causal depthwise conv + bias + SiLU over `channels` columns starting at
 /// column `off` of the `[m, stride]` BF16 projection, advancing the
-/// `[channels, kernel - 1]` F32 window. Writes `[m, channels]` F32.
+/// `[channels, kernel - 1]` F32 window. Writes `[m, channels]` F32. Past
+/// [`CONV_SERIAL_MAX_ROWS`] rows: one thread per (token, channel), then a
+/// pass advancing the window (with a barrier of its own between the two).
 #[allow(clippy::too_many_arguments)]
 pub fn conv(
     ctx: &MetalContext,
@@ -55,19 +61,58 @@ pub fn conv(
         window.dtype() == DType::F32 && window.numel() >= channels * (kernel - 1),
         "mamba2 conv window"
     );
-    ensure!(out.dtype() == DType::F32 && out.numel() >= m * channels, "mamba2 conv output");
+    ensure!(
+        out.dtype() == DType::F32 && out.numel() >= m * channels,
+        "mamba2 conv output"
+    );
+    let bindings = [
+        proj.binding(),
+        weight.binding(),
+        bias.binding(),
+        window.binding(),
+        out.binding(),
+    ];
+    let params = [
+        u32_bytes(m),
+        u32_bytes(channels),
+        u32_bytes(stride),
+        u32_bytes(off),
+        u32_bytes(kernel),
+    ];
+    let params: Vec<&[u8]> = params.iter().map(|p| p.as_slice()).collect();
+    if m <= CONV_SERIAL_MAX_ROWS {
+        let serial = ctx.pipeline("mamba2_conv_serial", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &serial,
+            &bindings,
+            &params,
+            Grid::Threads {
+                grid: (channels, 1, 1),
+                threadgroup: (256.min(channels), 1, 1),
+            },
+        );
+    }
     let pipeline = ctx.pipeline("mamba2_conv", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
-        &[proj.binding(), weight.binding(), bias.binding(), window.binding(), out.binding()],
-        &[
-            &u32_bytes(m),
-            &u32_bytes(channels),
-            &u32_bytes(stride),
-            &u32_bytes(off),
-            &u32_bytes(kernel),
-        ],
-        Grid::Threads { grid: (channels, 1, 1), threadgroup: (256.min(channels), 1, 1) },
+        &bindings,
+        &params,
+        Grid::Threads {
+            grid: (channels, m, 1),
+            threadgroup: (256.min(channels), 1, 1),
+        },
+    )?;
+    // The conv reads the old window.
+    pass.memory_barrier()?;
+    let advance = ctx.pipeline("mamba2_conv_window", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &advance,
+        &bindings,
+        &params,
+        Grid::Threads {
+            grid: (channels, 1, 1),
+            threadgroup: (256.min(channels), 1, 1),
+        },
     )
 }
 
@@ -140,7 +185,17 @@ pub fn scan(
         "mamba2 scan state"
     );
     ensure!(y.dtype() == DType::F32 && y.numel() >= m * dims.inner(), "mamba2 scan y");
-    let pipeline = ctx.pipeline("mamba2_scan", SOURCE, MslVersion::V3_1)?;
+    // Thirty-two rows of one head a workgroup share their dt, B and C, which
+    // the staged kernel loads once a block of tokens (`LILY_MAMBA2_STAGED=0`:
+    // the unstaged one, A/B).
+    static STAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let staged = head_dim.is_multiple_of(32)
+        && n <= 128
+        && *STAGED.get_or_init(|| {
+            crate::kernels::linear::env_flag_default_on("LILY_MAMBA2_STAGED")
+        });
+    let name = if staged { "mamba2_scan_staged" } else { "mamba2_scan" };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -162,7 +217,17 @@ pub fn scan(
             &u32_bytes(stride),
             &u32_bytes(dt_off),
         ],
-        Grid::Threadgroups { groups: (dims.inner().div_ceil(8), 1, 1), threadgroup: (256, 1, 1) },
+        if staged {
+            Grid::Threadgroups {
+                groups: (dims.inner() / 32, 1, 1),
+                threadgroup: (128, 1, 1),
+            }
+        } else {
+            Grid::Threadgroups {
+                groups: (dims.inner().div_ceil(8), 1, 1),
+                threadgroup: (256, 1, 1),
+            }
+        },
     )
 }
 

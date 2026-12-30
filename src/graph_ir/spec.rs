@@ -132,6 +132,12 @@ pub struct EmbeddingsSpec {
     /// lookup (and optional `embed_scale`), used by Muse Glimmer (`1e-5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_norm_eps: Option<f32>,
+    /// Round the final logits to bfloat16 (round to nearest even) before
+    /// sampling, so a greedy draw takes the lowest id among logits equal in
+    /// bfloat16: NeMo-Speech.cpp's `greedy_pick` for Nemotron Transcribe,
+    /// whose transcripts follow the BF16 reference model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logits_bf16: bool,
 }
 
 /// One typed compute operation inside a layer template.
@@ -824,6 +830,7 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         skip_prefixes: vec![],
         stream_topology: StreamTopology::SingleStream,
@@ -991,6 +998,7 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         skip_prefixes: vec!["vision_tower.".into(), "mtp.".into()],
         stream_topology: StreamTopology::SingleStream,
