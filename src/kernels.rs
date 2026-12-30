@@ -35,6 +35,7 @@ pub mod mlx_f32;
 pub mod moe;
 pub(crate) mod moe_dispatch;
 pub mod norm;
+pub mod pee;
 pub mod ple;
 pub(crate) mod projection;
 pub mod qsa;

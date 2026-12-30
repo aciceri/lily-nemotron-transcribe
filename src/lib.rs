@@ -140,7 +140,7 @@ pub mod mistral5;
 pub mod mistral_embed;
 pub mod moe_ffn;
 pub mod nemotron_h;
-pub mod moe_ffn;
+pub mod nemotron_transcribe;
 pub mod npy;
 /// Thread CPU and I/O priority lowering via `setpriority` and `ioprio_set`.
 pub mod priority;
