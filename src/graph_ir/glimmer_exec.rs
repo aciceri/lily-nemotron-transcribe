@@ -94,6 +94,12 @@ const DEFAULT_LOGIT_SOFTCAP: f32 = 20.0;
 
 const CANONICAL_PARTIAL_ROW: usize =
     CANONICAL_NQ * ATTN_SPLIT_MAX_CHUNKS * (CANONICAL_HD + 2);
+
+/// Rows of split scratch to hold. A decode or verify pass has at most [`VERIFY`].
+const fn partial_rows(prompt_uses_partial: bool) -> usize {
+    if prompt_uses_partial { PREFILL_CHUNK } else { VERIFY }
+}
+
 const CANONICAL_DRAFT_WIDTH: usize = 1024;
 const CANONICAL_DRAFT_LAYERS: usize = 5;
 const CANONICAL_TARGET: DFlash2TargetInfo = DFlash2TargetInfo {
@@ -503,8 +509,7 @@ impl GlimmerGraphScratch {
             .map_or(1, |d| d.config.dequant_scratch_elems(PREFILL_CHUNK));
         let logits_buf = f(VERIFY * exec.vocab_size)?;
         let partial_len = if exec.canonical {
-            let partial_rows = if ctx.matrix_units() { VERIFY } else { PREFILL_CHUNK };
-            partial_rows * CANONICAL_PARTIAL_ROW
+            partial_rows(attn::prompt_uses_partial(ctx)) * CANONICAL_PARTIAL_ROW
         } else {
             1
         };
@@ -4057,3 +4062,7 @@ impl GlimmerGraphExec {
         Ok(Some(results))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/graph_ir/glimmer_exec.rs"]
+mod tests;
