@@ -4128,9 +4128,12 @@ impl Qwen4ExpGraphExec {
             .saturating_add(df_ring_total(exec)?))
         };
         self.prefill_upfront = true;
+        // A fitted load serves one session at a time. Say so before measuring,
+        // so that the scratch measured is the scratch the engine allocates.
+        self.acquire_reserve = Some(0);
         let measure = |exec: &Self, capacity: usize| -> Result<u64> {
             let before = ctx.current_allocated();
-            let s = exec.new_scratch(ctx, capacity)?;
+            let s = exec.new_batch_scratch(ctx, capacity)?;
             let scratch = ctx.current_allocated().saturating_sub(before);
             drop(s);
             let ane = exec.ane_non_vulkan_bytes();
