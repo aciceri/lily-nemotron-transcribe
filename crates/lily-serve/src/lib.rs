@@ -971,11 +971,10 @@ impl EngineQueue {
 /// or decoded token.
 fn relay(
     stream: TcpStream,
-    http11: bool,
     rx: Receiver<Out>,
     cancelled: Arc<AtomicBool>,
 ) {
-    let watched = http::Watched::new(stream, http11, cancelled.clone());
+    let watched = http::Watched::new(stream, cancelled.clone());
     let (status, content_type) = match rx.recv() {
         Ok(Out::Start { status, content_type }) => (status, content_type),
         // The engine ended the request without a response: the client is
@@ -4004,7 +4003,7 @@ fn handle(front: &Front, stream: TcpStream) {
                 return;
             }
             match front.jobs.try_send(Cmd::Job(Box::new(job))) {
-                Ok(()) => relay(stream, request.http11, rx, cancelled),
+                Ok(()) => relay(stream, rx, cancelled),
                 Err(TrySendError::Full(_)) => {
                     queue.left();
                     refuse(
