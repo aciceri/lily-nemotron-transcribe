@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::api::{self, Kind, Prepared};
 use super::batch::BatchStats;
 use super::dashboard::{self, Board};
+use super::disk::DiskStore;
 use super::pin::InFlight;
 use super::session::{
     CachedImage, DecodeCheckpoints, Evictions, Session, SessionStore,
@@ -820,6 +821,12 @@ impl<M: LanguageModel> Engine<M> {
                     Ok(Some(_)) => {
                         durable = Some((b, write_started.elapsed().as_secs_f64()))
                     }
+                    // The budget logs what it refuses, but not every time.
+                    Ok(None)
+                        if self
+                            .sessions
+                            .disk()
+                            .is_some_and(DiskStore::over_daily_writes) => {}
                     Ok(None) => eprintln!(
                         "session cache: the disk tier did not keep the durable prefix at {b}"
                     ),

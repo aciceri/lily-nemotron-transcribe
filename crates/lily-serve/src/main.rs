@@ -122,6 +122,14 @@ struct Cli {
     #[arg(long, default_value = "100G")]
     disk_cache_bytes: String,
 
+    /// Most gigabytes the disk tier may write in any 24 hours, e.g. `50`
+    /// (or with a unit, `500M`), to limit the wear of the SSD; `0` sets no
+    /// limit. Once they are used up, sessions stay in memory only, and one
+    /// evicted from there is dropped and prefilled again when it returns.
+    /// The count covers the whole --disk-cache-dir and survives a restart.
+    #[arg(long, value_name = "GB", default_value = "0")]
+    disk_cache_daily_writes: String,
+
     /// How long an evicted session may sit unused on disk before it is
     /// deleted, e.g. `3d`, `12h`, `90m`; `0` keeps entries until the budget
     /// evicts them.
@@ -497,6 +505,17 @@ fn parse_bytes(text: &str) -> Result<usize> {
     Ok((value * scale) as usize)
 }
 
+/// [`parse_bytes`] with a bare number in gigabytes.
+fn parse_gigabytes(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let bytes = if text.ends_with(|c: char| c.is_ascii_digit()) {
+        parse_bytes(&format!("{text}G"))
+    } else {
+        parse_bytes(text)
+    };
+    Ok(bytes? as u64)
+}
+
 /// The disk tier's default directory: `$XDG_CACHE_HOME/lily/sessions`, or
 /// `.cache/lily/sessions` under the account's home (`lily::instance::home_dir`,
 /// so without `HOME` it never falls back to the working directory) when
@@ -668,6 +687,7 @@ fn run() -> Result<()> {
             None => default_disk_cache_dir()?,
         }),
         disk_cache_bytes: parse_bytes(&cli.disk_cache_bytes)? as u64,
+        disk_cache_daily_writes: parse_gigabytes(&cli.disk_cache_daily_writes)?,
         disk_cache_ttl_secs: parse_duration_secs(&cli.disk_cache_ttl)?,
         durable_min_tokens: cli.durable_min_tokens,
         decode_checkpoint_tokens: cli.decode_checkpoint_tokens,
@@ -825,6 +845,27 @@ mod tests {
             nvfp4.cached_states,
             Some(lily::kernels::state_codec::CachedStates::Exact)
         );
+    }
+
+    #[test]
+    fn daily_writes_are_gigabytes_and_off_by_default() {
+        let daily = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["lily", "--model", "m"].iter().chain(args))
+                .expect("parse");
+            parse_gigabytes(&cli.disk_cache_daily_writes)
+        };
+        assert_eq!(daily(&[]).expect("default"), 0);
+        for (text, bytes) in [
+            ("0", 0),
+            ("50", 53_687_091_200),
+            ("0.5", 536_870_912),
+            ("50G", 53_687_091_200),
+            ("500M", 524_288_000),
+        ] {
+            let given = daily(&["--disk-cache-daily-writes", text]);
+            assert_eq!(given.expect(text), bytes, "{text}");
+        }
+        assert!(daily(&["--disk-cache-daily-writes", "lots"]).is_err());
     }
 
     /// `--reasoning-effort` takes the template's names and the request

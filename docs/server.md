@@ -412,6 +412,15 @@ disables reuse with DSpark, and GLM with DFlash2. The server keeps
 incompatible layouts separate by checkpoint, drafter and execution
 settings.
 
+`--disk-cache-daily-writes 50` lets the disk tier write at most 50 GB in any
+24 hours, to limit the wear of a soldered SSD (default `0`: no limit). The
+count covers all formats under `--disk-cache-dir` and survives a restart
+(`write-ledger.json` there). It goes by the hour, so a write counts for 24 to
+25 hours. Once the budget is used up, nothing fails: a session or durable
+prefix that does not fit is not written, sessions stay in memory, and one
+evicted from there is dropped, so its next prompt is prefilled again. What is
+on disk already can still be read. The log says so at most once an hour.
+
 The following KV sizes and defaults apply to Qwen3.8-Flash-Next.
 
 | | default | otherwise |
