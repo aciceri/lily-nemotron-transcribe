@@ -2669,7 +2669,10 @@ fn attn_qkv_qsa_prep_q8_matches_unfused() {
     )
     .unwrap();
 
-    for (m, pos) in [(1usize, 5usize), (4, 17)] {
+    // The fused arm's raw keys go to a ring of 16 rows, which the second chunk
+    // wraps.
+    let ring = 16usize;
+    for (m, pos) in [(1usize, 5usize), (4, 14)] {
         let qg = Tensor::from_f32_as_bf16(
             &ctx,
             &(0..m * nq * 2 * d)
@@ -2711,7 +2714,7 @@ fn attn_qkv_qsa_prep_q8_matches_unfused() {
         let kc_fus = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
         let vc_fus = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
         let iq_fus = Tensor::zeros(&ctx, &[m, n_idx, idx_d], DType::BF16).unwrap();
-        let ik_fus = Tensor::zeros(&ctx, &[max_seq, idx_d], DType::BF16).unwrap();
+        let ik_fus = Tensor::zeros(&ctx, &[ring, idx_d], DType::BF16).unwrap();
 
         let pass = ctx.begin().unwrap();
         q_norm_rope_split_rows(
@@ -2785,7 +2788,12 @@ fn attn_qkv_qsa_prep_q8_matches_unfused() {
             "m={m} v scales"
         );
         assert_eq!(iq_ref.contents(), iq_fus.contents(), "m={m} idx_q");
-        assert_eq!(ik_ref.contents(), ik_fus.contents(), "m={m} idx_keys");
+        let row = |keys: &Tensor, r: usize| {
+            keys.contents()[r * 2 * idx_d..(r + 1) * 2 * idx_d].to_vec()
+        };
+        for p in pos..pos + m {
+            assert_eq!(row(&ik_ref, p), row(&ik_fus, p % ring), "m={m} idx_keys {p}");
+        }
     }
 }
 
