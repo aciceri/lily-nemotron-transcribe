@@ -149,7 +149,17 @@ impl LoadedGraph {
                     | GraphOp::GqaAttention { log_tau: true, .. }
                     | GraphOp::MoeBlock { situ: true, .. }
                     | GraphOp::MoeBlock { concurrent_shortcut: true, .. }
-                    | GraphOp::MoeBlock { routed_scaling_factor: Some(_), .. } => {
+                    | GraphOp::MoeBlock {
+                        routed_scaling_factor: Some(_),
+                        sigmoid_router: false,
+                        ..
+                    }
+                    | GraphOp::MoeBlock {
+                        relu2: true, sigmoid_router: false, ..
+                    }
+                    | GraphOp::MoeBlock {
+                        relu2: false, sigmoid_router: true, ..
+                    } => {
                         bail!(
                             "template {tpl_name:?}: specialized op flag requires a \
                          specialized GraphIR executor and is not yet supported by the \
@@ -752,6 +762,12 @@ impl LoadedGraph {
                         output: output.clone(),
                         factor: *factor,
                     },
+                    GraphOp::Mamba2Block { .. }
+                    | GraphOp::MoeBlock { relu2: true, .. } => {
+                        bail!(
+                            "layer {layer_idx}: Mamba-2 and ReLU² MoE layers load from GGUF only"
+                        )
+                    }
                     GraphOp::MoeBlock {
                         input,
                         output,
@@ -901,6 +917,9 @@ impl LoadedGraph {
                             shared_up,
                             shared_down,
                             shared_expert_gate,
+                            relu2: false,
+                            router_bias: None,
+                            routed_scale: 1.0,
                         };
                         has_moe = true;
                         moe_scratch_cfg.record(&loaded_moe, h);
@@ -1480,6 +1499,9 @@ impl LoadedGraph {
                 shared_up: Some(shared_up),
                 shared_down: Some(shared_down),
                 shared_expert_gate: Some(shared_expert_gate),
+                relu2: false,
+                router_bias: None,
+                routed_scale: 1.0,
             };
             self.moe_scratch_cfg
                 .get_or_insert_with(MoeScratchCfg::default)
@@ -2116,6 +2138,10 @@ impl LoadedGraph {
                         shared_up_weight,
                         shared_down_weight,
                         shared_expert_gate,
+                        relu2,
+                        sigmoid_router,
+                        router_bias,
+                        routed_scaling_factor,
                         ..
                     } => {
                         let router = LinearWeights::Gguf(GgufLinear {
@@ -2128,15 +2154,6 @@ impl LoadedGraph {
                             )?],
                         });
                         max_out_features = max_out_features.max(*num_experts);
-                        let expert_gate = LinearWeights::Gguf(GgufLinear {
-                            parts: vec![load_gguf_qweight(
-                                gguf,
-                                &mapped,
-                                &expand_layer_template(gate_weight, layer_idx),
-                                num_experts * intermediate_size,
-                                h,
-                            )?],
-                        });
                         let expert_up = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
                                 gguf,
@@ -2146,6 +2163,31 @@ impl LoadedGraph {
                                 h,
                             )?],
                         });
+                        let expert_gate = if *relu2 {
+                            ensure!(
+                                gate_weight.is_empty() && shared_gate_weight.is_none(),
+                                "layer {layer_idx}: ReLU² experts take no gate"
+                            );
+                            // The GPU path never reads the gate of ReLU² experts.
+                            match &expert_up {
+                                LinearWeights::Gguf(g) => {
+                                    LinearWeights::Gguf(g.clone())
+                                }
+                                LinearWeights::Affine(_) => {
+                                    bail!("GGUF experts loaded as affine weights")
+                                }
+                            }
+                        } else {
+                            LinearWeights::Gguf(GgufLinear {
+                                parts: vec![load_gguf_qweight(
+                                    gguf,
+                                    &mapped,
+                                    &expand_layer_template(gate_weight, layer_idx),
+                                    num_experts * intermediate_size,
+                                    h,
+                                )?],
+                            })
+                        };
                         let expert_down = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
                                 gguf,
@@ -2198,7 +2240,52 @@ impl LoadedGraph {
                                     })),
                                 )
                             }
+                            (None, Some(su), Some(sd)) if *relu2 => {
+                                let su_f = expand_layer_template(su, layer_idx);
+                                let su_r = resolve_gguf_name(gguf, &su_f);
+                                let s_inter = gguf
+                                    .tensor(&su_r)
+                                    .map_or(*intermediate_size, |t| t.rows());
+                                max_linear_k = max_linear_k.max(s_inter);
+                                max_out_features = max_out_features.max(s_inter).max(h);
+                                max_dequant_elems =
+                                    max_dequant_elems.max(s_inter * h).max(h * s_inter);
+                                (
+                                    None,
+                                    Some(LinearWeights::Gguf(GgufLinear {
+                                        parts: vec![load_gguf_qweight(
+                                            gguf, &mapped, &su_f, s_inter, h,
+                                        )?],
+                                    })),
+                                    Some(LinearWeights::Gguf(GgufLinear {
+                                        parts: vec![load_gguf_qweight(
+                                            gguf,
+                                            &mapped,
+                                            &expand_layer_template(sd, layer_idx),
+                                            h,
+                                            s_inter,
+                                        )?],
+                                    })),
+                                )
+                            }
                             _ => (None, None, None),
+                        };
+                        let router_bias = if *sigmoid_router {
+                            let b = match router_bias.as_deref() {
+                                Some(b) => load_gguf_f32_vec(
+                                    gguf,
+                                    &expand_layer_template(b, layer_idx),
+                                )?,
+                                None => vec![0.0; *num_experts],
+                            };
+                            ensure!(
+                                b.len() == *num_experts,
+                                "layer {layer_idx}: router bias of {} for {num_experts} experts",
+                                b.len()
+                            );
+                            Some(Tensor::from_f32(ctx, &b, &[*num_experts])?)
+                        } else {
+                            None
                         };
                         let shared_expert_gate = match shared_expert_gate {
                             Some(seg) => {
@@ -2228,6 +2315,9 @@ impl LoadedGraph {
                             shared_up,
                             shared_down,
                             shared_expert_gate,
+                            relu2: *relu2,
+                            router_bias,
+                            routed_scale: routed_scaling_factor.unwrap_or(1.0),
                         };
                         has_moe = true;
                         moe_scratch_cfg.record(&loaded_moe, h);
@@ -2235,6 +2325,111 @@ impl LoadedGraph {
                             input: input.clone(),
                             output: output.clone(),
                             moe: Box::new(loaded_moe),
+                        }
+                    }
+                    GraphOp::Mamba2Block {
+                        input,
+                        output,
+                        in_weight,
+                        conv_weight,
+                        conv_bias,
+                        ssm_a,
+                        ssm_d,
+                        dt_bias,
+                        norm_weight,
+                        out_weight,
+                        heads,
+                        head_dim,
+                        groups,
+                        state_size,
+                        conv_kernel,
+                        eps,
+                    } => {
+                        let dims = crate::kernels::mamba2::ScanDims {
+                            heads: *heads,
+                            head_dim: *head_dim,
+                            groups: *groups,
+                            state: *state_size,
+                        };
+                        ensure!(
+                            dims.supported()
+                                && (2..=crate::kernels::mamba2::MAX_CONV_KERNEL)
+                                    .contains(conv_kernel)
+                                && dims.inner().is_multiple_of(dims.state),
+                            "layer {layer_idx}: unsupported Mamba-2 geometry {dims:?}, \
+                             conv {conv_kernel}"
+                        );
+                        let inner = dims.inner();
+                        let conv_dim = dims.conv_dim();
+                        let proj_dim = inner + conv_dim + *heads;
+                        let in_proj = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                gguf,
+                                &mapped,
+                                &expand_layer_template(in_weight, layer_idx),
+                                proj_dim,
+                                h,
+                            )?],
+                        });
+                        let out_proj = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                gguf,
+                                &mapped,
+                                &expand_layer_template(out_weight, layer_idx),
+                                h,
+                                inner,
+                            )?],
+                        });
+                        max_linear_k = max_linear_k.max(inner);
+                        max_out_features = max_out_features.max(proj_dim).max(h);
+                        max_dequant_elems =
+                            max_dequant_elems.max(proj_dim * h).max(h * inner);
+                        let f32_tensor = |tpl: &str,
+                                          len: usize,
+                                          what: &str|
+                         -> Result<Tensor> {
+                            let v = load_gguf_f32_vec(
+                                gguf,
+                                &expand_layer_template(tpl, layer_idx),
+                            )?;
+                            ensure!(
+                                v.len() == len,
+                                "layer {layer_idx}: Mamba-2 {what} has {} values, expected {len}",
+                                v.len()
+                            );
+                            Tensor::from_f32(ctx, &v, &[len])
+                        };
+                        let mamba = LoadedMamba {
+                            in_proj,
+                            out_proj,
+                            conv_w: f32_tensor(
+                                conv_weight,
+                                conv_dim * conv_kernel,
+                                "conv",
+                            )?,
+                            conv_b: f32_tensor(conv_bias, conv_dim, "conv bias")?,
+                            a: f32_tensor(ssm_a, *heads, "A")?,
+                            d: f32_tensor(ssm_d, *heads, "D")?,
+                            dt_bias: f32_tensor(dt_bias, *heads, "dt bias")?,
+                            norm_w: f32_tensor(norm_weight, inner, "norm")?,
+                            dims,
+                            conv_kernel: *conv_kernel,
+                            eps: *eps,
+                        };
+                        // The state `[heads, head_dim, state]` rides in a GDN
+                        // slot of `[inner / state, state, state]` (equal size).
+                        let gdn_index = gdn_shapes.len();
+                        gdn_shapes.push((
+                            conv_dim,
+                            *conv_kernel,
+                            inner / dims.state,
+                            dims.state,
+                        ));
+                        LoadedOp::Mamba2Block {
+                            gdn_index,
+                            input: input.clone(),
+                            output: output.clone(),
+                            mamba: Box::new(mamba),
                         }
                     }
                     GraphOp::HyperConnect { .. }
@@ -2744,6 +2939,10 @@ impl LoadedGraph {
                         let experts_ok = moe_experts_use_gpu(ctx, moe, moe_cfg, m, h);
                         linear_ok(&moe.router, DType::F32) && shared_ok && experts_ok
                     }
+                    LoadedOp::Mamba2Block { mamba, .. } => {
+                        linear_ok(&mamba.in_proj, DType::BF16)
+                            && linear_ok(&mamba.out_proj, DType::BF16)
+                    }
                     LoadedOp::RmsNorm { .. }
                     | LoadedOp::Rope { .. }
                     | LoadedOp::QkNorm { .. }
@@ -2881,6 +3080,20 @@ impl LoadedGraph {
                         push_tensor(&mut seen, &mut out, q_weight);
                         push_tensor(&mut seen, &mut out, k_weight);
                     }
+                    LoadedOp::Mamba2Block { mamba, .. } => {
+                        push_linear(&mut seen, &mut out, &mamba.in_proj);
+                        push_linear(&mut seen, &mut out, &mamba.out_proj);
+                        for t in [
+                            &mamba.conv_w,
+                            &mamba.conv_b,
+                            &mamba.a,
+                            &mamba.d,
+                            &mamba.dt_bias,
+                            &mamba.norm_w,
+                        ] {
+                            push_tensor(&mut seen, &mut out, t);
+                        }
+                    }
                     LoadedOp::GdnBlock { gdn, .. } => {
                         push_linear(&mut seen, &mut out, &gdn.qkv);
                         push_linear(&mut seen, &mut out, &gdn.gate);
@@ -2900,6 +3113,9 @@ impl LoadedGraph {
                         push_linear(&mut seen, &mut out, &moe.expert_gate);
                         push_linear(&mut seen, &mut out, &moe.expert_up);
                         push_linear(&mut seen, &mut out, &moe.expert_down);
+                        if let Some(b) = &moe.router_bias {
+                            push_tensor(&mut seen, &mut out, b);
+                        }
                         if let Some(w) = &moe.shared_gate {
                             push_linear(&mut seen, &mut out, w);
                         }

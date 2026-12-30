@@ -1104,3 +1104,84 @@ pub fn lora_add_ref(
     }
     out
 }
+
+/// Mamba-2 (Nemotron-H) mixer core for `m` tokens of one session, the order
+/// `crate::kernels::mamba2` computes it in: conv over the xBC columns of
+/// `proj` (`[m, stride]`, xBC at column `inner`, dt at `inner + conv_dim`)
+/// advancing `win` (`[conv_dim, k - 1]`), the selective scan advancing
+/// `state` (`[heads, head_dim, n]`) and the gated group RMSNorm. Returns
+/// `(xbc [m, conv_dim], y [m, inner], out [m, inner])`, `out` unrounded.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba2(
+    proj: &[f32],
+    stride: usize,
+    conv_w: &[f32],
+    conv_b: &[f32],
+    win: &mut [f32],
+    a: &[f32],
+    d: &[f32],
+    dt_bias: &[f32],
+    norm_w: &[f32],
+    state: &mut [f32],
+    m: usize,
+    (heads, head_dim, groups, n, k): (usize, usize, usize, usize, usize),
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let inner = heads * head_dim;
+    let conv_dim = inner + 2 * groups * n;
+    let taps = k - 1;
+    let mut xbc = vec![0.0f32; m * conv_dim];
+    for c in 0..conv_dim {
+        for t in 0..m {
+            let x = proj[t * stride + inner + c];
+            let mut acc = conv_b[c];
+            for j in 0..taps {
+                acc += win[c * taps + j] * conv_w[c * k + j];
+            }
+            acc += x * conv_w[c * k + taps];
+            win.copy_within(c * taps + 1..(c + 1) * taps, c * taps);
+            win[(c + 1) * taps - 1] = x;
+            xbc[t * conv_dim + c] = silu(acc);
+        }
+    }
+    let mut y = vec![0.0f32; m * inner];
+    let hpg = heads / groups;
+    for t in 0..m {
+        let row = &xbc[t * conv_dim..(t + 1) * conv_dim];
+        for h in 0..heads {
+            let g = h / hpg;
+            let dr = proj[t * stride + inner + conv_dim + h] + dt_bias[h];
+            let dt = if dr > 20.0 { dr } else { (1.0 + dr.exp()).ln() };
+            let da = (dt * a[h]).exp();
+            for p in 0..head_dim {
+                let x = row[h * head_dim + p];
+                let s = &mut state[(h * head_dim + p) * n..(h * head_dim + p + 1) * n];
+                let mut acc = 0.0f32;
+                for (i, sv) in s.iter_mut().enumerate() {
+                    *sv = *sv * da + dt * x * row[inner + g * n + i];
+                    acc += *sv * row[inner + groups * n + g * n + i];
+                }
+                y[t * inner + h * head_dim + p] = acc + d[h] * x;
+            }
+        }
+    }
+    let gs = inner / groups;
+    let mut out = vec![0.0f32; m * inner];
+    for t in 0..m {
+        for g in 0..groups {
+            let v: Vec<f32> = (0..gs)
+                .map(|i| {
+                    let c = g * gs + i;
+                    y[t * inner + c] * silu(proj[t * stride + c])
+                })
+                .collect();
+            let ms = v.iter().map(|x| x * x).sum::<f32>() / gs as f32;
+            let r = 1.0 / (ms + eps).sqrt();
+            for (i, &value) in v.iter().enumerate() {
+                let c = g * gs + i;
+                out[t * inner + c] = norm_w[c] * value * r;
+            }
+        }
+    }
+    (xbc, y, out)
+}

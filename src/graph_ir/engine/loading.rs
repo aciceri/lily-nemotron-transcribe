@@ -129,6 +129,12 @@ impl GraphModel {
                 let cfg = crate::inkling2::config::Config::from_gguf(g)?;
                 presets::inkling2_spec_from_config(&cfg)
             }
+            crate::nemotron_h::ARCH => {
+                let cfg = crate::nemotron_h::Config::from_gguf(g)?;
+                let mut spec = presets::nemotron_h_spec_from_config(&cfg);
+                spec.dims.eos_token_ids = crate::nemotron_h::stop_ids(g)?;
+                spec
+            }
             _ => return Ok(None),
         };
         Ok(Some(spec))
@@ -725,7 +731,29 @@ pub(super) fn served_id(path: &Path) -> &'static str {
         Some(
             crate::inkling2::config::ARCH_LOOP | crate::inkling2::config::ARCH_PLAIN,
         ) => "inkling-2-mini",
+        Some(crate::nemotron_h::ARCH) => {
+            nemotron_served_id(g.str("general.name").unwrap_or(""))
+        }
         _ => super::ARCH,
+    }
+}
+
+/// The served id of a Nemotron-H GGUF: its `general.name` in lowercase with
+/// runs of other characters as one `-` (`nvidia-nemotron-3.5-lightning-30b-a3b`).
+fn nemotron_served_id(name: &str) -> &'static str {
+    let mut id = String::new();
+    for c in name.to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || c == '.' {
+            id.push(c);
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let id = id.trim_end_matches('-');
+    if id.is_empty() {
+        "nemotron-h"
+    } else {
+        Box::leak(id.to_string().into_boxed_str())
     }
 }
 
@@ -746,6 +774,7 @@ pub(super) fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
         crate::inkling2::config::ARCH_LOOP | crate::inkling2::config::ARCH_PLAIN => {
             crate::inkling2::tokenizer::stop_ids(g).map(Some)
         }
+        crate::nemotron_h::ARCH => crate::nemotron_h::stop_ids(g).map(Some),
         _ => Ok(None),
     }
 }

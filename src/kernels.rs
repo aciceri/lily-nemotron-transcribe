@@ -28,6 +28,7 @@ pub mod inkling2;
 pub mod kv_nvfp4h;
 pub(crate) mod linear;
 pub mod loop_sidecar;
+pub mod mamba2;
 pub mod mistral_embed;
 pub mod mlx_ext;
 pub mod mlx_f32;

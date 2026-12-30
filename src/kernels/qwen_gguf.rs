@@ -2284,6 +2284,67 @@ pub fn moe_gate_up_slotted(
     }
 }
 
+/// Whether [`moe_up_relu2`] has a kernel for experts of `ty`.
+pub fn moe_up_relu2_supports(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq4Nl
+            | GgmlType::Bf16
+    )
+}
+
+/// Routed experts without a gate (Nemotron-H): `act[i * used + s] =
+/// bf16(relu(up_e x_i)^2)` for expert `e = sel[i * used + s]`, each up row
+/// rounded to bfloat16 before the activation (as [`moe_gate_up`] rounds its
+/// gate and up). Combine with [`moe_down`].
+#[allow(clippy::too_many_arguments)]
+pub fn moe_up_relu2(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    up: &QWeight,
+    ff: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    act: &Tensor,
+    m: usize,
+    used: usize,
+) -> Result<()> {
+    ensure!(ff > 0 && up.rows.is_multiple_of(ff), "expert rows {} of {ff}", up.rows);
+    ensure!(up.cols.is_multiple_of(32), "expert rows of {}", up.cols);
+    ensure!(x.dtype() == DType::BF16 && x.numel() >= m * up.cols, "expert input");
+    ensure!(sel.dtype() == DType::U32 && sel.numel() >= m * used, "selection");
+    ensure!(
+        act.dtype() == DType::BF16 && act.numel() >= m * used * ff,
+        "expert activations"
+    );
+    let name = match up.ty {
+        GgmlType::Q8_0 => "qg_moe_up_relu2_q8_0",
+        GgmlType::Q4K => "qg_moe_up_relu2_q4_k",
+        GgmlType::Q5K => "qg_moe_up_relu2_q5_k",
+        GgmlType::Q6K => "qg_moe_up_relu2_q6_k",
+        GgmlType::Iq4Nl => "qg_moe_up_relu2_iq4_nl",
+        GgmlType::Bf16 => "qg_moe_up_relu2_bf16",
+        other => anyhow::bail!("no ungated expert up over {other:?}"),
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[up.t.binding(), x.binding(), sel.binding(), act.binding()],
+        &[
+            &u32_bytes(up.cols),
+            &u32_bytes(ff),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(up.rows / ff),
+        ],
+        Grid::Threadgroups { groups: (ff.div_ceil(8), m * used, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
 /// `LILY_QG_MOE=old`: the one-row-a-subgroup expert kernels (A/B).
 fn old_moe() -> bool {
     qg_old_moe()

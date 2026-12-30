@@ -162,6 +162,11 @@ impl LoadedGraph {
     fn all_gdn_tiled_for_replay(&self) -> bool {
         for layer in &self.layers {
             for op in &layer.ops {
+                // Mamba-2 layers have no replay path: a rejected draft
+                // could not rewind their state.
+                if matches!(op, LoadedOp::Mamba2Block { .. }) {
+                    return false;
+                }
                 if let LoadedOp::GdnBlock { gdn, .. } = op
                     && (!gdn.tiled_key_heads
                         || gdn.head_dim != qwen36::GDN_DIM

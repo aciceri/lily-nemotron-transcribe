@@ -31,6 +31,7 @@ use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights}
 mod experts;
 mod forward;
 mod load;
+mod mamba;
 mod mtp;
 mod projection;
 mod recurrent;
@@ -320,6 +321,40 @@ struct LoadedMoe {
     shared_up: Option<LinearWeights>,
     shared_down: Option<LinearWeights>,
     shared_expert_gate: Option<LinearWeights>,
+    /// Ungated ReLU² routed and shared experts (Nemotron-H); `expert_gate`
+    /// then aliases `expert_up` and `shared_gate` is `None`.
+    relu2: bool,
+    /// Sigmoid routing with this F32 `[num_experts]` selection bias
+    /// (`None`: softmax routing).
+    router_bias: Option<Tensor>,
+    /// Multiplier of the routed experts' weights (sigmoid routing only).
+    routed_scale: f32,
+}
+
+/// A loaded Mamba-2 mixer ([`crate::graph_ir::spec::GraphOp::Mamba2Block`]).
+struct LoadedMamba {
+    /// `[z | xBC | dt]` input projection and the output projection.
+    in_proj: LinearWeights,
+    out_proj: LinearWeights,
+    /// F32 `[conv_dim, conv_kernel]` conv taps (oldest first) and `[conv_dim]` bias.
+    conv_w: Tensor,
+    conv_b: Tensor,
+    /// F32 `[heads]`: `-exp(A_log)`, the skip `D` and the dt bias.
+    a: Tensor,
+    d: Tensor,
+    dt_bias: Tensor,
+    /// F32 `[heads * head_dim]` gated group RMSNorm weights.
+    norm_w: Tensor,
+    dims: crate::kernels::mamba2::ScanDims,
+    conv_kernel: usize,
+    eps: f32,
+}
+
+impl LoadedMamba {
+    /// The input projection's width: z, xBC and dt.
+    fn proj_dim(&self) -> usize {
+        self.dims.inner() + self.dims.conv_dim() + self.dims.heads
+    }
 }
 
 enum LoadedOp {
@@ -423,6 +458,14 @@ enum LoadedOp {
         input: String,
         output: String,
         moe: Box<LoadedMoe>,
+    },
+    /// Mamba-2 mixer; its recurrent state and conv window ride in the GDN
+    /// slot `gdn_index` (`gdn_shapes` holds an equal-sized GDN geometry).
+    Mamba2Block {
+        gdn_index: usize,
+        input: String,
+        output: String,
+        mamba: Box<LoadedMamba>,
     },
 }
 
@@ -660,7 +703,8 @@ fn collect_act_slots_inner(
                     }
                 }
                 LoadedOp::GdnBlock { output, .. }
-                | LoadedOp::MoeBlock { output, .. } => {
+                | LoadedOp::MoeBlock { output, .. }
+                | LoadedOp::Mamba2Block { output, .. } => {
                     record(&mut widths, &mut slots, output, h);
                 }
             }
@@ -720,7 +764,7 @@ impl MoeScratchCfg {
         self.max_experts = self.max_experts.max(moe.num_experts);
         self.max_topk = self.max_topk.max(moe.top_k);
         self.max_inter = self.max_inter.max(moe.intermediate_size);
-        if let Some(sg) = &moe.shared_gate {
+        if let Some(sg) = moe.shared_gate.as_ref().or(moe.shared_up.as_ref()) {
             self.max_shared_inter = self.max_shared_inter.max(sg.out_features());
         }
         if let (LinearWeights::Gguf(g), LinearWeights::Gguf(u), LinearWeights::Gguf(d)) =
@@ -729,6 +773,7 @@ impl MoeScratchCfg {
             && u.parts.len() == 1
             && d.parts.len() == 1
             && moe.num_experts <= 512
+            && !moe.relu2
         {
             let (gq, dq) = (&g.parts[0], &d.parts[0]);
             if qwen_gguf::moe_grouped_supports(gq.ty, dq.ty)
@@ -957,6 +1002,45 @@ impl MoeScratch {
             .iter()
             .find(|((dc, hi), _)| *dc == down_cols && *hi == hidden)
             .map(|(_, sc)| sc)
+    }
+}
+
+/// Per-pass Mamba-2 buffers sized for the widest layer and `max_m` rows:
+/// the BF16 input projection, the F32 conv output, the F32 scan output and
+/// the BF16 normalized output fed to the output projection.
+struct MambaScratch {
+    proj: Tensor,
+    xbc: Tensor,
+    y: Tensor,
+    yn: Tensor,
+}
+
+impl MambaScratch {
+    /// `None` when no layer is a Mamba-2 mixer.
+    fn for_graph(
+        ctx: &MetalContext,
+        layers: &[LoadedLayer],
+        max_m: usize,
+    ) -> Result<Option<Self>> {
+        let (mut proj, mut conv, mut inner) = (0usize, 0usize, 0usize);
+        for layer in layers {
+            for op in &layer.ops {
+                if let LoadedOp::Mamba2Block { mamba, .. } = op {
+                    proj = proj.max(mamba.proj_dim());
+                    conv = conv.max(mamba.dims.conv_dim());
+                    inner = inner.max(mamba.dims.inner());
+                }
+            }
+        }
+        if proj == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            proj: Tensor::zeros(ctx, &[max_m, proj], DType::BF16)?,
+            xbc: Tensor::zeros(ctx, &[max_m, conv], DType::F32)?,
+            y: Tensor::zeros(ctx, &[max_m, inner], DType::F32)?,
+            yn: Tensor::zeros(ctx, &[max_m, inner], DType::BF16)?,
+        }))
     }
 }
 
@@ -1820,6 +1904,7 @@ pub(crate) struct ExecScratch {
     final_norm_out_batch: Tensor,
     gdn: Option<GdnScratch>,
     moe: Option<MoeScratch>,
+    mamba: Option<MambaScratch>,
     #[cfg(target_os = "linux")]
     ane: Option<AneExecScratch>,
     acts: ActPool,
@@ -1851,6 +1936,7 @@ impl ExecScratch {
             Some(cfg) => Some(MoeScratch::new(ctx, cfg, h, max_m)?),
             None => None,
         };
+        let mamba = MambaScratch::for_graph(ctx, &graph.layers, max_m)?;
         #[cfg(target_os = "linux")]
         let ane = match &graph.ane_ffn {
             Some(a) => {
@@ -1985,6 +2071,7 @@ impl ExecScratch {
             final_norm_out_batch,
             gdn,
             moe,
+            mamba,
             #[cfg(target_os = "linux")]
             ane,
             acts: ActPool::new(ctx, max_m, &graph.act_slots)?,
@@ -2080,6 +2167,30 @@ fn moe_experts_use_gpu(
     m: usize,
     h: usize,
 ) -> bool {
+    if moe.relu2 {
+        // `experts::run_relu2_moe_block`'s kernel conditions.
+        let _ = moe_cfg;
+        return match (&moe.expert_up, &moe.expert_down) {
+            (LinearWeights::Gguf(u), LinearWeights::Gguf(d))
+                if u.parts.len() == 1 && d.parts.len() == 1 =>
+            {
+                let (uq, dq) = (&u.parts[0], &d.parts[0]);
+                let (e, inter) = (moe.num_experts, moe.intermediate_size);
+                qwen_gguf::moe_up_relu2_supports(uq.ty)
+                    && gguf_moe_down_supports(dq.ty)
+                    && uq.rows == e * inter
+                    && dq.rows == e * h
+                    && inter <= dq.cols
+                    && uq.cols == h
+                    && h.is_multiple_of(32)
+                    && inter.is_multiple_of(32)
+                    && e <= crate::kernels::mamba2::MAX_ROUTER_EXPERTS
+                    && moe.top_k <= 32
+                    && m > 0
+            }
+            _ => false,
+        };
+    }
     #[cfg(target_os = "linux")]
     {
         let ext_ok = matches!(

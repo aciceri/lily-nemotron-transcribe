@@ -14414,3 +14414,71 @@ fn qwen_gguf_decode_hillclimb_timing() {
         (q4k_bytes + q8_bytes) / (total_us * 1e3)
     );
 }
+
+/// Nemotron-H's ungated experts: `moe_up_relu2` is the CPU's relu(bf16(up
+/// row · x))² per slot, and `moe_down` sums it with a unit-gated shared
+/// output at hidden 2688 / FF 1856 (neither a multiple of 512).
+#[test]
+fn ungated_relu2_experts_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(2688);
+    let (h, ff, experts) = (2688usize, 1856usize, 4usize);
+    for ty in [GgmlType::Q8_0, GgmlType::Iq4Nl, GgmlType::Bf16] {
+        let raw_u = random_blocks(&mut rng, ty, experts * ff * h);
+        let raw_d = random_blocks(&mut rng, ty, experts * h * ff);
+        let wu = QWeight::from_bytes(&ctx, &raw_u, ty, h, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &raw_d, ty, ff, experts * h).unwrap();
+        let (cu, cd) = (decode(ty, &raw_u), decode(ty, &raw_d));
+        for (m, used) in [(1usize, 3usize), (5, 2)] {
+            let (x, tx) = bf16_input(&ctx, &mut rng, m * h);
+            let sel: Vec<u32> =
+                (0..m * used).map(|_| rng.gen_range(0..experts as u32)).collect();
+            let scores: Vec<f32> = (0..m * used).map(|_| rng.gen_range(0.0..0.5)).collect();
+            let (so, tso) = bf16_input(&ctx, &mut rng, m * h);
+            let tsel =
+                Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[sel.len()], DType::U32)
+                    .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[scores.len()]).unwrap();
+            let open = Tensor::from_f32(&ctx, &vec![20.0f32; m], &[m]).unwrap();
+            let act = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
+            let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_up_relu2(&ctx, p, &wu, ff, &tx, &tsel, &act, m, used).unwrap();
+                p.memory_barrier().unwrap();
+                let shared = Some(SharedAdd { out: &tso, gate: &open });
+                moe_down(&ctx, p, &wd, ff, h, &act, &tsel, &tsc, shared, &out, m, used)
+                    .unwrap();
+            });
+            let gact = act.to_f32().unwrap();
+            let mut eact = vec![0f32; m * used * ff];
+            for slot in 0..m * used {
+                let (i, e) = (slot / used, sel[slot] as usize);
+                for r in 0..ff {
+                    let row = (e * ff + r) * h;
+                    let u = round_bf16(dot(&cu[row..row + h], &x[i * h..(i + 1) * h])).max(0.0);
+                    eact[slot * ff + r] = round_bf16(u * u);
+                }
+            }
+            assert_close(&gact, &eact, 2e-3, 1.6e-2);
+            let gout = out.to_f32().unwrap();
+            for i in 0..m {
+                for r in 0..h {
+                    let mut c = so[i * h + r];
+                    let mut slack = 0f32;
+                    for s in 0..used {
+                        let slot = i * used + s;
+                        let row = (sel[slot] as usize * h + r) * ff;
+                        let v = dot(&cd[row..row + ff], &gact[slot * ff..(slot + 1) * ff]);
+                        c += scores[slot] * round_bf16(v);
+                        slack += scores[slot] * v.abs() / 128.0;
+                    }
+                    let (g, e) = (gout[i * h + r], round_bf16(c));
+                    assert!(
+                        (g - e).abs() <= 2e-3 + 1.6e-2 * e.abs() + slack,
+                        "{ty:?} m {m} out[{i}][{r}]: {g} vs {e}"
+                    );
+                }
+            }
+        }
+    }
+}

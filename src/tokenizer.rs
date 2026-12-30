@@ -378,6 +378,19 @@ impl Tokenizer {
         if crate::qwen36::config::is_arch(g.architecture()?) {
             return Self::from_gguf_qwen36(&g);
         }
+        if g.architecture()? == crate::nemotron_h::ARCH {
+            use crate::nemotron_h as nh;
+            let inner =
+                tokenizers::Tokenizer::from_bytes(nh::tokenizer_json(&g)?.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .context("building the GGUF's tokenizer")?;
+            let mut t =
+                Self::new(inner, &serde_json::Value::Null, nh::chat_template(&g)?)?;
+            t.add_stop_tokens(&nh::stop_ids(&g)?);
+            // The template already drops earlier turns' reasoning itself.
+            t.legacy_nothink_rewrite = false;
+            return Ok(t);
+        }
         if g.architecture()? == crate::embeddinggemma2::config::ARCH {
             return crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::minimal_chat_tokenizer_from_gguf(&g);
         }
