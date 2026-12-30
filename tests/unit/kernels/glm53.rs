@@ -5184,7 +5184,7 @@ fn sgemm_low_bit_weights_are_exact() {
         one_hot[i * k + i] = 1.0;
     }
     let x = tensor(&ctx, &one_hot);
-    for ty in [GgmlType::Iq3Xxs, GgmlType::Iq4Xs] {
+    for ty in [GgmlType::Iq3Xxs, GgmlType::Iq3S, GgmlType::Iq4Xs] {
         let raw = random_blocks(&mut rng, ty, n * k);
         let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
         let cpu = mat(ty, &raw, n, k);

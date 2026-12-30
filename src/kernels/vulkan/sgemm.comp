@@ -188,6 +188,24 @@ void sg_decode8(uint64_t row, uint k, out float w[8]) {
         w[i] = ((signs >> i) & 1u) != 0u ? -v0 : v0;
         w[i + 4u] = ((signs >> (i + 4u)) & 1u) != 0u ? -v1 : v1;
     }
+#elif defined(KERNEL_sgemm_iq3_s)
+    const uint t = k >> 5u, l = (k >> 3u) & 3u;
+    const uint64_t b = row + uint64_t(t >> 3u) * 110u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint sc = uint(U16(b + 106u).v[ib >> 2u]) >> (4u * (ib & 3u));
+    const float dl = d * float(1u + 2u * (sc & 0xfu));
+    const uint qh = uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u) + 2u * l);
+    const uint signs = uint(U16(b + 74u).v[2u * ib + (l >> 1u)]) >> (8u * (l & 1u));
+    const uint pair = uint(U16(b + 2u).v[4u * ib + l]);
+    const uint lo = glm53_iq3s_grid[(pair & 0xffu) | ((qh & 1u) << 8u)];
+    const uint hi = glm53_iq3s_grid[(pair >> 8u) | ((qh & 2u) << 7u)];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const float v0 = dl * float((lo >> (8u * i)) & 0xffu);
+        const float v1 = dl * float((hi >> (8u * i)) & 0xffu);
+        w[i] = ((signs >> i) & 1u) != 0u ? -v0 : v0;
+        w[i + 4u] = ((signs >> (i + 4u)) & 1u) != 0u ? -v1 : v1;
+    }
 #elif defined(KERNEL_sgemm_iq4_xs) || defined(KERNEL_sgemm_moe_iq4_xs)
     const uint64_t b = row + uint64_t(k >> 8u) * 136u;
     const uint ib = (k >> 5u) & 7u;
