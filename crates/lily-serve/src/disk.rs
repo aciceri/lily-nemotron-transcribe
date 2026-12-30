@@ -62,6 +62,8 @@ pub const PREFIX_BLOCK_TOKENS: usize = 64;
 /// Free space to leave on the volume after a write.
 pub(crate) const FREE_SPACE_MARGIN: u64 = 8 << 30;
 const META: &str = "meta.json";
+/// What [`DiskStore::write_meta`] writes before it takes [`META`]'s place.
+const META_NEW: &str = "meta.json.new";
 const PREFIX: &str = "prefix.bin";
 /// Most durable prefix entries kept at a time; the least recently used goes
 /// when one more is stored. Sixteen covers a handful of agent clients and
@@ -870,12 +872,21 @@ impl DiskStore {
         }))
     }
 
-    /// Writes the meta file of the entry in `path`.
+    /// Writes the meta file of the entry in `path`. It is put in place by a
+    /// rename, never rewritten: a crash or a full volume half way through
+    /// would leave a meta file that does not parse, and the next start drops
+    /// such an entry with its whole session.
     fn write_meta(&mut self, path: &Path, json: &[u8]) -> std::io::Result<()> {
         if let Some(budget) = &mut self.daily_writes {
             budget.charge(json.len() as u64);
         }
-        write_private(&path.join(META), json)
+        let new = path.join(META_NEW);
+        let written =
+            write_private(&new, json).and_then(|()| fs::rename(&new, path.join(META)));
+        if written.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        written
     }
 
     /// Whether `id` is (still) indexed: the budget and the age limit delete

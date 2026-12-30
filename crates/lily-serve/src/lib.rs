@@ -56,6 +56,7 @@ pub mod runtime;
 pub mod session;
 pub mod stream;
 pub mod timings;
+pub mod tool_loop;
 pub mod tools;
 pub mod transcript;
 mod write_budget;
@@ -326,6 +327,9 @@ pub struct ServeOptions {
     /// The thinking controls' defaults for chat requests
     /// ([`lily::thinking`]; all off by default).
     pub thinking_controls: api::ThinkingDefaults,
+    /// Identical tool calls in a row that end a chat turn ([`tool_loop`];
+    /// 0: off).
+    pub tool_loop_max_repeats: usize,
     /// A JSON file replacing the texts the thinking controls insert.
     pub thinking_texts: Option<std::path::PathBuf>,
     pub queue: usize,
@@ -780,9 +784,22 @@ enum Out {
     End,
 }
 
+/// Messages a response may have waiting for its client. A token is about one,
+/// so this is some 40 s of a fast decode on top of the socket's buffers: a
+/// client that far behind is given up, instead of growing the queue and
+/// holding a batch slot until its blocked write fails.
+const SINK_CAPACITY: usize = 4096;
+
+/// How long an event stream may stay silent before [`relay`] writes a
+/// comment: a tool call is sent whole once it is complete, and clients give
+/// up on a stream without bytes, commonly after 30 to 60 s.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// A server-sent-events comment, which clients skip.
+const KEEPALIVE: &[u8] = b": keepalive\n\n";
+
 /// The engine's handle on a request's response.
 struct Sink {
-    tx: Sender<Out>,
+    tx: SyncSender<Out>,
     cancelled: Arc<AtomicBool>,
     started: bool,
     /// The lineage id of the request's session once admission acquired it,
@@ -791,15 +808,30 @@ struct Sink {
 }
 
 impl Sink {
+    /// Queues `out` without ever blocking the engine. A full queue cancels
+    /// the request, and a cancelled one gets nothing more, so the client
+    /// never reads past a gap.
+    fn push(&self, out: Out) {
+        if self.cancelled() {
+            return;
+        }
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(out) {
+            eprintln!(
+                "warning: a client is {SINK_CAPACITY} messages behind its response; giving it up"
+            );
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn start(&mut self, status: u16, content_type: &'static str) {
         if !self.started {
             self.started = true;
-            let _ = self.tx.send(Out::Start { status, content_type });
+            self.push(Out::Start { status, content_type });
         }
     }
 
     fn send(&self, body: Vec<u8>) {
-        let _ = self.tx.send(Out::Body(body));
+        self.push(Out::Body(body));
     }
 
     fn sse(&self, value: &Value) {
@@ -816,7 +848,7 @@ impl Sink {
     }
 
     fn end(&self) {
-        let _ = self.tx.send(Out::End);
+        self.push(Out::End);
     }
 }
 
@@ -966,24 +998,37 @@ fn relay(
             return;
         }
     };
-    while let Ok(message) = rx.recv() {
-        match message {
-            Out::Body(bytes) => {
-                if response.write_chunk(&bytes).is_err() {
-                    // Keep draining so the engine's sends never block.
-                    for _ in rx.iter() {}
-                    return;
-                }
-            }
-            Out::End => break,
-            Out::Start { .. } => {}
-        }
+    let events = content_type.starts_with("text/event-stream");
+    let next = || rx.recv_timeout(KEEPALIVE_INTERVAL);
+    // A failed write closes the connection here; the engine never waits for
+    // this thread, so what it still sends needs no reader.
+    if pump(next, |bytes| response.write_chunk(bytes), events).is_err() {
+        return;
     }
     if cancelled.load(Ordering::Relaxed) {
         return;
     }
     if let Err(error) = response.finish() {
         eprintln!("response error: {error:#}");
+    }
+}
+
+/// Writes the body messages `next` yields until the response ends. A timeout
+/// of `next` is a silent interval, filled with a comment in an event stream
+/// (`events`).
+fn pump(
+    mut next: impl FnMut() -> Result<Out, RecvTimeoutError>,
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+    events: bool,
+) -> Result<()> {
+    loop {
+        match next() {
+            Ok(Out::Body(bytes)) => write(&bytes)?,
+            Ok(Out::Start { .. }) => {}
+            Ok(Out::End) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) if events => write(KEEPALIVE)?,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 
@@ -3492,6 +3537,7 @@ fn run_with<M: LanguageModel + 'static>(
         thinking: default_thinking(options.thinking, thinking_given, has_reasoning),
         reasoning_effort: options.reasoning_effort.clone(),
         thinking_controls: options.thinking_controls,
+        tool_loop_max_repeats: options.tool_loop_max_repeats,
     };
     // The settings view's listing and the runtime settings from the same
     // command line; the database's overrides come over them once the
@@ -3935,7 +3981,7 @@ fn handle(front: &Front, stream: TcpStream) {
                     front.max_seq
                 );
             }
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(SINK_CAPACITY);
             let cancelled = Arc::new(AtomicBool::new(false));
             let job = Job {
                 prepared,
