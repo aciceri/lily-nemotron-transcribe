@@ -526,6 +526,12 @@ model alongside worker threads handling HTTP/1.1 (`crates/lily-serve/src/http.rs
   `/dev/shm/lily-<uid>/instance.lock` for accounts without a home) and exits
   with status `75` (`EX_TEMPFAIL`) if another instance of the same account is
   running. The kernel releases the lock automatically on any exit.
+- **Chat prompt encoding (`src/tokenizer.rs`):** an HTTP thread renders and
+  encodes the whole conversation before the request is queued. Text between
+  two special tokens of the template is encoded on its own, and
+  `src/tokenizer/segment_cache.rs` remembers its ids, so a follow-up encodes
+  only the turns that are new or changed. The cache is keyed by the full text
+  and bounded at 8 192 entries and 16 MiB per loaded tokenizer.
 - **Weight residency priority (`crates/lily-serve/src/pin.rs`):** `--pin-weights
   auto|always|off` and `--pin-hold` (default `1m`) use
   `VK_EXT_pageable_device_local_memory` on Linux to raise weight-buffer device
