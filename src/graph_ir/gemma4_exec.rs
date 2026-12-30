@@ -2250,7 +2250,15 @@ impl Gemma4GraphExec {
         } else {
             VisionBorrowGuard(None)
         };
-        self.vision.encode_media(ctx, &mut scratch.core.vision, media, reused)
+        // The memory fit counts no encoder scratch, so under a limit none stays.
+        let keep_scratch = self.memory_limit.is_none();
+        self.vision.encode_media(
+            ctx,
+            &mut scratch.core.vision,
+            media,
+            reused,
+            keep_scratch,
+        )
     }
 
     /// Feeds `tokens` starting at `st.core.pos()`, scattering overlapping
