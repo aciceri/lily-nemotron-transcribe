@@ -33,7 +33,7 @@ use crate::kernels::gemm::{gemm_bf16_nt, gemm_bf16_nt_prefill};
 use crate::kernels::loop_sidecar::{
     loop_entry_combine, loop_entry_prep, loop_mixer_combine, loop_mixer_norm,
 };
-use crate::kernels::qsa::INDEXER_D;
+use crate::kernels::qsa::{INDEXER_D, raw_key_spans};
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
@@ -1723,10 +1723,14 @@ fn copy_qsa_layer(
             copy_dir(&vs.view(cs_off, &[m, g])?, &svs.view(ss_off, &[m, g])?)?;
         }
     }
-    copy_dir(
-        &idx_keys.view(pos * INDEXER_D, &[m, INDEXER_D])?,
-        &snap.idx_keys.view(0, &[m, INDEXER_D])?,
-    )?;
+    let ring = idx_keys.shape()[0];
+    ensure!(m <= ring, "QSA snap rows {m} exceed a raw-key ring of {ring}");
+    for (row, offset, n) in raw_key_spans(pos, m, ring) {
+        copy_dir(
+            &idx_keys.view(row * INDEXER_D, &[n, INDEXER_D])?,
+            &snap.idx_keys.view(offset * INDEXER_D, &[n, INDEXER_D])?,
+        )?;
+    }
     let first_blk = pos / ratio;
     let complete = (pos + m) / ratio;
     let n_blk = complete.saturating_sub(first_blk);

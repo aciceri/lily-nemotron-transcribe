@@ -272,7 +272,10 @@ context) and `Qwen4-35B-A3B` (40 layers, 256 experts, top-8):
   `--cached-states int8`, ~3.76× smaller than FP32) plus a short convolution
   window. 12 Qwen Sparse Attention layers (24Q / 2KV, head dim 256) run dense
   up to 2 051 tokens, then use a deterministic 4:1 block-key indexer to select
-  the top 512 blocks (2 048 tokens) plus the uncompressed tail.
+  the top 512 blocks (2 048 tokens) plus the uncompressed tail. The raw
+  indexer keys behind a block key are read only until the block is complete,
+  so each layer keeps the latest ones in a ring of two prefill chunks (at
+  least 1 024 rows), and a checkpoint carries the last four.
 - **MoE + hyper-connections:** 512 routed experts (top 10) plus a gated shared
   expert per layer, connected across a 4-stream residual (`4 × 2560 = 10 240`)
   via low-rank Q8 stream mixers (`down`/`up`) and per-layer `inject` gates.
@@ -436,8 +439,8 @@ streamed experts live outside the GPU allocation counter.
 ("The 8-bit K/V cache" is the default on Qwen and non-matrix-unit Inkling 2):
 
 - **`q8`** (default on Qwen and non-matrix-unit Inkling 2): signed 8-bit
-  values with one f16 scale per 32 values (`q8_0`, 18 304 B/token on
-  Qwen3.8-Flash-Next, 40% smaller than `bf16`; teacher-forced KL ~2e-3 to
+  values with one f16 scale per 32 values (`q8_0`, 14 976 B/token on
+  Qwen3.8-Flash-Next, 45% smaller than `bf16`; teacher-forced KL ~2e-3 to
   4e-3 vs `bf16` at equal decode/prefill speed). Indexer and block keys stay
   BF16.
 - **`q4`**: affine 4-bit unsigned codes with f16 scale + min per 32 values
@@ -454,7 +457,7 @@ streamed experts live outside the GPU allocation counter.
   additions take 280 640 B per cache whatever the context (7.0 MiB a session
   on Qwen3.8-Flash-Next with its MTP layer). Drafts are verified as a line, not as a tree, and
   a multi-pass `--loop-sidecar` is refused (`src/kernels/kv_nvfp4h.rs`).
-- **`bf16`**: full model precision (F16 on Inkling 2; 30 784 B/token on
+- **`bf16`**: full model precision (F16 on Inkling 2; 27 456 B/token on
   Qwen3.8-Flash-Next).
 
 Each KV format and checkpoint identity (hash of config + tensor table) uses an

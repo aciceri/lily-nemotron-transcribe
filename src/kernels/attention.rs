@@ -1477,7 +1477,6 @@ pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
     );
     ensure!(idx_qk.numel() == m * (n_idx + 1) * idx_d, "idx_qk size mismatch");
     ensure!(idx_q_out.numel() == m * n_idx * idx_d, "idx_q_out size mismatch");
-    ensure!(idx_keys.numel() >= (pos.max + m) * idx_d, "idx_keys cache too small");
     for tensor in [
         qg, q_norm, q_out, gate_out, k_new, k_norm, v_new, idx_qk, idx_q_norm,
         idx_q_out, idx_keys,
@@ -1486,6 +1485,8 @@ pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
             return Ok(false);
         }
     }
+    ensure!(idx_keys.shape().last() == Some(&idx_d), "idx_keys row size mismatch");
+    let ring_mask = crate::kernels::qsa::raw_key_mask(idx_keys, m)?;
     let pipeline = ctx.pipeline("attn_qkv_qsa_prep_q8", SOURCE, MslVersion::V3_1)?;
     let groups_x = nq + 2 * nkv + n_idx + 1;
     pass.dispatch_with(
@@ -1519,6 +1520,7 @@ pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
             Param::U32(nq as u32),
             Param::U32(nkv as u32),
             Param::U32(n_idx as u32),
+            Param::U32(ring_mask),
         ],
         Grid::Threadgroups { groups: (groups_x, m, 1), threadgroup: (256, 1, 1) },
     )?;

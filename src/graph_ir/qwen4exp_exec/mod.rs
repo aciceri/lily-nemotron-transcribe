@@ -343,13 +343,18 @@ fn block_key_rows(capacity: usize, ratio: usize) -> usize {
     (capacity / ratio).max(1)
 }
 
+fn raw_key_bytes(idx_rows: usize) -> usize {
+    idx_rows * INDEXER_D * DType::BF16.size()
+}
+
+/// The stores of one attention layer that grow with the capacity: all but its
+/// raw-key ring.
 fn attn_layer_bytes(
     cfg: &Qwen4ExpConfig,
     kv_format: KvFormat,
     capacity: usize,
 ) -> usize {
-    let per_token =
-        2 * cfg.num_key_value_heads * kv_format.row_bytes(cfg.head_dim) + INDEXER_D * 2;
+    let per_token = 2 * cfg.num_key_value_heads * kv_format.row_bytes(cfg.head_dim);
     capacity * per_token
         + block_key_rows(capacity, cfg.indexer.compress_ratio) * INDEXER_D * 2
         + 2 * kv_format.fixed_bytes(cfg.num_key_value_heads)
@@ -1028,7 +1033,6 @@ impl ExecutorMemory for Qwen4ExpGraphExec {
             + usize::from(self.mtp.is_some());
         attn_layers
             * (2 * cfg.num_key_value_heads * self.kv_format.row_bytes(cfg.head_dim)
-                + INDEXER_D * 2
                 + INDEXER_D * 2 / cfg.indexer.compress_ratio)
     }
 
@@ -1046,6 +1050,7 @@ impl ExecutorMemory for Qwen4ExpGraphExec {
             self.mtp.is_some(),
             self.kv_format,
             self.cached_states,
+            self.prefill_chunk,
             capacity,
             checkpoints,
         )
@@ -1269,6 +1274,7 @@ impl Qwen4ExpGraphExec {
             self.mtp.is_some(),
             self.kv_format,
             self.cached_states,
+            self.prefill_chunk,
             capacity,
             checkpoints,
         )
@@ -1329,7 +1335,7 @@ impl Qwen4ExpGraphExec {
             _ => "",
         };
         format!(
-            "{};layers={};kv={}x{};indexer={}/{};mtp={}{hybrid}{kv_format}{cached_states}{};checkpoint={}",
+            "{};layers={};kv={}x{};indexer={}/{};idx=tail;mtp={}{hybrid}{kv_format}{cached_states}{};checkpoint={}",
             crate::qwen4exp::config::FORMAT,
             cfg.num_hidden_layers,
             cfg.num_key_value_heads,
@@ -1419,6 +1425,17 @@ impl Qwen4ExpGraphExec {
             }
             None => None,
         };
+        let attn_layers = cfg.layer_types.len() - gdn_layers;
+        let idx_tail = Tensor::zeros(
+            ctx,
+            &[
+                attn_layers + usize::from(self.mtp.is_some()),
+                cfg.indexer.compress_ratio,
+                INDEXER_D,
+            ],
+            DType::BF16,
+        )?;
+        idx_tail.fill_from(r)?;
         let draft =
             self.dflash2.as_ref().map(|df| (&df.config, self.dflash2_ring_slots(df)));
         let (dflash2, hybrid_mtp_valid) = read_drafter(ctx, draft, pos, r)?;
@@ -1428,6 +1445,7 @@ impl Qwen4ExpGraphExec {
             gdn_windows,
             ple,
             mtp_hidden,
+            idx_tail,
             dflash2,
             hybrid_mtp_valid,
             draft_vocab: DraftVocab::after_disk_restore(pos),
@@ -1447,6 +1465,7 @@ impl Qwen4ExpGraphExec {
         let heads = cfg.linear_num_value_heads;
         let ratio = cfg.indexer.compress_ratio;
         let key_rope = (cfg.rotary_dim(), cfg.rope_parameters.rope_theta);
+        let idx_rows = qsa::raw_key_ring_rows(self.prefill_chunk);
         let layers = self
             .layers
             .iter()
@@ -1470,6 +1489,7 @@ impl Qwen4ExpGraphExec {
                     key_rope,
                     ratio,
                     capacity,
+                    idx_rows,
                 ),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1498,6 +1518,7 @@ impl Qwen4ExpGraphExec {
                     key_rope,
                     ratio,
                     capacity,
+                    idx_rows,
                 )?,
                 hidden: Tensor::zeros(ctx, &[cfg.hc_width()], DType::BF16)?,
             }),
@@ -1558,6 +1579,7 @@ impl Qwen4ExpGraphExec {
             kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
             ratio,
+            idx_rows,
         })
     }
 

@@ -4,7 +4,8 @@
 use super::*;
 use crate::dflash2::DFlash2State;
 
-/// A state of one GDN layer and a drafter, with an MTP fallback beside it.
+/// A state of one GDN and one attention layer and a drafter, with an MTP
+/// fallback beside it.
 fn state(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Qwen4ExpGraphState> {
     let filled = |shape: &[usize], dtype, seed: usize| -> Result<Tensor> {
         let t = Tensor::zeros(ctx, shape, dtype)?;
@@ -12,19 +13,30 @@ fn state(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Qwen4ExpGraphState> 
         t.write_bytes(&bytes)?;
         Ok(t)
     };
+    let idx_rows = 1024;
+    let key_rope = (32, 10_000.0);
+    let attn =
+        alloc_attn_caches(ctx, KvFormat::Bf16, 1, 32, key_rope, 4, 64, idx_rows)?;
+    for ring in raw_key_rings(std::slice::from_ref(&attn), None) {
+        let bytes: Vec<u8> = (0..ring.byte_len()).map(|i| (i % 251) as u8).collect();
+        ring.write_bytes(&bytes)?;
+    }
     Ok(Qwen4ExpGraphState {
         id: u64::MAX,
         pos: 0,
         capacity: 64,
         max_capacity: 64,
         rope_delta: 0,
-        layers: vec![LayerState::Gdn {
-            state: filled(&[1, 32, 32], DType::F32, 1)?,
-            conv_windows: [
-                filled(&[8, 3], DType::BF16, 2)?,
-                filled(&[8, 3], DType::BF16, 3)?,
-            ],
-        }],
+        layers: vec![
+            LayerState::Gdn {
+                state: filled(&[1, 32, 32], DType::F32, 1)?,
+                conv_windows: [
+                    filled(&[8, 3], DType::BF16, 2)?,
+                    filled(&[8, 3], DType::BF16, 3)?,
+                ],
+            },
+            attn,
+        ],
         conv_slot: 0,
         ple: None,
         mtp: None,
@@ -45,8 +57,9 @@ fn state(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Qwen4ExpGraphState> 
         cached_states: CachedStates::Exact,
         kv_heads: 1,
         head_dim: 32,
-        key_rope: (32, 10_000.0),
+        key_rope,
         ratio: 4,
+        idx_rows,
     })
 }
 
@@ -79,6 +92,11 @@ fn qwen4_disk_snapshot_carries_the_drafter_and_the_mtp_validity() -> Result<()> 
         let target = file.len() - bytes(drafter.section(pos, mtp_valid))?.len();
         let context = drafter.context_rows(pos);
         let section = &file[target..];
+        // The raw indexer keys of the last four tokens come right before it.
+        let raw_keys = saved.live_raw_tail();
+        assert_eq!(raw_keys.len(), 4 * INDEXER_D * 2);
+        assert!(raw_keys.iter().any(|&b| b != 0));
+        assert!(file[..target].ends_with(&raw_keys));
 
         for (tail, drafts) in [(section, true), (&section[..90], false), (&[], false)] {
             let (dflash2, hybrid_mtp_valid) =
