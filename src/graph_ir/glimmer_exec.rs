@@ -100,6 +100,14 @@ const fn partial_rows(prompt_uses_partial: bool) -> usize {
     if prompt_uses_partial { PREFILL_CHUNK } else { VERIFY }
 }
 
+/// Whether each layer of a pass over `rows` rows is a GPU job of its own. A
+/// layer is about 13 dispatches, so a batch of 128 holds nine or ten: without
+/// matrix units, a 512-row prompt over low-bit weights can keep an M1 on one
+/// such job for longer than the kernel driver allows, and the device is lost.
+const fn layer_jobs(rows: usize, matrix_units: bool) -> bool {
+    rows > VERIFY && !matrix_units
+}
+
 const CANONICAL_DRAFT_WIDTH: usize = 1024;
 const CANONICAL_DRAFT_LAYERS: usize = 5;
 const CANONICAL_TARGET: DFlash2TargetInfo = DFlash2TargetInfo {
@@ -2447,6 +2455,7 @@ impl GlimmerGraphExec {
 
         let qkv_pipe = ctx.pipeline("glimmer_qkv", "", MslVersion::V3_1)?;
         let res_pipe = ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?;
+        let layer_jobs = layer_jobs(m, ctx.matrix_units());
 
         for (i, l) in self.layers.iter().enumerate() {
             Self::project_linear(
@@ -2587,6 +2596,9 @@ impl GlimmerGraphExec {
                     0,
                     m,
                 )?;
+            }
+            if layer_jobs {
+                p.end_job()?;
             }
         }
 

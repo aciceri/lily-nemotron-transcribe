@@ -110,6 +110,9 @@ turn and end of text stop generation. Raw completions keep the wire format.
   Setting `LILY_GLIMMER_GQA16=0` or `LILY_G16_KERNELS=0` falls both linear
   and tree global attention back to the split-K kernel.
 
+* Without matrix units, a prompt chunk of more than 16 rows submits each
+  layer as its own GPU job, so a chunk over low-bit weights stays within the
+  time the kernel driver gives a job. Decode and verify passes stay one job.
 * With DFlash2 loaded, Glimmer packs Q4_K activations once per eligible
   cooperative-matrix projection group of 9 to 16 rows. This covers tree
   and linear target passes, including context copying, packed verification

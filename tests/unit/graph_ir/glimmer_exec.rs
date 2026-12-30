@@ -32,3 +32,14 @@ fn accepted_weight_types_have_kernels() {
     assert!(!supported_embedding(GgmlType::Q2K));
     assert!(!supported_canonical_weight(GgmlType::Q2K));
 }
+
+/// Only prompt chunks without matrix units are cut into a job a layer; decode
+/// and verify passes stay one job.
+#[test]
+fn prompt_layers_are_jobs_without_matrix_units() {
+    assert!(!layer_jobs(1, false));
+    assert!(!layer_jobs(VERIFY, false));
+    assert!(layer_jobs(VERIFY + 1, false));
+    assert!(layer_jobs(PREFILL_CHUNK, false));
+    assert!(!layer_jobs(PREFILL_CHUNK, true));
+}
