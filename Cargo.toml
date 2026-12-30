@@ -31,6 +31,10 @@ name = "lily-bench"
 path = "src/bin/lily-bench.rs"
 
 [[bin]]
+name = "lily-transcribe"
+path = "src/bin/lily-transcribe.rs"
+
+[[bin]]
 name = "lily-probe"
 path = "src/bin/lily-probe.rs"
 
