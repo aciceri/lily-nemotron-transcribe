@@ -14617,3 +14617,108 @@ fn grouped_ungated_relu2_experts_match_cpu_and_per_slot() {
         }
     }
 }
+
+/// The INT8 form of the grouped ungated experts (`moe_grouped_relu2_i8`,
+/// M5 prefill) agrees with the per-slot kernels (checked against the CPU in
+/// `ungated_relu2_experts_match_cpu`) up to its activations' rounding to
+/// int8 codes per 32 values, at hidden 2688 / FF 1856, for IQ4_NL and Q8_0
+/// experts and a mixed pair, from one tile to many.
+#[cfg(target_os = "linux")]
+#[test]
+fn grouped_ungated_relu2_i8_experts_match_per_slot() {
+    let ctx = ctx();
+    if !ctx.matrix16_int8() {
+        eprintln!("no INT8 matrix units: grouped INT8 ungated experts not run");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(2026);
+    let (h, ff, experts, used) = (2688usize, 1856usize, 8usize, 6usize);
+    for (ut, dt) in [
+        (GgmlType::Iq4Nl, GgmlType::Iq4Nl),
+        (GgmlType::Q8_0, GgmlType::Q8_0),
+        (GgmlType::Q8_0, GgmlType::Iq4Nl),
+    ] {
+        let raw_u = random_blocks(&mut rng, ut, experts * ff * h);
+        let raw_d = random_blocks(&mut rng, dt, experts * h * ff);
+        let wu = QWeight::from_bytes(&ctx, &raw_u, ut, h, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &raw_d, dt, ff, experts * h).unwrap();
+        for m in [16usize, 41, 300] {
+            let (_, tx) = bf16_input(&ctx, &mut rng, m * h);
+            let sel: Vec<u32> = (0..m)
+                .flat_map(|_| {
+                    let mut e: Vec<u32> = (0..experts as u32).collect();
+                    for i in 0..used {
+                        let j = rng.gen_range(i..experts);
+                        e.swap(i, j);
+                    }
+                    e.truncate(used);
+                    e
+                })
+                .collect();
+            let scores: Vec<f32> =
+                (0..m * used).map(|_| rng.gen_range(0.0..0.5)).collect();
+            let (_, tso) = bf16_input(&ctx, &mut rng, m * h);
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[sel.len()],
+                DType::U32,
+            )
+            .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[scores.len()]).unwrap();
+            let open = Tensor::from_f32(&ctx, &vec![20.0f32; m], &[m]).unwrap();
+            let act = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
+            let want = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let got = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let sc = MoeGroupScratch::new(&ctx, m * used, experts, ff, h).unwrap();
+            let x_bytes = moe_grouped_i8_x_bytes_for(m, h, ut).unwrap();
+            let x_i8 = Tensor::zeros(&ctx, &[x_bytes.div_ceil(4)], DType::U32).unwrap();
+            run(&ctx, |p| {
+                moe_up_relu2(&ctx, p, &wu, ff, &tx, &tsel, &act, m, used).unwrap();
+                p.memory_barrier().unwrap();
+                let shared = Some(SharedAdd { out: &tso, gate: &open });
+                moe_down(
+                    &ctx, p, &wd, ff, h, &act, &tsel, &tsc, shared, &want, m, used,
+                )
+                .unwrap();
+                moe_grouped_relu2_i8(
+                    &ctx,
+                    p,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tso, gate: &open },
+                    &got,
+                    &sc,
+                    &x_i8,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            });
+            let (w, g) = (want.to_f32().unwrap(), got.to_f32().unwrap());
+            let rms =
+                (w.iter().zip(&g).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
+                    / w.len() as f64)
+                    .sqrt();
+            let out_rms = (w.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                / w.len() as f64)
+                .sqrt();
+            let worst =
+                w.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            eprintln!(
+                "{ut:?}/{dt:?} m {m}: rms diff {rms:.3e} of rms {out_rms:.3e}, worst {worst:.3e}"
+            );
+            assert_close(&g, &w, 0.06 * out_rms as f32, 1.0 / 128.0);
+            assert!(
+                rms <= 0.01 * out_rms,
+                "{ut:?}/{dt:?} m {m}: rms diff {rms} of {out_rms}"
+            );
+        }
+    }
+}

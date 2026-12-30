@@ -1011,6 +1011,42 @@ fn run_relu2_moe_block<'a>(
         };
         let shared = qwen_gguf::SharedAdd { out: &shared_out, gate: &shared_gate_open };
         let p = open_pass(ctx, pass)?;
+        // INT8 matrix units (M5) where the formats have kernels, from 16 rows
+        // (Qwen's rule; `LILY_INT8_MOE=0` keeps the bfloat GEMMs).
+        #[cfg(target_os = "linux")]
+        if m >= 16
+            && ctx.matrix16_int8()
+            && qwen_gguf::i8_moe_enabled(ctx)
+            && qwen_gguf::moe_grouped_relu2_i8_supports(uq.ty, dq.ty)
+            && uq.t.binding().1.is_multiple_of(2)
+            && dq.t.binding().1.is_multiple_of(2)
+            && dequant_scratch.binding().1.is_multiple_of(8)
+            && qwen_gguf::moe_grouped_i8_x_bytes_for(m, uq.cols, uq.ty)
+                .is_some_and(|need| dequant_scratch.byte_len() >= need)
+            && sc.act.binding().1.is_multiple_of(8)
+            && qwen_gguf::moe_grouped_i8_x_bytes_for(sc.capacity(), inter, dq.ty)
+                .is_some_and(|need| sc.act.byte_len() >= need)
+        {
+            qwen_gguf::moe_grouped_relu2_i8(
+                ctx,
+                p,
+                uq,
+                dq,
+                inter,
+                h,
+                inp,
+                &topk_idx,
+                &topk_scores,
+                shared,
+                out,
+                sc,
+                dequant_scratch,
+                m,
+                k,
+                e,
+            )?;
+            return p.memory_barrier();
+        }
         qwen_gguf::moe_grouped_relu2(
             ctx,
             p,

@@ -6621,6 +6621,183 @@ pub fn moe_grouped_i8(
     moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 
+/// Whether [`moe_grouped_relu2_i8`] has kernels for `(up, down)` experts.
+#[cfg(target_os = "linux")]
+pub fn moe_grouped_relu2_i8_supports(up: GgmlType, down: GgmlType) -> bool {
+    matches!(up, GgmlType::Q8_0 | GgmlType::Iq4Nl)
+        && grouped_down_i8_name(down).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn grouped_down_i8_name(down: GgmlType) -> Option<&'static str> {
+    Some(match down {
+        GgmlType::Q8_0 => "qg_gemm_moe_down_i8_q8_0",
+        GgmlType::Iq4Nl => "qg_gemm_moe_down_i8_iq4_nl",
+        GgmlType::Iq4Xs => "qg_gemm_moe_down_i8_iq4_xs",
+        GgmlType::Q4K => "qg_gemm_moe_down_i8_q4_k",
+        GgmlType::Q5K => "qg_gemm_moe_down_i8_q5_k",
+        GgmlType::Q6K => "qg_gemm_moe_down_i8_q6_k",
+        _ => return None,
+    })
+}
+
+/// [`moe_grouped_relu2`] on 16x16x16 `SINT8 x SINT8 -> SINT32` cooperative
+/// matrices (`qwen_gguf_moe_i8.comp`): `x` quantized once per 32 values into
+/// `x_i8_scratch`, the up projection's raw int8 codes (Q8_0, IQ4_NL through
+/// its table) against it with `relu(u)^2` quantized in-register into
+/// `sc.act`, the down projection over those codes into `sc.down`, then
+/// [`moe_combine`]. The activations are rounded to int8 codes per 32
+/// values where the bfloat path rounds weights to bfloat; the int8 matrix
+/// units do twice the bfloat ones' work per cycle.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_relu2_i8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    x_i8_scratch: &Tensor,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    ensure!(
+        ctx.matrix16_int8(),
+        "grouped INT8 experts need 16x16x16 INT8 cooperative matrices"
+    );
+    ensure!(
+        moe_grouped_relu2_i8_supports(up.ty, down.ty),
+        "no grouped INT8 ungated expert kernels for up {:?} and down {:?}",
+        up.ty,
+        down.ty
+    );
+    let k_align = |ty: GgmlType| {
+        if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs)
+        {
+            256usize
+        } else {
+            64usize
+        }
+    };
+    ensure!(
+        up.cols.is_multiple_of(64)
+            && down.cols.is_multiple_of(k_align(down.ty))
+            && ff.is_multiple_of(64)
+            && ff <= down.cols
+            && hidden.is_multiple_of(64),
+        "grouped INT8 ungated experts of {ff} x {} and {hidden} x {}",
+        up.cols,
+        down.cols
+    );
+    let need_x = moe_grouped_i8_x_bytes_for(m, up.cols, up.ty)
+        .ok_or_else(|| anyhow::anyhow!("grouped INT8 experts: x_i8 overflow"))?;
+    ensure!(
+        x_i8_scratch.byte_len() >= need_x && x_i8_scratch.binding().1.is_multiple_of(8),
+        "grouped INT8 experts: x_i8 scratch {} < {need_x}",
+        x_i8_scratch.byte_len()
+    );
+    let need_act = moe_grouped_i8_x_bytes_for(sc.capacity, ff, down.ty)
+        .ok_or_else(|| anyhow::anyhow!("grouped INT8 experts: sc.act overflow"))?;
+    ensure!(
+        sc.act.byte_len() >= need_act && sc.act.binding().1.is_multiple_of(8),
+        "grouped INT8 experts: sc.act {} < {need_act}",
+        sc.act.byte_len()
+    );
+    ensure!(
+        up.t.binding().1.is_multiple_of(2) && down.t.binding().1.is_multiple_of(2),
+        "grouped INT8 experts: weight offsets must be 2-byte aligned"
+    );
+    let (pairs, n_slots, _) = validate_moe_grouped_routed(
+        up, up, down, ff, hidden, x, sel, sc, None, m, used, experts, false,
+    )?;
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "grouped INT8 experts output"
+    );
+    let x_i8 = x_i8_scratch.binding();
+    let max_tiles = dispatch_moe_group(
+        ctx, pass, sel, sc, None, pairs, experts, n_slots, 64, 1024, true,
+    )?;
+    let q_pipe =
+        ctx.pipeline("qg_quant_bf16_to_i8_g32_row", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &q_pipe,
+        &[x.binding(), x_i8],
+        &[&u32_bytes(m), &u32_bytes(up.cols)],
+        Grid::Threadgroups {
+            groups: ((up.cols / 32).div_ceil(16), m.min(32_768), m.div_ceil(32_768)),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let up_name = match up.ty {
+        GgmlType::Q8_0 => "qg_gemm_moe_up_relu2_i8_q8_0",
+        GgmlType::Iq4Nl => "qg_gemm_moe_up_relu2_i8_iq4_nl",
+        other => anyhow::bail!("grouped INT8 ungated up over {other:?}"),
+    };
+    let up_pipe = ctx.pipeline(up_name, SOURCE, MslVersion::V4_0)?;
+    // The gate/up ABI, `up` again at buffer 6 (unread).
+    pass.dispatch_at(
+        &up_pipe,
+        &[
+            x_i8,
+            up.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            up.t.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(up.cols),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(m),
+            &u32_bytes(sc.capacity),
+        ],
+        Grid::Threadgroups {
+            groups: (ff / 64, max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let dn_name = grouped_down_i8_name(down.ty)
+        .ok_or_else(|| anyhow::anyhow!("grouped INT8 down over {:?}", down.ty))?;
+    let dn_pipe = ctx.pipeline(dn_name, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &dn_pipe,
+        &[
+            sc.act.binding(),
+            down.t.binding(),
+            sc.down.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+        ],
+        &[
+            &u32_bytes(hidden),
+            &u32_bytes(ff),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(sc.capacity),
+        ],
+        Grid::Threadgroups {
+            groups: (hidden / 64, max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
+}
+
 /// Mixed grouped MoE prefill for non-INT8 `gate_up` (fallback when a BF16
 /// grouped `gate_up` type is not handled directly by [`moe_grouped_i8`]) paired
 /// with 2x INT8 NAX `Q2_K` `down`: runs the existing BF16 grouped `gate_up`
