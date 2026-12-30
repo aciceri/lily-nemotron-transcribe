@@ -866,6 +866,23 @@ impl Job {
         sink.send(error_json("server_error", message));
         sink.end();
     }
+
+    /// Answers a request the engine took and could not start because the GPU
+    /// had faulted: the 503 and the failed row a started one gets.
+    fn fail_unstarted(
+        mut self,
+        board: &dashboard::Board,
+        fault: &str,
+        error: &anyhow::Error,
+    ) {
+        board.record(dashboard::failed_row(now_ms(), self.sink.lineage));
+        request::answer_failure(
+            &mut self.sink,
+            self.prepared.stream,
+            Some(fault),
+            error,
+        );
+    }
 }
 
 /// What the HTTP threads (and the stop handler) send the engine thread.

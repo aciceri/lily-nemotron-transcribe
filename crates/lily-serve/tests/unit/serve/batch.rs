@@ -12,6 +12,7 @@ use super::{
 };
 use crate::Out;
 use crate::api::{Kind, Prepared};
+use crate::dashboard::{Board, Config, Dashboard};
 use crate::refuse_queued;
 
 #[test]
@@ -780,4 +781,45 @@ fn held_jobs_survive_their_batch_and_are_refused_with_the_queue() {
     assert_eq!(refuse_queued(&line.rx, &line.queue, 500, "failed"), 1);
     assert_eq!(clients[1].status(), Some(500));
     assert!(!line.queue.has_waiting());
+}
+
+#[test]
+fn a_job_the_gpu_fault_came_before_is_answered_with_503_and_counted() {
+    let line = Line::new(8);
+    let client = line.send(5);
+    let job = line
+        .queue
+        .next_job(&line.rx, false, true, &|_| true)
+        .expect("it fits an empty batch");
+    let board = Arc::new(Board::default());
+    let error = anyhow::anyhow!("GPU fault while batching: timeout");
+    job.fail_unstarted(&board, "timeout", &error);
+    let Ok(Out::Start { status, content_type }) = client.out.try_recv() else {
+        panic!("dropped without an answer, which the relay turns into a 500");
+    };
+    assert_eq!((status, content_type), (503, "application/json"));
+    let Ok(Out::Body(body)) = client.out.try_recv() else {
+        panic!("no error body");
+    };
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "{\"error\":{\"message\":\"the GPU command queue failed (timeout); the engine is \
+         reloading, retry shortly\",\"type\":\"server_error\"}}"
+    );
+    assert!(matches!(client.out.try_recv(), Ok(Out::End)));
+
+    let dashboard = Dashboard::new(
+        board,
+        Config {
+            model: "fake",
+            runtime: crate::runtime::testing::runtime(),
+            max_batch: 4,
+            queue: 8,
+            max_sessions: 16,
+            cache_bytes: None,
+            settings: Vec::new(),
+        },
+    );
+    let rows = dashboard.requests(10).requests;
+    assert_eq!(rows.iter().map(|row| row.failed).collect::<Vec<_>>(), [true]);
 }

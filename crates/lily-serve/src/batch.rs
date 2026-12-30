@@ -1074,8 +1074,9 @@ impl<M: LanguageModel> Engine<M> {
     /// Serves `first` and every job that arrives while anything is active,
     /// up to `max_batch` decoding together (see the module docs). Returns the
     /// GPU fault the context recorded, if any; every request still active
-    /// then got a 503, and the engine must be replaced. Held jobs stay in
-    /// `queue` for the next engine.
+    /// then got a 503, as did `first` if the fault came before it started,
+    /// and the engine must be replaced. Held jobs stay in `queue` for the
+    /// next engine.
     pub(super) fn serve_batched(
         &mut self,
         first: Job,
@@ -1249,8 +1250,12 @@ impl<M: LanguageModel> Engine<M> {
             for row in rows.drain(..) {
                 self.fail_row(row, &mut slots, Some(fault), &error);
             }
+            // The fault was there before the first iteration.
+            if let Some(job) = next.take() {
+                job.fail_unstarted(&self.board, fault, &error);
+            }
         }
-        debug_assert!(rows.is_empty() && slots.in_use() == 0);
+        debug_assert!(rows.is_empty() && next.is_none() && slots.in_use() == 0);
         self.sessions.set_in_flight_bytes(0);
         fault
     }
