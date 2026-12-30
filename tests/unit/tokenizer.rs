@@ -541,3 +541,238 @@ fn the_shared_prefix_ends_after_the_last_whole_shared_mark() {
     let other = format!("{}a{esc}2{MARK_CLOSE}y", m(1));
     assert_eq!(shared_mark_end(&escaped, &other), one);
 }
+
+/// The assistant turn of Qwen3.6's and Qwen3.8's `chat_template.jinja`, tags
+/// and layout as published. They differ in when a turn keeps its thinking.
+const QWEN3_ASSISTANT_TURNS: &str = r#"{%- set ns = namespace(last_query_index=2) %}
+{%- for message in messages %}
+    {%- set content = message.content|trim %}
+    {%- if message.role == "user" %}
+        {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>' + '\n' }}
+    {%- elif message.role == "assistant" %}
+        {%- set reasoning_content = message.reasoning_content|trim %}
+        {{- '<|im_start|>' + message.role + '\n' }}
+        {%- generation %}
+        {%- if KEEPS_THINKING %}
+            {{- '<think>\n' + reasoning_content + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- content }}
+        {%- endif %}
+        {%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping %}
+            {%- for tool_call in message.tool_calls %}
+                {%- if tool_call.function is defined %}
+                    {%- set tool_call = tool_call.function %}
+                {%- endif %}
+                {{- '\n\n<tool_call>\n<function=' + tool_call.name + '>\n' }}
+                {{- '</function>\n</tool_call>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|im_end|>' }}
+        {%- endgeneration %}
+        {{- '\n' }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+{%- endif %}"#;
+
+const QWEN36_KEEPS_THINKING: &str = "(preserve_thinking is defined and preserve_thinking is true) or (loop.index0 > ns.last_query_index)";
+const QWEN38_KEEPS_THINKING: &str = "preserve_thinking is undefined or preserve_thinking is true or loop.index0 > ns.last_query_index";
+
+/// The assistant turn of Qwen4's `chat_template.jinja`, which trims both sides.
+const QWEN4_ASSISTANT_TURNS: &str = r#"{%- for message in messages -%}
+    {%- if message.role == 'assistant' -%}
+        {%- set think_completion = message.reasoning_content + '</think>' -%}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {%- generation -%}
+        {{- think_completion + message.content -}}
+        {%- if message.get('tool_calls') -%}
+            {{- '<tool_call>' + message.tool_calls[0].function.name -}}
+        {%- endif -%}
+        {{- '<|im_end|>' -}}
+        {%- endgeneration -%}
+        {{- '\n' -}}
+    {%- else -%}
+        {{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+{%- endif -%}"#;
+
+fn generation_messages() -> [serde_json::Value; 4] {
+    [
+        serde_json::json!({"role": "user", "content": "one"}),
+        serde_json::json!({"role": "assistant", "content": "A", "reasoning_content": "r1"}),
+        serde_json::json!({"role": "user", "content": "two"}),
+        serde_json::json!({"role": "assistant", "content": "B", "reasoning_content": "r2",
+            "tool_calls": [{"function": {"name": "ls", "arguments": {}}}]}),
+    ]
+}
+
+/// Qwen's published templates load as they are and render the block's body,
+/// in the plain and in the marked copy that a chat prompt is encoded from.
+#[test]
+fn qwen_templates_with_generation_blocks_render_their_body() {
+    let qwen3 = |keeps: &str| QWEN3_ASSISTANT_TURNS.replace("KEEPS_THINKING", keeps);
+    let last_turn = "<|im_start|>user\ntwo<|im_end|>\n<|im_start|>assistant\n\
+         <think>\nr2\n</think>\n\nB\n\n<tool_call>\n<function=ls>\n</function>\n\
+         </tool_call><|im_end|>\n<|im_start|>assistant\n";
+    let cases = [
+        (
+            qwen3(QWEN36_KEEPS_THINKING),
+            format!(
+                "<|im_start|>user\none<|im_end|>\n<|im_start|>assistant\nA<|im_end|>\n\
+                 {last_turn}"
+            ),
+        ),
+        (
+            qwen3(QWEN38_KEEPS_THINKING),
+            format!(
+                "<|im_start|>user\none<|im_end|>\n<|im_start|>assistant\n\
+                 <think>\nr1\n</think>\n\nA<|im_end|>\n{last_turn}"
+            ),
+        ),
+        (
+            QWEN4_ASSISTANT_TURNS.to_owned(),
+            "<|im_start|>user\none<|im_end|>\n\
+             <|im_start|>assistant\n<think>r1</think>A<|im_end|>\n\
+             <|im_start|>user\ntwo<|im_end|>\n\
+             <|im_start|>assistant\n<think>r2</think>B<tool_call>ls<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+                .to_owned(),
+        ),
+    ];
+    let messages = generation_messages();
+    for (template, want) in cases {
+        let tok =
+            Tokenizer::new(toy().inner, &serde_json::Value::Null, template).unwrap();
+        let rendered = tok.render(&chat(&messages)).unwrap();
+        assert_eq!(rendered, want);
+        assert_eq!(
+            tok.encode_chat(&chat(&messages)).unwrap(),
+            tok.encode(&rendered).unwrap()
+        );
+    }
+}
+
+/// A checkpoint directory as Hugging Face publishes it loads, with the
+/// template in its own file and inside `tokenizer_config.json`.
+#[test]
+fn a_model_directory_with_generation_blocks_loads() {
+    let dir = std::env::temp_dir()
+        .join(format!("lily-generation-tag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), toy().inner.to_string(false).unwrap())
+        .unwrap();
+    std::fs::write(dir.join("chat_template.jinja"), QWEN4_ASSISTANT_TURNS).unwrap();
+    let standalone = Tokenizer::from_model_dir(&dir);
+    std::fs::remove_file(dir.join("chat_template.jinja")).unwrap();
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::json!({"chat_template": QWEN4_ASSISTANT_TURNS}).to_string(),
+    )
+    .unwrap();
+    let inline = Tokenizer::from_model_dir(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    for tok in [standalone, inline] {
+        assert_eq!(
+            tok.unwrap().render(&chat(&messages)).unwrap(),
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+    }
+}
+
+/// Renders `template` through a tokenizer, with one user message.
+fn render_generation(template: &str) -> Result<String> {
+    let tok =
+        Tokenizer::new(toy().inner, &serde_json::Value::Null, template.to_owned())?;
+    tok.render(&chat(&[serde_json::json!({"role": "user", "content": "hi"})]))
+}
+
+#[test]
+fn generation_tags_keep_their_whitespace_control() {
+    for (template, want) in [
+        ("A \n{% generation %} \nB\n {% endgeneration %}\n C", "A \n \nB\n \n C"),
+        ("A \n{%- generation %} \nB\n {%- endgeneration %}\n C", "A \nB\n C"),
+        ("A \n{% generation -%} \nB\n {% endgeneration -%}\n C", "A \nB\n C"),
+        ("A \n{%- generation -%} \nB\n {%- endgeneration -%}\n C", "ABC"),
+        ("A \n{%+ generation +%} \nB\n {%+ endgeneration +%}\n C", "A \n \nB\n \n C"),
+        ("A {%-generation-%} B {%-endgeneration-%} C", "ABC"),
+        ("A {%-\n  generation\n-%} B {%-\tendgeneration\t-%} C", "ABC"),
+    ] {
+        assert_eq!(render_generation(template).unwrap(), want, "{template:?}");
+    }
+}
+
+/// Only the statement is translated, never the same text in a string, a
+/// comment, a `raw` block or plain output, nor a name that contains it.
+#[test]
+fn generation_tags_outside_statements_stay_text() {
+    for (template, want) in [
+        (
+            r#"{{ "{% generation %}" }}{% generation %}{{ '{%- endgeneration -%}' }}{% endgeneration %}"#,
+            "{% generation %}{%- endgeneration -%}",
+        ),
+        (
+            r#"{% if "{% generation %}" != 'x' %}{% generation %}a{% endgeneration %}{% endif %}"#,
+            "a",
+        ),
+        (
+            r#"{{ "\"{% generation %}" }}{% generation %}{% endgeneration %}"#,
+            "\"{% generation %}",
+        ),
+        ("{# {% generation %} #}{% generation %}a{% endgeneration %}", "a"),
+        (
+            "{% raw %}{% generation %}{% endraw %}{% generation %}é{% endgeneration %}",
+            "{% generation %}é",
+        ),
+        (
+            "generation %}{% generation %} endgeneration{% endgeneration %}",
+            "generation %} endgeneration",
+        ),
+        (
+            "{% set generation = 'g' %}{% generation %}{{ generation }}{% endgeneration %}",
+            "g",
+        ),
+    ] {
+        assert_eq!(render_generation(template).unwrap(), want, "{template}");
+    }
+}
+
+/// As in transformers, the block reads outer variables and its own `set`
+/// ends with it; loops and conditions nest around and inside it.
+#[test]
+fn generation_blocks_nest_and_scope_like_transformers() {
+    assert_eq!(
+        render_generation(
+            "{% set x = 1 %}{% generation %}{{ x }}{% set x = 2 %}{{ x }}\
+             {% endgeneration %}{{ x }}"
+        )
+        .unwrap(),
+        "121"
+    );
+    assert_eq!(
+        render_generation(
+            "{% for i in range(3) %}{% if i != 1 %}{% generation %}\
+             {% for j in range(2) %}{% if j %}[{{ i }}{{ j }}{{ loop.last }}]{% endif %}\
+             {% endfor %}{{ loop.index }}{% endgeneration %}{% else %}-{% endif %}{% endfor %}"
+        )
+        .unwrap(),
+        "[01True]1-[21True]3"
+    );
+}
+
+#[test]
+fn broken_generation_blocks_and_other_unknown_tags_are_refused() {
+    for template in [
+        "{% generation %}a",
+        "a{% endgeneration %}",
+        "{% if true %}{% generation %}a{% endif %}{% endgeneration %}",
+        "{% generation %}a{% endgeneration %}{% generations %}",
+    ] {
+        let err = render_generation(template).expect_err(template);
+        assert!(err.to_string().contains("compiling the checkpoint's"), "{err:#}");
+    }
+}
