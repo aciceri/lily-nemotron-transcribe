@@ -176,13 +176,22 @@ impl Held {
         }
     }
 
-    /// Drops the jobs whose client left; returns how many.
-    fn drop_cancelled(&mut self) -> usize {
+    /// Drops the jobs whose client left (`cancelled`); returns how many.
+    /// Each job is asked only once: a client can leave at any moment, and
+    /// the count of the oldest job has to go exactly when that job does.
+    fn drop_cancelled(&mut self, mut cancelled: impl FnMut(&Job) -> bool) -> usize {
         let before = self.jobs.len();
-        if self.jobs.front().is_some_and(|job| job.sink.cancelled()) {
+        let mut oldest = true;
+        let mut oldest_left = false;
+        self.jobs.retain(|job| {
+            let left = cancelled(job);
+            oldest_left |= left && oldest;
+            oldest = false;
+            !left
+        });
+        if oldest_left {
             self.passed = 0;
         }
-        self.jobs.retain(|job| !job.sink.cancelled());
         before - self.jobs.len()
     }
 }
@@ -206,7 +215,7 @@ impl EngineQueue {
             return None;
         }
         let mut held = self.held();
-        for _ in 0..held.drop_cancelled() {
+        for _ in 0..held.drop_cancelled(|job| job.sink.cancelled()) {
             self.left();
         }
         if !free_row {

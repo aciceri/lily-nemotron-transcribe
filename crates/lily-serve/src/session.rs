@@ -2291,19 +2291,19 @@ impl<M: LanguageModel> SessionStore<M> {
 /// sessions and those in flight hold of `budget`.
 fn next_write(
     budget: usize,
-    taken: usize,
+    mut taken: usize,
     target: usize,
     sessions: impl IntoIterator<Item = (usize, bool)>,
 ) -> Option<usize> {
-    let mut room = budget.saturating_sub(taken);
     for (i, (bytes, writes)) in sessions.into_iter().enumerate() {
-        if room >= target {
+        // None while over budget: what is over has to go first.
+        if budget.checked_sub(taken).is_some_and(|room| room >= target) {
             return None;
         }
         if writes {
             return Some(i);
         }
-        room += bytes;
+        taken = taken.saturating_sub(bytes);
     }
     None
 }

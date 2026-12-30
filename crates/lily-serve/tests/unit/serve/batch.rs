@@ -716,6 +716,28 @@ fn a_client_that_left_no_longer_holds_up_the_queue() {
 }
 
 #[test]
+fn a_client_that_leaves_during_the_sweep_takes_its_count_along() {
+    let line = Line::new(16);
+    let _large = [line.send(90), line.send(80)];
+    let _small: Vec<_> = (0..MAX_PASSED).map(|_| line.send(5)).collect();
+    for _ in 0..MAX_PASSED {
+        assert_eq!(line.next(10), Some(5));
+    }
+    let mut held = line.queue.held();
+    assert!(held.barred());
+    // The client of the 90 leaves right after the sweep first looked at it.
+    let mut looked = false;
+    let mut leaving = |job: &Job| {
+        job.prepared.prompt.len() == 90 && std::mem::replace(&mut looked, true)
+    };
+    assert_eq!(held.drop_cancelled(&mut leaving), 0, "still there when asked");
+    assert!(held.barred(), "so its count stays");
+    assert_eq!(held.drop_cancelled(&mut leaving), 1);
+    assert_eq!(held.len(), 1);
+    assert!(!held.barred(), "nothing has passed the 80 yet");
+}
+
+#[test]
 fn held_jobs_keep_their_place_in_the_queue_limit() {
     let line = Line::new(2);
     let first = line.send(90);

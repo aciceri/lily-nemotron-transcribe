@@ -35,6 +35,10 @@ fn a_write_ahead_counts_the_sessions_in_flight_as_taken() {
     assert_eq!(next_write(20, 6 + 12, 6, [(3, false), (3, true)]), Some(1));
     // Over budget, as rows grow past their estimate.
     assert_eq!(next_write(20, 25, 3, sessions), Some(0));
+    // The first drop only pays part of what is over: 22 of 20 are taken.
+    assert_eq!(next_write(20, 25, 3, [(3, false), (3, true)]), Some(1));
+    // A drop that pays it all and makes the room is enough.
+    assert_eq!(next_write(20, 25, 3, [(8, false), (3, true)]), None);
 }
 
 #[test]
