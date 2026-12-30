@@ -92,6 +92,10 @@ struct Cli {
     /// `nvfp4` (block-16 packed
     /// E2M1 codes with one E4M3 scale byte per 16 values, ~1.9x smaller than
     /// q8, matching Qwen4's native QAT KV format; unsupported on Inkling 2),
+    /// `nvfp4h` (Qwen4 only: `nvfp4` with the key mean taken out, rows
+    /// Hadamard-rotated, and the first 16 and newest 256 tokens in bf16; 6 MB
+    /// more a session, drafts are verified as a line instead of a tree, not
+    /// with `--loop-sidecar`),
     /// or `bf16` (F16 on Inkling 2; not with the Qwen expert cache). Each
     /// format keeps its own disk tier directory, each with the full
     /// `--disk-cache-bytes`. The `LILY_KV_CACHE` environment variable
@@ -322,7 +326,7 @@ struct Cli {
     /// checkpoint files as requests route to them, which costs prefill and
     /// decode speed the more experts are left out; requests are served one
     /// at a time (--max-batch above 1 refuses to start), speculative
-    /// decoding stays on and K/V caches support q8, q4 and nvfp4. The
+    /// decoding stays on and K/V caches support q8, q4, nvfp4 and nvfp4h. The
     /// automatic native plan budgets one full session in memory. See
     /// docs/low-ram-experts.md. To try that mode on a bigger machine,
     /// LILY_MEMORY_GB=64 plans as if the machine had 64 GB.
@@ -841,6 +845,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(nvfp4.kv_cache, Some(KvFormat::Nvfp4));
+        let nvfp4h =
+            Cli::try_parse_from(["lily", "--model", "m", "--kv-cache", "nvfp4h"])
+                .unwrap();
+        assert_eq!(nvfp4h.kv_cache, Some(KvFormat::Nvfp4H));
         assert_eq!(
             nvfp4.cached_states,
             Some(lily::kernels::state_codec::CachedStates::Exact)

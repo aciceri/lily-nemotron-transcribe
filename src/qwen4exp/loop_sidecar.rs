@@ -318,6 +318,11 @@ impl QsaLayerSnap {
                     Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::F16)?),
                 )
             }
+            // Its bf16 ring and header would keep the last pass's row where
+            // the snapshots put back an earlier one.
+            KvFormat::Nvfp4H => {
+                bail!("--kv-cache nvfp4h does not run with a multi-pass --loop-sidecar")
+            }
             KvFormat::Nvfp4 => {
                 let groups = hd / crate::kernels::attention::KV_NVFP4_GROUP;
                 (
@@ -602,7 +607,7 @@ fn qsa_layer_snap_bytes(
                 .saturating_mul(DType::F16.size() as u64);
             vals.saturating_add(scales).saturating_mul(2)
         }
-        KvFormat::Nvfp4 => {
+        KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
             let groups =
                 (cfg.head_dim / crate::kernels::attention::KV_NVFP4_GROUP) as u64;
             let vals = kvh.saturating_mul(m).saturating_mul(hd / 2);

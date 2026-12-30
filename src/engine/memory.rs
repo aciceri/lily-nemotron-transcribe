@@ -444,7 +444,7 @@ pub fn budget_floor(format: KvFormat) -> usize {
         KvFormat::Bf16 => BUDGET_FLOOR_BF16_BYTES,
         KvFormat::Q8 => BUDGET_FLOOR_Q8_BYTES,
         KvFormat::Q4 => BUDGET_FLOOR_Q4_BYTES,
-        KvFormat::Nvfp4 => BUDGET_FLOOR_NVFP4_BYTES,
+        KvFormat::Nvfp4 | KvFormat::Nvfp4H => BUDGET_FLOOR_NVFP4_BYTES,
     }
 }
 

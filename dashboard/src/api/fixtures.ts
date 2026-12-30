@@ -978,6 +978,7 @@ export const settings: SettingsResponse = {
         "q8",
         "bf16",
         "nvfp4",
+        "nvfp4h",
         "q4"
       ],
       "help": null,

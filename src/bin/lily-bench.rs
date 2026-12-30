@@ -54,7 +54,8 @@ struct Cli {
     drafts_arg: Option<usize>,
     #[arg(skip)]
     drafts: usize,
-    /// Element format of the attention K/V caches (`bf16`, `q8`, `q4`, or `nvfp4`).
+    /// Element format of the attention K/V caches (`bf16`, `q8`, `q4`, `nvfp4`, or
+    /// `nvfp4h`).
     #[arg(long, default_value = "q8")]
     kv_cache: lily::kernels::attention::KvFormat,
     /// Storage format for cached GDN recurrent-state checkpoints (`exact` or `int8`).

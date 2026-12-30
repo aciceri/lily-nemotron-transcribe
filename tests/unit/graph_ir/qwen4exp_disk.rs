@@ -45,6 +45,7 @@ fn state(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Qwen4ExpGraphState> 
         cached_states: CachedStates::Exact,
         kv_heads: 1,
         head_dim: 32,
+        key_rope: (32, 10_000.0),
         ratio: 4,
     })
 }

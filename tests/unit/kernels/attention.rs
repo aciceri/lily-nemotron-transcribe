@@ -1405,7 +1405,7 @@ fn q8_caches_are_refused_where_no_q8_kernel_reads_them() {
     assert!(sdpa_decode(&ctx, &pass, &q, &q8, &bf, &out, 10, 1.0, scratch).is_err());
     assert!(sdpa_decode(&ctx, &pass, &q, &q8, &q8, &out, 8192, 1.0, scratch).is_err());
     // Values without their scales are not a cache.
-    let bare = Kv { values: &q8.values, scales: None };
+    let bare = Kv { values: &q8.values, scales: None, side: None };
     assert!(sdpa_decode(&ctx, &pass, &q, bare, bare, &out, 10, 1.0, scratch).is_err());
     pass.commit_wait().expect("commit");
 }
@@ -2336,11 +2336,13 @@ fn sdpa_decode_split64_gated_batch_matches_per_row_bitwise() {
                 values: Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d])
                     .expect("k"),
                 scales: None,
+                side: None,
             };
             let vc = KvCache {
                 values: Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d])
                     .expect("v"),
                 scales: None,
+                side: None,
             };
             let tqg = Tensor::from_f32(&ctx, &qg, &[m * nq * 2 * d]).expect("qg");
             let out_scr = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("scr");
@@ -2458,6 +2460,7 @@ fn sdpa_decode_split64_bf16_gated_rows_matches_per_row_bitwise() {
                         values: Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d])
                             .expect("k"),
                         scales: None,
+                        side: None,
                     }
                 })
                 .collect();
@@ -2470,6 +2473,7 @@ fn sdpa_decode_split64_bf16_gated_rows_matches_per_row_bitwise() {
                         values: Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d])
                             .expect("v"),
                         scales: None,
+                        side: None,
                     }
                 })
                 .collect();
@@ -3377,8 +3381,8 @@ fn check_sdpa_masked_bf16(
     let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[m, nq, d]).expect("q");
     let tk = Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d]).expect("k");
     let tv = Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
-    let k_cache = KvCache { values: tk, scales: None };
-    let v_cache = KvCache { values: tv, scales: None };
+    let k_cache = KvCache { values: tk, scales: None, side: None };
+    let v_cache = KvCache { values: tv, scales: None, side: None };
     let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out");
 
     let pass = ctx.begin().expect("pass");

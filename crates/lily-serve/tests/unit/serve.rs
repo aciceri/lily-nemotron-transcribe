@@ -163,12 +163,13 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
     const GB: usize = 1 << 30;
     let check =
         |f, small, bytes, batch| check_memory_options(f, small, bytes, batch, None);
-    use KvFormat::{Bf16, Nvfp4, Q8};
+    use KvFormat::{Bf16, Nvfp4, Nvfp4H, Q8};
     // Small-machine mode.
     assert!(check(Q8, true, None, None).is_ok());
     assert!(check(Q8, true, Some(GB), Some(1)).is_ok());
     assert!(check(Nvfp4, true, None, None).is_ok());
     assert!(check(Nvfp4, true, Some(GB), Some(1)).is_ok());
+    assert!(check(Nvfp4H, true, Some(GB), Some(1)).is_ok());
     assert!(check(Bf16, true, None, None).is_err());
     assert!(check(Q8, true, None, Some(2)).is_err());
     // Qwen4 supplies its own cache floor even when experts stream. Passing

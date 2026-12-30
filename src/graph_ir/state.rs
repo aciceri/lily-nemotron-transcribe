@@ -1823,6 +1823,7 @@ fn kv_format_row_bytes(format: KvFormat, head_dim: usize) -> Result<Vec<usize>> 
                 (head_dim / KV_NVFP4_GROUP) * DType::I8.size(),
             ])
         }
+        KvFormat::Nvfp4H => bail!("nvfp4h K/V caches are for Qwen4 only"),
     }
 }
 

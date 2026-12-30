@@ -533,6 +533,7 @@ pub fn attn_tree_prep(
         KvFormat::Q8 => "qwen4_attn_tree_prep_q8",
         KvFormat::Q4 => "qwen4_attn_tree_prep_q4",
         KvFormat::Nvfp4 => "qwen4_attn_tree_prep_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     let delta_i32 = crate::kernels::Rope::delta_i32(rope_delta)?;
@@ -618,6 +619,7 @@ pub fn sdpa_tree_gated(
         KvFormat::Q8 => "qwen4_sdpa_tree_split_q8",
         KvFormat::Q4 => "qwen4_sdpa_tree_split_q4",
         KvFormat::Nvfp4 => "qwen4_sdpa_tree_split_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let split_pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -813,6 +815,7 @@ pub fn qsa_tree_attention_gated(
         KvFormat::Q8 => "qwen4_qsa_tree_attn_split_q8",
         KvFormat::Q4 => "qwen4_qsa_tree_attn_split_q4",
         KvFormat::Nvfp4 => "qwen4_qsa_tree_attn_split_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let attn_pipe = ctx.pipeline(attn_kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -889,6 +892,7 @@ pub fn kv_idx_compact_tree(
         KvFormat::Q8 => "qwen4_kv_idx_compact_tree_q8",
         KvFormat::Q4 => "qwen4_kv_idx_compact_tree_q4",
         KvFormat::Nvfp4 => "qwen4_kv_idx_compact_tree_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -949,6 +953,8 @@ pub fn aux_compact_tree(
 pub fn supports_kv_format(format: KvFormat) -> Result<()> {
     match format {
         KvFormat::Bf16 | KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4 => Ok(()),
+        // Drafts then verify as a linear chain, which nvfp4h supports.
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     }
 }
 
