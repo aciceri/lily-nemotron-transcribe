@@ -218,6 +218,19 @@ pub struct ChatPrompt {
     pub reply_suffix: usize,
 }
 
+impl crate::spec::control::TextCodec for Tokenizer {
+    fn to_text(&self, ids: &[u32]) -> Option<String> {
+        self.decode(ids, true).ok()
+    }
+
+    /// Text a tool returned never spells a special token.
+    fn to_ids(&self, text: &str) -> Option<Vec<u32>> {
+        let mut ids = Vec::new();
+        self.encode_text(text, &mut ids).ok()?;
+        Some(ids)
+    }
+}
+
 impl Tokenizer {
     /// Loads `tokenizer.json` and the chat template from a checkpoint
     /// directory.

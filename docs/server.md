@@ -342,6 +342,11 @@ The single-request draft limit is unchanged.
   such as a rename, after seeing the same replacement twice in a copied
   span. The target model still verifies every proposal. Set
   `LILY_CONTEXT_COPY_SUBSTITUTE=0` to disable just this predictor.
+* A file quoted in a tool result as a JSON string, or with line numbers,
+  has other tokens than the code a model writes back. When a request that
+  decodes alone starts to repeat such a line, Lily decodes that part of the
+  prompt once and copies from its plain text. Set
+  `LILY_CONTEXT_COPY_UNESCAPE=0` to copy exact tokens only.
 * `LILY_BATCH_VERIFY=neural` is experimental. Where shared verification
   is available, it replaces the turn comparison with shared steps and
   can run the drafter separately for each request lacking predictions.
