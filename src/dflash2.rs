@@ -2137,7 +2137,7 @@ impl DFlash2Weights {
             )?;
             pass.level_barrier(&[&o_out])?;
             if let Some(aconv) = &layer.attention_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
@@ -2250,7 +2250,7 @@ impl DFlash2Weights {
                 &self.norm
             };
             if let Some(mconv) = &layer.mlp_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
@@ -2526,7 +2526,7 @@ impl DFlash2Weights {
             )?;
             pass.level_barrier(&[&o_out])?;
             if let Some(aconv) = &layer.attention_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
@@ -2638,7 +2638,7 @@ impl DFlash2Weights {
                 &self.norm
             };
             if let Some(mconv) = &layer.mlp_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
