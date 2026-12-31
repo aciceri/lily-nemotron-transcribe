@@ -28,6 +28,16 @@ JFK = ('And so my fellow Americans ask not what your country can do for you '
        'ask what you can do for your country')
 
 
+# Unset every measured knob on both sides before enabling one override.
+OVERRIDES = {
+    'mtp': 'LILY_NEMOTRON_TRANSCRIBE_MTP=1',
+    'grouped-off': 'LILY_RELU2_GROUPED=0',
+    'int8-off': 'LILY_INT8_MOE=0',
+    'staged-off': 'LILY_MAMBA2_STAGED=0',
+    'fa-off': 'LILY_FA_D128=0',
+}
+
+
 def reference(path):
     if path.suffix == '.nlp':
         with path.open(encoding='utf-8-sig') as f:
@@ -71,7 +81,7 @@ def cases(args):
 
 
 def command(args, item, engine):
-    lily = engine == 'lily'
+    lily = engine != 'nemo'
     audio = str(item['audio'])
     cmd = ([str(args.lily), '--encoder', str(args.encoder), '--context', str(args.context)]
            if lily else [str(args.nemo), 'transcribe', audio, '--salm-encoder', str(args.encoder),
@@ -90,6 +100,15 @@ def command(args, item, engine):
             cmd.append('--diarize')
     if lily:
         cmd.append(audio)
+    if args.compare:
+        env = ['env', '-u', 'LILY_TRANSCRIBE_MTP_STATS']
+        for setting in OVERRIDES.values():
+            env += ['-u', setting.split('=')[0]]
+        if args.compare == 'mtp':
+            env.append('LILY_TRANSCRIBE_MTP_STATS=1')
+        if engine != 'lily':
+            env.append(OVERRIDES[engine])
+        return env + cmd
     return cmd
 
 
@@ -143,6 +162,31 @@ def speed(seconds, duration):
     return dict(seconds=seconds, rtf=seconds / duration, rtfx=duration / seconds if seconds else None)
 
 
+def spread(values):
+    return dict(median=statistics.median(values), min=min(values), max=max(values))
+
+
+def comparisons(rows):
+    # Never pool timings across clips, even if they share a dataset.
+    by_case = defaultdict(dict)
+    for row in rows:
+        trials = by_case[row['id']]
+        trials.setdefault(row['trial'], {})[row['engine']] = dict(row['stages'], wall=row['wall'])
+    for case, trials in by_case.items():
+        first = next(iter(trials.values()))
+        variant, = first.keys() - {'lily'}
+        metrics = {}
+        for stage in ['wall', 'encode_s', 'prefill_s', 'decode_s', 'inference_s']:
+            a, b = [[pair[arm].get(stage, {}).get('seconds') for pair in trials.values()]
+                    for arm in ('lily', variant)]
+            if not all(a) or not all(b):
+                continue
+            ratios = [x / y for x, y in zip(a, b)]
+            metrics[stage] = dict(default_s=spread(a), variant_s=spread(b),
+                                  speedup=spread(ratios), variant_wins=sum(r > 1 for r in ratios))
+        yield dict(id=case, variant=variant, pairs=len(trials), timings=metrics)
+
+
 def summarize(rows):
     groups = defaultdict(list)
     for row in rows:
@@ -151,7 +195,7 @@ def summarize(rows):
     for (dataset, engine), runs in groups.items():
         result = dict(dataset=dataset, engine=engine, runs=len(runs),
                       rtf=sum(r['wall']['seconds'] for r in runs) / sum(r['duration'] for r in runs))
-        for against in ('truth', 'vs_nemo'):
+        for against in ('truth', 'vs_nemo', 'vs_default'):
             scores = [r[against] for r in runs if against in r]
             if not scores:
                 continue
@@ -186,8 +230,11 @@ def main(argv=None):
     p.add_argument('--long', type=Path, help='append a WAV for parity only')
     p.add_argument('--long-language', default='en')
     p.add_argument('--only', action='append', help='case ID; repeatable')
-    p.add_argument('--engine', choices=['both', 'lily', 'nemo'], default='both')
-    p.add_argument('--repeat', type=int, default=1)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--engine', choices=['both', 'lily', 'nemo'], default='both')
+    mode.add_argument('--compare', choices=OVERRIDES,
+                      help='pair default lily with one variant; one extra unscored warmup pair')
+    p.add_argument('--repeat', type=int, help='measured trials (default 4 with --compare, else 1)')
     p.add_argument('--timeout', type=float, default=3600)
     p.add_argument('--lily', type=Path, default=ROOT / 'target/release-test/lily-transcribe')
     p.add_argument('--nemo-root', type=Path, default=NEMO)
@@ -200,6 +247,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     args.nemo = args.nemo or args.nemo_root / 'build/cpu-server/bin/nemo-speech'
     engines = ['lily', 'nemo'] if args.engine == 'both' else [args.engine]
+    if args.compare:
+        engines = ['lily', args.compare]
+    if args.repeat is None:
+        args.repeat = 4 if args.compare else 1
     items = [c for c in cases(args) if not args.only or c['id'] in args.only]
     ids = {c['id'] for c in items}
     if not 1 <= args.context <= 73728:
@@ -222,20 +273,21 @@ def main(argv=None):
                 print(shlex.join(cmd))
     if not args.out:
         return
-    for path in (args.model, args.encoder, *(getattr(args, e) for e in engines)):
+    binaries = {e: args.nemo if e == 'nemo' else args.lily for e in engines}
+    for path in (args.model, args.encoder, *binaries.values()):
         if not path.is_file():
             p.error(f'missing file: {path}')
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     for item in items:
         item['sha256'] = digest(item['audio'])
-    plan = dict(cases=items, args=vars(args), binaries={e: digest(getattr(args, e)) for e in engines},
+    plan = dict(cases=items, args=vars(args), binaries={e: digest(path) for e, path in binaries.items()},
                 model_bytes=[m.stat().st_size for m in (args.model, args.encoder)])
     (args.out / 'plan.json').write_text(json.dumps(plan, default=str, indent=2))
     rows = []
     with (args.out / 'runs.jsonl').open('w') as report:
         for item in items:
             duration = item['duration']
-            for trial in range(1, args.repeat + 1):
+            for trial in range(0 if args.compare else 1, args.repeat + 1):
                 pair = {}
                 for engine in engines if trial % 2 else reversed(engines):
                     stem = args.out / f"{item['id']}-{trial}-{engine}"
@@ -259,8 +311,26 @@ def main(argv=None):
                     if engine == 'lily' and 'nemo' in pair:
                         row['vs_nemo'] = score(pair['nemo'][0], hyp, translation)
                         row['wall_speedup'] = pair['nemo'][1] / wall
+                    if args.compare:
+                        row['warmup'] = trial == 0
+                        if engine == 'mtp':
+                            log = (args.out / f"{item['id']}-{trial}-mtp.log").read_text()
+                            counts = re.findall(r'SALM MTP: drafted=(\d+) accepted=(\d+)', log)
+                            if not counts:
+                                raise ValueError('no MTP statistics; check the model and device')
+                            row['mtp'] = [dict(drafted=int(d), accepted=int(a)) for d, a in counts]
+                        if engine != 'lily':
+                            baseline = pair['lily'][0]
+                            row['vs_default'] = score(baseline, hyp, translation)
+                            row['matches_default'] = {k: hyp.get(k) == baseline.get(k)
+                                                      for k in ('text', 'words', 'segments', 'usage',
+                                                                'finish_reason')}
                     print(json.dumps(row, allow_nan=False), file=report, flush=True)
-                    rows.append(row)
+                    if trial:
+                        rows.append(row)
+    if args.compare:
+        results = json.dumps(list(comparisons(rows)), indent=2, allow_nan=False)
+        (args.out / 'pairs.json').write_text(results + '\n')
     summary = json.dumps(summarize(rows), indent=2, allow_nan=False)
     (args.out / 'summary.json').write_text(summary + '\n')
     print(summary)

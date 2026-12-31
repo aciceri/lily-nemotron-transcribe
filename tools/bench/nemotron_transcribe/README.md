@@ -47,6 +47,36 @@ Exit 75 means busy: retry later in a fresh directory. Don't run other model
 loads concurrently. A failed CLI or timeout (default 3600 s per file) stops
 the run; inspect its log. Dry runs inspect references and WAV headers only.
 
+## Same-binary comparisons
+
+Use `--compare` instead of `--engine` for two lily configurations. For example:
+
+```sh
+python3 "$B/bench.py" --compare mtp --out "$R/mtp"  # JFK and AMI
+for variant in mtp grouped-off int8-off staged-off fa-off; do
+    python3 "$B/bench.py" --manifest "$E/cases.jsonl" --only long \
+        --compare "$variant" --repeat 4 --out "$R/long-$variant" || break
+done
+```
+
+A is the default. B enables native MTP or disables **one** of grouped
+ReLU² experts, grouped INT8, staged Mamba2 or head-dimension-128 flash
+attention respectively. Both processes clear these five environment overrides;
+other tuning is inherited. Verify device support and route eligibility before
+interpreting the timings. Follow the [performance method](../../../docs/performance.md#method)
+for power, fans and noise. The script does not change machine settings.
+
+Each case starts with a BA warmup (trial 0), followed by four measured pairs
+by default (AB, BA, AB, BA). Inspect `runs.jsonl`, including warmup, for
+`matches_default` (exact JSON field comparisons), `vs_default` (normalized
+scores against A), usage and finish reason. MTP runs also record drafted and
+accepted counts for each decode; missing MTP diagnostics abort the comparison.
+Check stability across repeats and inspect changed outputs before comparing
+decode times. `summary.json` and per-case `pairs.json` exclude warmup. The
+latter reports median and range of seconds, paired speedup (A seconds / B
+seconds, so **above 1 favors B**) and B win counts for wall and available
+nonzero stages. These are elapsed times, not fixed-token throughput.
+
 ## Results
 
 `plan.json` records commands, arguments, references, binary and audio SHA-256

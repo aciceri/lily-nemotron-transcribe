@@ -66,6 +66,15 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(metrics.chrf('ciao', ''), 0)
         self.assertAlmostEqual(metrics.chrf('ab', 'ac'), 25)
 
+    def test_pair_ratios_follow_trial_not_order(self):
+        rows = [dict(id='case', trial=t, engine=e, wall={'seconds': s}, stages={})
+                for t, e, s in [(1, 'lily', 2), (1, 'mtp', 1), (2, 'mtp', 8), (2, 'lily', 4)]]
+        result, = bench.comparisons(rows)
+        self.assertEqual(list(result['timings']), ['wall'])
+        wall = result['timings']['wall']
+        self.assertEqual(wall['variant_wins'], 1)
+        self.assertEqual(wall['speedup'], dict(median=1.25, min=.5, max=2))
+
     def test_summary_is_micro_averaged(self):
         rows = [dict(engine='lily', dataset='x', duration=2, wall={'seconds': 1}, stages={},
                      truth=dict(errors=e, ref_tokens=n)) for e, n in [(1, 1), (0, 9)]]
@@ -124,6 +133,60 @@ class RunnerTests(unittest.TestCase):
             bench.main(['--nemo-root', str(self.root), '--long', str(self.wav)])
         self.assertEqual(len(output.getvalue().splitlines()), 6)
         self.assertEqual(output.getvalue().count('--diarize'), 2)
+
+    def test_compare(self):
+        cli = self.root / 'lily'
+        cli.write_text(f'''#!/usr/bin/env python3
+import json, os, sys
+assert 'LILY_INT8_MOE' not in os.environ
+mtp = os.environ.get('LILY_NEMOTRON_TRANSCRIBE_MTP') == '1'
+assert os.environ['LILY_TRANSCRIBE_MTP_STATS'] == '1'
+if mtp:
+    print('SALM MTP: drafted=8 accepted=6', file=sys.stderr)
+with open({str(self.root / 'order')!r}, 'a') as log:
+    print('B' if mtp else 'A', file=log)
+print(json.dumps(dict(text='hello' if mtp else 'Hello',
+                      timings={{'decode_s': 1 if mtp else 2}})))
+''')
+        cli.chmod(0o700)
+        args = self.args + ['--out', str(self.out), '--compare', 'mtp', '--lily', str(cli),
+                            '--model', str(self.wav), '--encoder', str(self.wav)]
+        with patch.dict('os.environ', LILY_INT8_MOE='0', LILY_NEMOTRON_TRANSCRIBE_MTP='1'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            bench.main(args)
+        self.assertEqual((self.root / 'order').read_text().split(), list('BAABBAABBA'))
+        rows = [json.loads(line) for line in (self.out / 'runs.jsonl').read_text().splitlines()]
+        self.assertEqual(sum(r['warmup'] for r in rows), 2)
+        self.assertEqual(rows[0]['mtp'], [dict(drafted=8, accepted=6)])
+        self.assertEqual(rows[0]['vs_default']['wer'], 0)
+        self.assertFalse(rows[0]['matches_default']['text'])
+        self.assertEqual([r['runs'] for r in json.loads((self.out / 'summary.json').read_text())], [4, 4])
+        result, = json.loads((self.out / 'pairs.json').read_text())
+        self.assertEqual(result['timings']['decode_s']['variant_wins'], 4)
+        self.assertEqual(result['timings']['decode_s']['speedup']['median'], 2)
+
+    def test_compare_rejects_silent_mtp_fallback(self):
+        def fake(cmd, engine, stem, timeout):
+            Path(f'{stem}.log').write_text('')
+            return {'text': 'hello'}, 1
+
+        args = self.args + ['--out', str(self.out), '--compare', 'mtp', '--lily', str(self.wav),
+                            '--model', str(self.wav), '--encoder', str(self.wav)]
+        with patch('bench.invoke', side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, 'no MTP statistics'):
+                bench.main(args)
+        self.assertFalse((self.out / 'pairs.json').exists())
+
+    def test_disabled_variants(self):
+        for name, setting in bench.OVERRIDES.items():
+            if name == 'mtp':
+                continue
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bench.main(self.args + ['--compare', name])
+            a, b = out.getvalue().splitlines()
+            self.assertNotIn(setting, a)
+            self.assertIn(setting, b)
+            self.assertEqual(b.replace(setting + ' ', ''), a)
 
     def test_paired_cli(self):
         args = self.args + ['--out', str(self.out), '--repeat', '2']

@@ -285,6 +285,16 @@ before attributing a speed difference to a numerically equivalent run.
 Use `lily-probe --follow` for a fixed-token decoder comparison. It does
 not exercise the audio encoder.
 
+Use the speech harness's `--compare` modes on a short utterance, a meeting
+and a multi-window recording. The native MTP verifier always takes per-slot
+expert reductions, even if the prompt is grouped: a rounding change at a
+tie can change an accepted token. Check both draft counts and exact output.
+The graph tests `runner_relu2_boundary` and `runner_d128_boundary` cover
+routing; kernel tests compare against scalar references at tile edges.
+Revisit the thresholds when matrix capabilities, quantization or verifier
+batch sizes change. For the encoder, `LILY_PEE_GEMM_REF=1` forces the scalar
+GEMM route; compare against the default with identical filterbank inputs.
+
 ## Reproducing this
 
 ### Measuring repeated edits
