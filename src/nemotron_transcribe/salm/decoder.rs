@@ -201,7 +201,15 @@ impl Decoder {
         let start = Instant::now();
         self.state.reset()?;
         self.scratch.begin_request();
-        self.state.ensure_capacity(ctx, prompt.tokens.len() + prompt.budget + 1)?;
+        // Reserve only the original admission budget. Ordinary recordings
+        // should not pay for unused dense-speech headroom. The generic MTP
+        // verifier grows both caches before each batch, including lookahead.
+        let reserve = policy::output_budget(
+            result.duration_s,
+            policy::BudgetLimits::new(self.context as i64),
+        )? as usize;
+        let initial = prompt.tokens.len() + reserve.min(prompt.budget) + 1;
+        self.state.ensure_capacity(ctx, initial)?;
         // prefill_until_media intentionally requests LogitsMode::None.
         // Leave the final suffix id out and run it through the ordinary
         // one-token path to get the first prediction at exactly that row.
@@ -319,6 +327,10 @@ impl Decoder {
     }
 
     fn step(&mut self, ctx: &MetalContext, input: u32, step: usize) -> Result<()> {
+        // Each previous pass has finished before we can replace KV buffers.
+        if self.state.pos() == self.state.capacity() {
+            self.state.ensure_capacity(ctx, self.state.pos() + 1)?;
+        }
         // submit_decode embeds the device slot, not its host argument.
         // The last prompt id and any CPU-selected id must land there too.
         let slot = step % 2;

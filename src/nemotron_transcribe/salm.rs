@@ -68,9 +68,7 @@ impl SpeechOptions {
         {
             return Err(PolicyError::new(error).into());
         }
-        let budget =
-            policy::output_budget(seconds, policy::BudgetLimits::new(context as i64))?
-                as usize;
+        let budget = policy::generation_budget(seconds, context as i64)? as usize;
         match self.max_tokens {
             Some(0) => Err(PolicyError::with_param(
                 "max_tokens must be positive",

@@ -6,7 +6,7 @@
 
 use super::PolicyError;
 
-/// Largest output budget a request may get.
+/// NeMo reference ceiling for the minimum admission budget.
 pub const MAX_OUTPUT_TOKENS: i64 = 21664;
 /// Longest accepted audio, in seconds.
 pub const MAX_DURATION_SECONDS: f64 = 3600.0;
@@ -58,7 +58,7 @@ fn required_output_tokens(seconds: f64) -> Result<i64, PolicyError> {
     Ok((py_ceil(seconds * 6.0 - 1e-9) + 24).max(24))
 }
 
-/// `max_tokens` of every decode of a `seconds`-long upload (the duration at
+/// Reference admission budget of a `seconds`-long upload (the duration at
 /// its original rate). Errors, in this order: invalid limits, an invalid
 /// duration, a budget above the configured maximum, and audio rows + 128 +
 /// budget beyond the context.
@@ -83,6 +83,20 @@ pub fn output_budget(seconds: f64, limits: BudgetLimits) -> Result<i64, PolicyEr
         )));
     }
     Ok(required)
+}
+
+/// Keep NeMo's admission threshold, but let dense speech and speaker tags
+/// consume spare context without restarting a potentially streamed decode.
+/// The decoder also clamps against the actual tokenized prompt and EOS slot.
+pub(crate) fn generation_budget(
+    seconds: f64,
+    context: i64,
+) -> Result<i64, PolicyError> {
+    let limits = BudgetLimits::new(context);
+    output_budget(seconds, limits)?;
+    let available = context - audio_prompt_tokens(seconds)? - 128;
+    let dense = py_ceil(seconds * 12.0 - 1e-9) + 24;
+    Ok(dense.min(available))
 }
 
 /// printf `%.{precision}f`: Rust's fixed-precision formatting rounds the

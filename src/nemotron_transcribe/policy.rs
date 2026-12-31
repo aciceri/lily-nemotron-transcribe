@@ -26,6 +26,7 @@
 //! and the HTTP layer recovers it with `downcast_ref::<PolicyError>()`.
 
 mod budget;
+pub(crate) use budget::generation_budget;
 mod guards;
 mod letter_mark;
 mod prompt;

@@ -40,7 +40,10 @@ or memory settings. Without `--speech-encoder` the regular server is unchanged.
 - Audio is downmixed and resampled to mono 16 kHz. Send at least 20 ms,
   at most one hour, sampled at 8–96 kHz. An hour needs 66,752 context
   tokens (45,000 audio rows, 128 prompt tokens and 21,624 output tokens).
-  The 73,728 default matches NeMo; 65,536 would reject that upload. Smaller
+  These are admission requirements, not a hard cap on dense speech. Lily
+  allows up to 12 output tokens per second plus 24, bounded by the remaining
+  context. The 73,728 default leaves a nominal 28,600 output tokens for an
+  hour; 65,536 would reject that upload. Smaller
   contexts or limited memory may require splitting long recordings.
 - Errors are JSON under `error` with `message`, `type`, `param` and `code`.
   Common statuses: 400 invalid option or malformed input, 401 missing or

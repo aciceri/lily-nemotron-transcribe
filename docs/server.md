@@ -20,7 +20,13 @@ See the [speech guide](nemotron-transcribe.md) for setup and the
 from [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF).
 The CLI defaults to the NeMo-Speech.cpp speech context of 73,728 tokens.
 One hour reserves 45,000 audio tokens, 128 instruction tokens and 21,624
-output tokens. A smaller context can reject a recording before decoding.
+output tokens for admission. A smaller context can reject a recording before
+decoding. For dense speech Lily can spend spare context up to 12 tokens per
+second plus 24, instead of stopping at NeMo's six-per-second admission
+budget. `--max-tokens` can lower that limit, not bypass admission. If JSON
+reports `finish_reason: "length"`, split the recording or increase context
+when context is the limiting factor. Aligned words do not guarantee that the
+decoder reached the end of the audio.
 
 ```sh
 lily-transcribe --model "$DECODER" --encoder "$ENCODER" --diarize --format json meeting.wav

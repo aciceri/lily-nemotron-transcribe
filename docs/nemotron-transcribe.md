@@ -26,7 +26,10 @@ Omit `--language` for automatic detection. Use `--diarize` for speaker tags,
 [CLI reference](server.md#offline-speech-cli-in-development) for limits and
 output fields. Test on a short recording first. Long recordings need room for
 both the acoustic prompt and the output; the weight file size alone does not
-predict peak memory use.
+predict peak memory use. For dense speech, check JSON `finish_reason` for
+`length` before using the transcript. Lily uses spare context for extra
+speaker tags and text in one pass so a streaming client never receives
+a replayed prefix.
 
 ## Serve an agent
 
