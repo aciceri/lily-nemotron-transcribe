@@ -4701,6 +4701,14 @@ impl<'a> ComputePass<'a> {
         if full { self.close_segment(false) } else { Ok(()) }
     }
 
+    /// Ends the open command buffer here, so what follows is a job of its
+    /// own. For a pass whose dispatches are so long that a full batch of them
+    /// ([`CONCURRENT_BATCH`]) can outlast the time the kernel driver gives a
+    /// job. The order and the barriers of the pass stay as they are.
+    pub fn end_job(&self) -> Result<()> {
+        self.close_segment(false)
+    }
+
     /// Says that the pass as a whole runs for milliseconds, far inside the
     /// time the kernel driver gives a job: it then goes to the queue as one
     /// command buffer (one per part between its waits and signals), not in
