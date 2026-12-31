@@ -181,6 +181,7 @@
     defined(KERNEL_glm53_gemv_iq2_s_m2) || \
     defined(KERNEL_glm53_gemv_iq2_s_m3) || defined(KERNEL_glm53_gemv_iq2_s_m4)
 #define GEMV_TYPE GLM53_IQ2_S
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_mxfp4_m1) || defined(KERNEL_glm53_gemv_mxfp4_m2) || \
     defined(KERNEL_glm53_gemv_mxfp4_m3) || defined(KERNEL_glm53_gemv_mxfp4_m4)
 #define GEMV_TYPE GLM53_MXFP4
@@ -196,18 +197,22 @@
 #elif defined(KERNEL_glm53_gemv_iq2_xs_m1) || defined(KERNEL_glm53_gemv_iq2_xs_m2) || \
     defined(KERNEL_glm53_gemv_iq2_xs_m3) || defined(KERNEL_glm53_gemv_iq2_xs_m4)
 #define GEMV_TYPE GLM53_IQ2_XS
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_iq3_xxs_m1) || defined(KERNEL_glm53_gemv_iq3_xxs_m2) || \
     defined(KERNEL_glm53_gemv_iq3_xxs_m3) || defined(KERNEL_glm53_gemv_iq3_xxs_m4)
 #define GEMV_TYPE GLM53_IQ3_XXS
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_iq3_s_m1) || defined(KERNEL_glm53_gemv_iq3_s_m2) || \
     defined(KERNEL_glm53_gemv_iq3_s_m3) || defined(KERNEL_glm53_gemv_iq3_s_m4)
 #define GEMV_TYPE GLM53_IQ3_S
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_iq1_s_m1) || defined(KERNEL_glm53_gemv_iq1_s_m2) || \
     defined(KERNEL_glm53_gemv_iq1_s_m3) || defined(KERNEL_glm53_gemv_iq1_s_m4)
 #define GEMV_TYPE GLM53_IQ1_S
 #elif defined(KERNEL_glm53_gemv_iq1_m_m1) || defined(KERNEL_glm53_gemv_iq1_m_m2) || \
     defined(KERNEL_glm53_gemv_iq1_m_m3) || defined(KERNEL_glm53_gemv_iq1_m_m4)
 #define GEMV_TYPE GLM53_IQ1_M
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_iq4_xs_m1) || defined(KERNEL_glm53_gemv_iq4_xs_m2) || \
     defined(KERNEL_glm53_gemv_iq4_xs_m3) || defined(KERNEL_glm53_gemv_iq4_xs_m4)
 #define GEMV_TYPE GLM53_IQ4_XS

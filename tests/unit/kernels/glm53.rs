@@ -5567,7 +5567,9 @@ fn low_bit_projection_rows_match_one_row_and_cpu() -> Result<()> {
         ys.iter().map(Tensor::to_f32).collect()
     };
     let single = (0..16).map(|i| project(i, 1)).collect::<Result<Vec<_>>>()?;
-    for m in [1, 4, 5, 8, 9, 16, 17] {
+    // Collect the differences, so that one type does not hide the others.
+    let mut differing = Vec::new();
+    for m in [1, 2, 3, 4, 5, 8, 9, 16, 17] {
         let got = project(0, m)?;
         for (s, (w, cpu)) in weights.iter().enumerate() {
             if m > 16 {
@@ -5580,14 +5582,21 @@ fn low_bit_projection_rows_match_one_row_and_cpu() -> Result<()> {
                 x[..m * cols].chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
             assert_close(&got[s], &want, 1e-3, 1e-4);
             for (i, row) in got[s].chunks_exact(w.rows).enumerate() {
-                crate::cpu_ref::assert_same_bits::<4>(
-                    bytemuck::cast_slice(row),
-                    bytemuck::cast_slice(&single[i][s]),
-                    format_args!("{:?} m={m} row={i}", w.ty),
-                );
+                let differ = row
+                    .iter()
+                    .zip(&single[i][s])
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                if differ > 0 {
+                    differing.push(format!(
+                        "{:?} m={m} row={i}: {differ} of {} differ",
+                        w.ty, w.rows
+                    ));
+                }
             }
         }
     }
+    assert!(differing.is_empty(), "{}", differing.join("\n"));
     Ok(())
 }
 
