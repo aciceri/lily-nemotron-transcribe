@@ -295,6 +295,13 @@ context) and `Qwen4-35B-A3B` (40 layers, 256 experts, top-8):
   the shared LM head (or a narrow/Q4 draft head). During prefill and batched
   decode catch-up, execution stops once the head's KV/indexer caches are
   updated.
+- **Unread last layer:** a prefill chunk whose hidden rows nobody reads ends the
+  trunk in the same way. Its last layer projects and stores its KV/indexer rows
+  and skips attention, the output projection and the MoE, which leaves the
+  session bit for bit as a full layer does. Logits, a draw, a loaded MTP head, a
+  looped core and a DFlash2 tap on that layer keep it whole
+  (`last_rows_read` in `qwen4exp_exec/forward.rs`). The dual-chunk ANE pipeline
+  always runs it whole.
 
 The other 7 generation families (`qwen36` / Agnes 3.0 / Qwen3.5, `gemma4`,
 `glimmer`, `glm53`, `deepseek4`, `inkling2`, `mistral5`) have dedicated per-model
