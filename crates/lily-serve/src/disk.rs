@@ -913,6 +913,27 @@ impl DiskStore {
         )))
     }
 
+    /// Opens what a restore of `id` at `pos` reads: the per-token cache file
+    /// and the checkpoint. The entry counts as just used from here (in
+    /// memory only), but nothing pins it: the files stay readable while they
+    /// are open, also when the tier deletes the entry meanwhile.
+    pub(super) fn open_restore(
+        &mut self,
+        id: &str,
+        pos: usize,
+    ) -> Result<(File, File)> {
+        let dir = self.dir.join(id);
+        let open = |name: &str| {
+            let path = dir.join(name);
+            File::open(&path).with_context(|| format!("opening {}", path.display()))
+        };
+        let files = (open(PREFIX)?, open(&format!("ckpt-{pos}.bin"))?);
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.last_used = now_secs();
+        }
+        Ok(files)
+    }
+
     /// Marks `id` as just used (in memory and in its meta file).
     pub fn touch(&mut self, id: &str) {
         let now = now_secs();

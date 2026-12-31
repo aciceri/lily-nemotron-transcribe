@@ -314,6 +314,11 @@ requests wait in the queue (`--queue`), with HTTP 503 when it fills. A
 request too large for the free cache budget lets up to four later ones that
 fit start first.
 
+A request whose session has to be read back from the disk cache does not
+stop the others: they decode on while a background thread reads it. The
+request's timings count that wait as time in the queue, and its log line
+names the read. A stop request answers it with 503, like a queued one.
+
 Qwen4 can decode up to four requests in one GPU pass, and on Linux Vulkan
 with DFlash2 supports wide batched verification up to 64 total packed rows
 (`LILY_BATCH_VERIFY_MAX_ROWS`, gated by the two-regime step-cost threshold

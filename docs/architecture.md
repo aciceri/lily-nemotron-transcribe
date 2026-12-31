@@ -512,6 +512,15 @@ recurrent-state checkpoints:
   writing the next resident session displaces an earlier copy in eviction
   order, idle writes pause until the next session release.
   All 8 generation backends support disk restore for base text checkpoints.
+- **Restore beside running requests:** with other requests decoding, a session
+  that is only on disk is read back on the `lily-restore` thread
+  (`SessionStore::start_restore`). The engine thread makes room, opens the
+  files and allocates the state without its zero fill
+  (`engine::new_state_to_fill`); the thread zeroes the buffers and reads the
+  files; the engine thread then restores the recurrent checkpoint and hands
+  the session to the ordinary lookup. The entry stays on disk until its
+  request is done, so a client that leaves during the read loses nothing. A
+  request that runs alone reads its session in place.
 
 ### Durable prefix entries
 
@@ -598,6 +607,10 @@ memory limits or `ExpertCache`):
   with their client, and wait for the next engine after a GPU fault.
 - **Prefill interleaving:** long prefills run one chunk at a time and yield to
   ongoing decode batches between chunks so interactive token latency stays low.
+- **Disk restores:** a request whose session has to come from the disk tier
+  keeps a row place and its bytes while the session is read back, and starts
+  once it is there. The other rows decode on and other requests may start;
+  one that needs the disk too waits, as there is one restore at a time.
 - **Adaptive shared-step vs speculative-turn scheduling:** when both shared
   steps and speculation are available, the scheduler benchmarks shared steps
   against per-request speculative turns and switches dynamically (plus shared

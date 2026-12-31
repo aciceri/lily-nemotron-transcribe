@@ -914,3 +914,23 @@ fn a_touch_replaces_the_meta_file_instead_of_rewriting_it() {
     assert!(!entry.join(META_NEW).exists());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn files_opened_for_a_restore_outlive_the_entry_and_mark_it_used() {
+    let root = temp_root("open-restore");
+    let mut store = DiskStore::open(&root, "fake", 1 << 30, 0).expect("open");
+    let tokens: Vec<u32> = (0..300).collect();
+    let id = store_fake(&mut store, &tokens, 1000, None).expect("kept");
+    store.entries[0].last_used = 1;
+    let (mut prefix, mut checkpoint) = store.open_restore(&id, 300).expect("open");
+    assert!(store.entries()[0].last_used > 1, "last in line for eviction");
+    assert!(store.open_restore(&id, 200).is_err(), "no checkpoint there");
+    // The tier may delete the entry at any moment after that.
+    store.remove(&id);
+    let (mut rows, mut position) = (Vec::new(), Vec::new());
+    prefix.read_to_end(&mut rows).expect("prefix");
+    checkpoint.read_to_end(&mut position).expect("checkpoint");
+    assert_eq!(rows, vec![7u8; 1000]);
+    assert_eq!(position, 300u64.to_le_bytes());
+    let _ = fs::remove_dir_all(&root);
+}
