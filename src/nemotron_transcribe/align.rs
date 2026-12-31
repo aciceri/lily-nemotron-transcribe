@@ -31,6 +31,11 @@
 //! contracts float expressions, which matches the reference's
 //! `-ffp-contract=off`; its explicit `fma`s are `mul_add` here.
 //!
+//! One extension to the reference: if speaker masking leaves an untagged
+//! transcript without a legal path, retry on the full CTC timeline and
+//! mark the words' speaker unknown. Both passes share the same emissions.
+//! Resource limits or cancellation make timings unavailable, not estimated.
+//!
 //! Text is `&str`: the decoder's text reaches this module as valid UTF-8, on
 //! which the reference's byte-level decoding equals `chars()`.
 
@@ -1091,10 +1096,24 @@ fn anchor_band_starts(
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BandedPath {
-    /// Target state per searched frame, all -1 when no path exists.
+    /// Target state per searched frame, all -1 when no path exists;
+    /// empty if a resource limit prevented searching.
     pub path: Vec<i32>,
     /// `-inf` when no path exists.
     pub score: f32,
+}
+
+// Limit the dense host arrays independently. A frame bound also covers the
+// linear path, anchor and row scratch even with a tiny compact vocabulary.
+const MAX_CTC_FRAMES: usize = 1 << 20;
+const MAX_EMISSION_BYTES: usize = 1 << 30;
+const MAX_TRACE_BYTES: usize = 512 << 20;
+
+fn trace_size(frames: usize, row_bytes: usize) -> Result<usize> {
+    frames
+        .checked_mul(row_bytes)
+        .filter(|&n| n <= MAX_TRACE_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("CTC traceback exceeds memory limit"))
 }
 
 /// NeMo's `_banded_ctc_search`: max-sum CTC over `positions` (indices of the
@@ -1111,6 +1130,20 @@ pub fn banded_ctc_search(
     prior: Option<&[f32]>,
     greedy: &[usize],
 ) -> BandedPath {
+    search_cancellable(log_probs, columns, labels, positions, prior, greedy, &|| false)
+        .unwrap_or_else(|_| BandedPath { path: Vec::new(), score: f32::NEG_INFINITY })
+}
+
+fn search_cancellable(
+    log_probs: &[f32],
+    columns: usize,
+    labels: &[usize],
+    positions: &[usize],
+    prior: Option<&[f32]>,
+    greedy: &[usize],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<BandedPath> {
+    ensure!(positions.len() <= MAX_CTC_FRAMES, "CTC path exceeds frame limit");
     let frames = positions.len() as i64;
     let states = labels.len() as i64;
     let mut out =
@@ -1121,20 +1154,21 @@ pub fn banded_ctc_search(
         states.min((0.10 * states as f64 + 100.0).ceil() as i64)
     };
     let width = states.min(2 * half + 1);
-    let target: Vec<usize> = labels.iter().skip(1).step_by(2).copied().collect();
-    let needed = target.len() + target.windows(2).filter(|w| w[0] == w[1]).count();
-    if (frames as usize) < needed || frames == 0 || states == 0 {
-        return out;
+    if positions.len() < minimum_frames(labels) || frames == 0 || states == 0 {
+        return Ok(out);
     }
+    let w = width as usize;
+    let row_bytes = w.div_ceil(4);
+    let bytes = trace_size(positions.len(), row_bytes)?;
+    let target: Vec<usize> = labels.iter().skip(1).step_by(2).copied().collect();
     let searched: Vec<usize> = positions.iter().map(|&p| greedy[p]).collect();
     let starts = anchor_band_starts(&searched, &target, states, half, width);
     let row =
         |t: usize| &log_probs[positions[t] * columns..(positions[t] + 1) * columns];
-    let w = width as usize;
     let mut previous = vec![f32::NEG_INFINITY; w];
     let mut padded = vec![f32::NEG_INFINITY; w + 4];
-    let row_bytes = w.div_ceil(4);
-    let mut pointers = vec![0u8; frames as usize * row_bytes];
+    ensure!(!cancelled(), "alignment cancelled");
+    let mut pointers = vec![0u8; bytes];
     for i in 0..w.min(2) {
         previous[i] = row(0)[labels[i]];
         if let Some(prior) = prior {
@@ -1152,6 +1186,9 @@ pub fn banded_ctc_search(
         }
     };
     for t in 1..frames as usize {
+        if t % 64 == 0 {
+            ensure!(!cancelled(), "alignment cancelled");
+        }
         let start = starts[t];
         let delta = start - starts[t - 1];
         padded[2..2 + w].copy_from_slice(&previous);
@@ -1196,10 +1233,13 @@ pub fn banded_ctc_search(
     }
     if end_state < 0 || !out.score.is_finite() {
         out.score = f32::NEG_INFINITY;
-        return out;
+        return Ok(out);
     }
     let mut state = end_state;
     for t in (0..frames as usize).rev() {
+        if t % 4096 == 0 {
+            ensure!(!cancelled(), "alignment cancelled");
+        }
         out.path[t] = state as i32;
         if t > 0 {
             let i = (state - starts[t]) as usize;
@@ -1207,7 +1247,7 @@ pub fn banded_ctc_search(
                 i64::from((pointers[t * row_bytes + (i >> 2)] >> (2 * (i & 3))) & 3);
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1302,7 +1342,7 @@ pub fn diarization_segments(
     time_offset: f64,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
-    if frames == 0 || speakers == 0 || activity10.len() < frames * speakers {
+    if frames == 0 || speakers == 0 || activity10.len() / speakers < frames {
         return segments;
     }
     for c in 0..speakers {
@@ -1440,12 +1480,21 @@ pub fn align_record(
     inputs: &AlignmentInputs,
     config: &AlignmentConfig,
 ) -> Result<AlignmentResult> {
+    align_record_cancellable(targets, inputs, config, &|| false)
+}
+
+fn align_record_cancellable(
+    targets: &AlignmentTargets,
+    inputs: &AlignmentInputs,
+    config: &AlignmentConfig,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<AlignmentResult> {
     let frames = inputs.frames;
     let c_n = targets.columns.len();
     ensure!(
-        frames >= 1
+        (1..=MAX_CTC_FRAMES).contains(&frames)
             && c_n >= 1
-            && inputs.log_probs.len() >= frames * c_n
+            && inputs.log_probs.len() / c_n >= frames
             && inputs.duration > 0.0,
         "align_record: invalid CTC inputs"
     );
@@ -1454,20 +1503,22 @@ pub fn align_record(
         ..Default::default()
     };
     // Greedy column per frame (first maximum, as numpy.argmax; NaN wins).
-    let greedy: Vec<usize> = (0..frames)
-        .map(|t| {
-            let row = &inputs.log_probs[t * c_n..(t + 1) * c_n];
-            let mut best = 0;
-            let mut c = 0;
-            while c < c_n && !row[best].is_nan() {
-                if row[c].is_nan() || row[c] > row[best] {
-                    best = c;
-                }
-                c += 1;
+    let mut greedy = Vec::with_capacity(frames);
+    for t in 0..frames {
+        if t % 256 == 0 {
+            ensure!(!cancelled(), "alignment cancelled");
+        }
+        let row = &inputs.log_probs[t * c_n..(t + 1) * c_n];
+        let mut best = 0;
+        let mut c = 0;
+        while c < c_n && !row[best].is_nan() {
+            if row[c].is_nan() || row[c] > row[best] {
+                best = c;
             }
-            best
-        })
-        .collect();
+            c += 1;
+        }
+        greedy.push(best);
+    }
     let s_n = if inputs.speaker_probs.is_some() { inputs.speakers } else { 0 };
     let mut speaker = Vec::new();
     let mut mapping = vec![None; targets.streams.len()];
@@ -1485,6 +1536,7 @@ pub fn align_record(
     let mut positions = Vec::with_capacity(frames);
     let mut prior = vec![0.0f32; frames];
     for (s, stream) in targets.streams.iter().enumerate() {
+        ensure!(!cancelled(), "alignment cancelled");
         let column = mapping[s];
         result.mapping.push((stream.tag, column));
         positions.clear();
@@ -1500,14 +1552,16 @@ pub fn align_record(
             prior[t] = config.speaker_logprob_weight
                 * numpy_log(cpp_max(activity, config.epsilon));
         }
-        let searched = banded_ctc_search(
+        ensure!(!cancelled(), "alignment cancelled");
+        let searched = search_cancellable(
             inputs.log_probs,
             c_n,
             &stream.labels,
             &positions,
             inputs.speaker_probs.map(|_| prior.as_slice()),
             &greedy,
-        );
+            cancelled,
+        )?;
         result.scores.push(searched.score);
         if !searched.score.is_finite() {
             result.failed_streams.push(StreamFailure {
@@ -1653,7 +1707,7 @@ pub struct TimestampEvidence<'a> {
 
 impl TimestampEvidence<'_> {
     pub fn ctc_frames(&self) -> usize {
-        self.encoder_frames * self.upsampling
+        self.encoder_frames.saturating_mul(self.upsampling)
     }
 }
 
@@ -1774,7 +1828,35 @@ pub fn word_timestamps(
     transcript: &str,
     special_tokens: &[String],
 ) -> AlignmentDetails {
+    word_timestamps_cancellable(
+        tokenizer,
+        model_name,
+        evidence,
+        transcript,
+        special_tokens,
+        &|| false,
+    )
+}
+
+/// Like [`word_timestamps`], but discard partial results if cancellation is
+/// requested. The caller can stop between stages and during the CPU search.
+pub fn word_timestamps_cancellable(
+    tokenizer: &SentencePiece,
+    model_name: &str,
+    evidence: &TimestampEvidence,
+    transcript: &str,
+    special_tokens: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> AlignmentDetails {
+    let stopped =
+        || AlignmentDetails::unavailable("cancelled", "alignment cancelled".into());
+    if cancelled() {
+        return stopped();
+    }
     let failed = |error: anyhow::Error| {
+        if cancelled() {
+            return stopped();
+        }
         let mut d =
             AlignmentDetails::unavailable("ctc_alignment_failed", format!("{error:#}"));
         set_diarization(&mut d, evidence, None);
@@ -1794,7 +1876,7 @@ pub fn word_timestamps(
         );
     };
     let prepared = (|| -> Result<AlignmentTargets> {
-        ensure!(evidence.encoder_frames >= 1, "no CTC frames to align");
+        ensure!(evidence.ctc_frames() >= 1, "no CTC frames to align");
         ensure!(
             evidence.duration_seconds > 0.0 && evidence.duration_seconds.is_finite(),
             "invalid audio duration"
@@ -1805,7 +1887,14 @@ pub fn word_timestamps(
         Ok(targets) => targets,
         Err(e) => return failed(e),
     };
-    match align_request(&targets, head, model_name, evidence) {
+    // Parsing gives both an untagged transcript and explicit <spk:0> the
+    // same stream id. Only the former may span multiple acoustic speakers.
+    let untagged = targets.streams.len() == 1
+        && !transcript
+            .match_indices('<')
+            .any(|(i, _)| speaker_tag_at(&transcript, i).is_some());
+    match align_request(&targets, head, model_name, evidence, untagged, cancelled) {
+        Ok(_) if cancelled() => stopped(),
         Ok(d) => d,
         Err(e) => failed(e),
     }
@@ -1816,19 +1905,26 @@ fn align_request(
     head: &dyn Emissions,
     model_name: &str,
     ev: &TimestampEvidence,
+    untagged: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<AlignmentDetails> {
+    ensure!(!cancelled(), "alignment cancelled");
     let frames = ev.ctc_frames();
+    ensure!(frames <= MAX_CTC_FRAMES, "CTC path exceeds frame limit");
+    // The head allocates the entire compact matrix before returning to us.
+    let cells = frames
+        .checked_mul(targets.columns.len())
+        .filter(|&n| n <= MAX_EMISSION_BYTES / size_of::<f32>())
+        .ok_or_else(|| anyhow::anyhow!("CTC emissions exceed memory limit"))?;
     // A transcript of tags only has no streams: no head pass, only blanks.
     let log_probs = if targets.streams.is_empty() {
         vec![0.0f32; frames]
     } else {
         let lp = head.emissions(&targets.columns)?;
-        ensure!(
-            lp.len() == frames * targets.columns.len(),
-            "CTC evidence frames do not match"
-        );
+        ensure!(lp.len() == cells, "CTC evidence frames do not match");
         lp
     };
+    ensure!(!cancelled(), "alignment cancelled");
     // The speaker probabilities on the encoder grid, as NeMo's encoder aligns
     // them (_align_diar_frames: the last row repeated, or cut).
     let mut speaker = Vec::new();
@@ -1836,7 +1932,11 @@ fn align_request(
         (ev.activity, ev.speakers > 0, ev.activity_frames > 0)
     {
         let row = ev.speakers;
-        ensure!(activity.len() >= ev.activity_frames * row, "speaker activity shape");
+        ensure!(activity.len() / row >= ev.activity_frames, "speaker activity shape");
+        ensure!(
+            row <= MAX_EMISSION_BYTES / size_of::<f32>() / frames,
+            "CTC speaker grid exceeds memory limit"
+        );
         speaker.reserve(ev.encoder_frames * row);
         for t in 0..ev.encoder_frames {
             let r = t.min(ev.activity_frames - 1);
@@ -1858,7 +1958,20 @@ fn align_request(
     };
     let config =
         AlignmentConfig { max_word_frames: 12 * ev.upsampling, ..Default::default() };
-    let result = align_record(targets, &inputs, &config)?;
+    let mut result = align_record_cancellable(targets, &inputs, &config, cancelled)?;
+    // A plain transcript may cover many voices. If forcing it into one
+    // Sortformer slot failed, search the same emissions across the full
+    // timeline without a speaker mask or prior. Keep independent diarization.
+    let retry =
+        untagged && inputs.speaker_probs.is_some() && !result.failed_streams.is_empty();
+    if retry {
+        result = align_record_cancellable(
+            targets,
+            &AlignmentInputs { speaker_probs: None, ..inputs },
+            &config,
+            cancelled,
+        )?;
+    }
     let mut d = AlignmentDetails {
         status: AlignmentStatus::Aligned,
         model: Some(model_name.to_string()),
@@ -1872,6 +1985,10 @@ fn align_request(
         warnings: Vec::new(),
         error: String::new(),
     };
+    if retry && result.failed_streams.is_empty() {
+        d.warnings.push("word timestamps: retried untagged transcript on full CTC timeline without speaker attribution".into());
+    }
+    ensure!(!cancelled(), "alignment cancelled");
     for row in public_words(&result.words) {
         let unit = &targets.words[row.word];
         let out = SpeechLmWord {
@@ -1881,11 +1998,14 @@ fn align_request(
             word_index: unit.index,
             start: row.start,
             end: row.end,
-            speaker: row.tag,
+            speaker: if retry { -1 } else { row.tag },
             speaker_slot: row.column,
             speaker_confidence: row.speaker_confidence,
         };
-        d.speaker_words.entry(speaker_label(row.tag)).or_default().push(out.clone());
+        d.speaker_words
+            .entry(speaker_label(out.speaker))
+            .or_default()
+            .push(out.clone());
         d.words.push(out);
     }
     for failure in &result.failed_streams {

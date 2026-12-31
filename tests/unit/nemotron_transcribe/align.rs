@@ -9,6 +9,86 @@
 use super::*;
 use serde_json::Value;
 
+/// Replay a saved CLI transcript without loading or running the decoder.
+#[test]
+#[ignore = "requires LILY_NEMOTRON_ENCODER_GGUF, LILY_TRANSCRIBE_WAV and LILY_TRANSCRIBE_JSON"]
+fn encoder_replays_transcript() -> Result<()> {
+    use crate::{
+        metal::MetalContext,
+        nemotron_transcribe::{audio, pee},
+    };
+    use std::{env, fs, path::PathBuf, time::Instant};
+
+    struct Head<'a>(&'a MetalContext, &'a pee::CtcHead, pee::CtcEvidence);
+    impl Emissions for Head<'_> {
+        fn emissions(&self, columns: &[u32]) -> Result<Vec<f32>> {
+            let lp = self.1.emissions(self.0, &self.2, columns, true)?;
+            eprintln!(
+                "{} columns, {} nonfinite",
+                columns.len(),
+                lp.iter().filter(|x| !x.is_finite()).count()
+            );
+            Ok(lp)
+        }
+    }
+
+    crate::instance::acquire()?;
+    let ctx = MetalContext::new()?;
+    let path = PathBuf::from(env::var("LILY_NEMOTRON_ENCODER_GGUF")?);
+    let model = pee::PeeEncoder::load(&ctx, &path)?;
+    let tokenizer = SentencePiece::from_gguf(&path)?;
+    let audio = audio::load_audio(&fs::read(env::var("LILY_TRANSCRIBE_WAV")?)?)?;
+    let saved: Value =
+        serde_json::from_slice(&fs::read(env::var("LILY_TRANSCRIBE_JSON")?)?)?;
+    let text = saved["text"].as_str().unwrap();
+    let t = Instant::now();
+    let encoded = model.encode(&ctx, &audio.samples)?;
+    let ctc = model.ctc.as_ref().unwrap();
+    let head = Head(&ctx, ctc, ctc.run(&ctx, &encoded.asr_states16, encoded.frames)?);
+    let speakers = model.cfg.num_speakers;
+    let ev = TimestampEvidence {
+        head: Some(&head),
+        encoder_frames: encoded.frames,
+        upsampling: head.2.upsampling,
+        blank: ctc.blank_id() as u32,
+        activity: Some(&encoded.p80),
+        activity_frames: encoded.frames,
+        activity10: Some(&encoded.p10),
+        activity10_frames: encoded.p10.len() / speakers,
+        speakers,
+        duration_seconds: audio.samples.len() as f64 / 16000.0,
+    };
+    eprintln!("encoder + CTC {:?}", t.elapsed());
+    let t = Instant::now();
+    let d = word_timestamps(&tokenizer, &ctc.cfg.model_name, &ev, text, &[]);
+    eprintln!(
+        "alignment {:?}: {} words, {} unaligned, warnings {:?}, error {}",
+        t.elapsed(),
+        d.words.len(),
+        d.unaligned_words,
+        d.warnings,
+        d.error
+    );
+    assert!(!d.words.is_empty());
+    let first = d.words.first().unwrap().start;
+    let last = d.words.last().unwrap().end;
+    let largest_gap =
+        d.words.windows(2).map(|p| p[1].start - p[0].end).fold(0.0, f64::max);
+    eprintln!("first {first}s last {last}s, largest gap {largest_gap}s");
+    assert!(first < ev.duration_seconds * 0.1 && last > ev.duration_seconds * 0.9);
+    assert_eq!(d.words.len(), timestamp_units(&parse_sot_words(text)).len());
+    assert_eq!(d.unaligned_words, 0);
+    assert!(d.words.iter().all(|w| 0.0 <= w.start
+        && w.start <= w.end
+        && w.end <= ev.duration_seconds + 0.001));
+    assert!(d.words.windows(2).all(|p| p[0].start <= p[1].start));
+    if d.warnings.iter().any(|w| w.contains("full CTC")) {
+        assert!(d.words.iter().all(|w| w.speaker < 0 && w.speaker_slot.is_none()));
+        assert!(d.words.windows(2).all(|p| p[0].word_index < p[1].word_index));
+    }
+    Ok(())
+}
+
 fn golden(name: &str) -> Value {
     let path = format!(
         "{}/tests/goldens/nemotron_transcribe/{name}",
@@ -279,6 +359,7 @@ fn golden_units() {
 }
 
 fn head_tokenizer() -> SentencePiece {
+    crate::instance::acquire().expect("instance lock");
     let path = std::env::var_os("LILY_NEMOTRON_ENCODER_GGUF")
         .expect("set LILY_NEMOTRON_ENCODER_GGUF");
     SentencePiece::from_gguf(std::path::Path::new(&path)).expect("CTC tokenizer")
@@ -643,6 +724,86 @@ impl Emissions for FixedEmissions {
     }
 }
 
+#[test]
+fn untagged_retry_uses_the_full_ctc_timeline() {
+    // Each slot has two frames, but repeated labels require at least three.
+    // The full timeline has both peaks, separated by two blanks.
+    let head = FixedEmissions {
+        columns: vec![2, 1],
+        log_probs: vec![-9., 0., 0., -9., 0., -9., -9., 0.],
+    };
+    let targets = AlignmentTargets {
+        words: parse_sot_words("a a"),
+        streams: vec![SpeakerStream {
+            tag: 0,
+            words: vec![0, 1],
+            labels: vec![0, 1, 0, 1, 0],
+            state_to_word: vec![-1, 0, -1, 1, -1],
+        }],
+        columns: head.columns.clone(),
+    };
+    let activity = [1., 0., 1., 0., 0., 1., 0., 1.];
+    let ev = TimestampEvidence {
+        head: Some(&head),
+        encoder_frames: 4,
+        upsampling: 1,
+        blank: 2,
+        activity: Some(&activity),
+        activity_frames: 4,
+        activity10: Some(&activity),
+        activity10_frames: 4,
+        speakers: 2,
+        duration_seconds: 0.32,
+    };
+    // Even with a legal path length, reject an oversized compact matrix
+    // before consulting the head (which only accepts two columns).
+    let wide = AlignmentTargets {
+        columns: vec![0; MAX_EMISSION_BYTES / size_of::<f32>() / MAX_CTC_FRAMES + 1],
+        ..targets.clone()
+    };
+    let long = TimestampEvidence { encoder_frames: MAX_CTC_FRAMES, ..ev };
+    let err = align_request(&wide, &head, "m", &long, true, &|| false).unwrap_err();
+    assert!(err.to_string().contains("emissions exceed memory limit"));
+
+    let tagged = align_request(&targets, &head, "m", &ev, false, &|| false).unwrap();
+    assert_eq!(tagged.unaligned_words, 2);
+    assert!(tagged.words.is_empty());
+    let d = align_request(&targets, &head, "m", &ev, true, &|| false).unwrap();
+    assert_eq!(d.diarization, tagged.diarization);
+    assert_eq!(d.unaligned_words, 0);
+    assert_eq!(d.words.len(), 2);
+    assert_eq!((d.words[0].start, d.words[1].start), (0., 0.24));
+    assert!(d.words.iter().all(|w| w.speaker == -1
+        && w.speaker_slot.is_none()
+        && w.speaker_confidence < 0.));
+    assert_eq!(d.speaker_words["unknown"], d.words);
+    assert!(d.warnings[0].contains("full CTC"));
+}
+
+#[test]
+fn search_checks_memory_and_cancellation() {
+    assert!(trace_size(usize::MAX, 2).is_err());
+    assert!(trace_size(100_000, 6000).is_err());
+    let calls = std::cell::Cell::new(0);
+    let cancel = || {
+        calls.set(calls.get() + 1);
+        calls.get() >= 2
+    };
+    let positions: Vec<_> = (0..256).collect();
+    let err = search_cancellable(
+        &[0.; 512],
+        2,
+        &[0, 1, 0],
+        &positions,
+        None,
+        &[0; 256],
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    assert_eq!(calls.get(), 2);
+}
+
 /// The records' targets from the head's tokenizer, their rejections, and the
 /// request assembly over the golden emissions against NeMo's public result.
 #[test]
@@ -765,6 +926,19 @@ fn word_timestamps_failure_reasons() {
     let d = word_timestamps(&tokenizer, "m", &ev, &many, &[]);
     assert_eq!(d.status, AlignmentStatus::Aligned, "{}", d.error);
     assert!(d.words.len() < 10 && !d.warnings.is_empty() && d.unaligned_words > 0);
+    let cancelled =
+        word_timestamps_cancellable(&tokenizer, "m", &ev, "hello", &[], &|| true);
+    assert_eq!(cancelled.failure_reason, Some("cancelled"));
+    assert!(cancelled.words.is_empty());
+    // An overflowing timeline must fail before asking Flat for any data.
+    let huge = TimestampEvidence { encoder_frames: usize::MAX, ..ev };
+    let d = word_timestamps(&tokenizer, "m", &huge, "hello", &[]);
+    assert_eq!(d.status, AlignmentStatus::Unavailable);
+    assert!(d.error.contains("frame limit"));
+    let silent = TimestampEvidence { activity: Some(&[0.; 320]), ..ev };
+    let tagged = word_timestamps(&tokenizer, "m", &silent, "<SPK:0> hello", &[]);
+    assert_eq!(tagged.unaligned_words, 1);
+    assert!(tagged.words.is_empty());
     ev.duration_seconds = f64::NAN;
     let d = word_timestamps(&tokenizer, "m", &ev, "hello", &[]);
     assert_eq!(d.failure_reason, Some("ctc_alignment_failed"));
