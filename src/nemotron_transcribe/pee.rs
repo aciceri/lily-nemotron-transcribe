@@ -20,10 +20,11 @@
 //!               classes: per frame h, max and log-sum-exp
 //! ```
 //!
-//! One [`RopeTransformer`] serves the three networks. Every matrix product
-//! is an F16 x F16 product with f32 accumulation (`kernels::pee::gemm_f16`),
-//! as the reference converts activations to F16 for its F16 weights; the
-//! residual stream, layer norms and softmax stay f32. The CTC head's weights
+//! One [`RopeTransformer`] serves the three networks. NeMo-Speech.cpp's
+//! CPU ggml uses F32 activations even for F16 weights (`ggml_vec_dot_f16_f32`).
+//! ASR keeps these activations in F32; only attention keys and values are
+//! explicitly cast to F16. The speaker and CTC paths round GEMM inputs to
+//! F16. All three accumulate in F32. The CTC head's weights
 //! are F32 in the file and converted to F16 at load (its emissions are then
 //! rounded to bfloat16 anyway, as the reference does).
 //!
@@ -115,7 +116,9 @@ impl Dims {
         );
         let dk = self.d_k();
         ensure!(
-            self.rotary_dims >= 2 && self.rotary_dims.is_multiple_of(2) && self.rotary_dims <= dk,
+            self.rotary_dims >= 2
+                && self.rotary_dims.is_multiple_of(2)
+                && self.rotary_dims <= dk,
             "{what}: bad rotary_dims {}",
             self.rotary_dims
         );
@@ -123,7 +126,11 @@ impl Dims {
             dk.is_multiple_of(16) && dk <= 256 && self.d_model.is_multiple_of(16),
             "{what}: heads of {dk} (the GEMM walks K 16 at a time)"
         );
-        ensure!(self.ff_hidden.is_multiple_of(16), "{what}: ff_hidden {}", self.ff_hidden);
+        ensure!(
+            self.ff_hidden.is_multiple_of(16),
+            "{what}: ff_hidden {}",
+            self.ff_hidden
+        );
         Ok(())
     }
 }
@@ -145,12 +152,22 @@ impl BranchConfig {
             n_heads,
             n_layers: meta_u(g, &format!("{p}.n_layers"), Some(17))?,
             ff_hidden: meta_u(g, &format!("{p}.ff_hidden"), Some(4 * d_model))?,
-            rotary_dims: meta_u(g, &format!("{p}.rotary_dims"), Some(d_model / n_heads.max(1)))?,
+            rotary_dims: meta_u(
+                g,
+                &format!("{p}.rotary_dims"),
+                Some(d_model / n_heads.max(1)),
+            )?,
             qk_norm: meta_bool(g, &format!("{p}.qk_norm"), false),
         };
         dims.check(p)?;
-        ensure!(!meta_bool(g, &format!("{p}.qkv_bias"), false), "{p}: QKV bias is not supported");
-        ensure!(meta_bool(g, &format!("{p}.pre_block_norm"), true), "{p}: needs pre_block_norm");
+        ensure!(
+            !meta_bool(g, &format!("{p}.qkv_bias"), false),
+            "{p}: QKV bias is not supported"
+        );
+        ensure!(
+            meta_bool(g, &format!("{p}.pre_block_norm"), true),
+            "{p}: needs pre_block_norm"
+        );
         Ok(Self {
             dims,
             feat_in: meta_u(g, &format!("{p}.feat_in"), Some(128))?,
@@ -191,20 +208,38 @@ impl PeeConfig {
             diar,
             num_speakers: meta_u(g, "pee.diar.num_speakers", Some(8))?,
             tf_d_model: meta_u(g, "pee.diar.tf_d_model", Some(192))?,
-            upsample_factor: meta_u(g, "pee.diar.upsample_factor", Some(diar.subsampling))?,
-            speaker_activity_threshold: meta_f32(g, "pee.fusion.speaker_activity_threshold", 0.5),
+            upsample_factor: meta_u(
+                g,
+                "pee.diar.upsample_factor",
+                Some(diar.subsampling),
+            )?,
+            speaker_activity_threshold: meta_f32(
+                g,
+                "pee.fusion.speaker_activity_threshold",
+                0.5,
+            ),
             asr_per_feature: g
                 .get("pee.asr.normalize_type")
                 .and_then(Value::as_str)
                 .is_none_or(|s| s == "per_feature"),
-            online_inference_length: meta_u(g, "pee.online.inference_length", Some(500))?,
+            online_inference_length: meta_u(
+                g,
+                "pee.online.inference_length",
+                Some(500),
+            )?,
             chunk_left_context: meta_u(g, "pee.online.chunk_left_context", Some(50))?,
             chunk_right_context: meta_u(g, "pee.online.chunk_right_context", Some(50))?,
             n_mels: meta_u(g, "pee.preprocessor.features", Some(128))?,
             proj_dim: meta_u(g, "pee.fusion.proj_dim", Some(0))?,
         };
-        ensure!(cfg.proj_dim > 0, "encoder GGUF has no fusion.proj (pee.fusion.proj_dim)");
-        ensure!(asr.subsampling == diar.subsampling, "pee: asr/diar subsampling factors differ");
+        ensure!(
+            cfg.proj_dim > 0,
+            "encoder GGUF has no fusion.proj (pee.fusion.proj_dim)"
+        );
+        ensure!(
+            asr.subsampling == diar.subsampling,
+            "pee: asr/diar subsampling factors differ"
+        );
         ensure!(
             cfg.upsample_factor == diar.subsampling,
             "pee: upsample_factor must equal the diar subsampling factor"
@@ -216,7 +251,11 @@ impl PeeConfig {
             diar.feat_in,
             cfg.n_mels
         );
-        ensure!(cfg.tf_d_model.is_multiple_of(16), "pee: head width {}", cfg.tf_d_model);
+        ensure!(
+            cfg.tf_d_model.is_multiple_of(16),
+            "pee: head width {}",
+            cfg.tf_d_model
+        );
         Ok(cfg)
     }
 
@@ -262,12 +301,24 @@ impl Window {
 /// `online * sub` mel frames, else cores of that many with `lc * sub` /
 /// `rc * sub` frames of context, each window keeping its output rows
 /// `[left_drop, left_drop + core)`; the cores add up to `ceil(t_mel / sub)`.
-pub fn plan_windows(t_mel: usize, sub: usize, online: usize, lc: usize, rc: usize) -> Vec<Window> {
+pub fn plan_windows(
+    t_mel: usize,
+    sub: usize,
+    online: usize,
+    lc: usize,
+    rc: usize,
+) -> Vec<Window> {
     let out_frames = |n: usize| n.div_ceil(sub);
     let chunk = online * sub;
     let (lc, rc) = (lc * sub, rc * sub);
     if t_mel <= chunk {
-        return vec![Window { enc_stt: 0, enc_end: t_mel, left_drop: 0, core: out_frames(t_mel), right: 0 }];
+        return vec![Window {
+            enc_stt: 0,
+            enc_end: t_mel,
+            left_drop: 0,
+            core: out_frames(t_mel),
+            right: 0,
+        }];
     }
     let n = t_mel.div_ceil(chunk);
     (0..n)
@@ -286,7 +337,12 @@ pub fn plan_windows(t_mel: usize, sub: usize, online: usize, lc: usize, rc: usiz
 
 /// The CTC head's windows over `frames` encoder frames (`head_windows`):
 /// `(start, end, context_start, context_end)`.
-pub fn head_windows(frames: usize, core: usize, left: usize, right: usize) -> Vec<[usize; 4]> {
+pub fn head_windows(
+    frames: usize,
+    core: usize,
+    left: usize,
+    right: usize,
+) -> Vec<[usize; 4]> {
     if frames == 0 {
         return Vec::new();
     }
@@ -342,14 +398,20 @@ impl Weights<'_> {
         match info.ty {
             GgmlType::F16 => {
                 ensure!(at.is_multiple_of(4), "{name} is not 4-byte aligned");
-                let whole = Tensor::from_buffer(buf.clone(), &[buf.length() / 2], DType::F16)?;
+                let whole =
+                    Tensor::from_buffer(buf.clone(), &[buf.length() / 2], DType::F16)?;
                 whole.view(at / 2, &[rows * cols])
             }
             GgmlType::F32 => {
                 let t = self.g.require(name)?;
                 let v = self.g.read_rows_f32(t, 0..t.rows())?;
                 let h: Vec<f16> = v.iter().map(|&x| f16::from_f32(x)).collect();
-                Tensor::from_bytes(self.ctx, bytemuck::cast_slice(&h), &[rows * cols], DType::F16)
+                Tensor::from_bytes(
+                    self.ctx,
+                    bytemuck::cast_slice(&h),
+                    &[rows * cols],
+                    DType::F16,
+                )
             }
             other => bail!("{name} is {other:?}, expected F16 or F32"),
         }
@@ -378,7 +440,11 @@ impl Weights<'_> {
     }
 
     fn norm(&self, name: &str, n: usize) -> Result<Norm> {
-        Ok(Norm { w: self.f32(&format!("{name}.weight"), n)?, b: self.f32(&format!("{name}.bias"), n)?, n })
+        Ok(Norm {
+            w: self.f32(&format!("{name}.weight"), n)?,
+            b: self.f32(&format!("{name}.bias"), n)?,
+            n,
+        })
     }
 }
 
@@ -391,7 +457,7 @@ struct Linear {
 }
 
 impl Linear {
-    /// `y = act(x W^T + b)` over `m` rows of `x` (F16), into `y` (F32 or
+    /// `y = act(x W^T + b)` over `m` rows of `x` (F16 or F32), into `y` (F32 or
     /// F16), or added to `y` when `accumulate`.
     #[allow(clippy::too_many_arguments)]
     fn run(
@@ -405,7 +471,15 @@ impl Linear {
         accumulate: bool,
     ) -> Result<()> {
         let e = Epilogue { alpha: 1.0, bias: self.b.as_ref(), act, accumulate };
-        k::gemm_f16(ctx, pass, x, &self.w, y, GemmShape::linear(m, self.out, self.inp), e)
+        k::gemm_f16(
+            ctx,
+            pass,
+            x,
+            &self.w,
+            y,
+            GemmShape::linear(m, self.out, self.inp),
+            e,
+        )
     }
 }
 
@@ -461,20 +535,30 @@ pub struct Workspace {
     pub raw: Tensor,
     /// The residual stream, f32.
     pub x: Tensor,
-    h16: Tensor,
+    normalized: Tensor,
     qkv: Tensor,
-    q16: Tensor,
+    q: Tensor,
     k16: Tensor,
     vt16: Tensor,
     s: Tensor,
-    p16: Tensor,
-    o16: Tensor,
-    ff16: Tensor,
+    prob: Tensor,
+    attn: Tensor,
+    ff_hidden: Tensor,
 }
 
 impl Workspace {
     pub fn new(ctx: &MetalContext, dims: &Dims, rows: usize) -> Result<Self> {
+        Self::with_activations(ctx, dims, rows, DType::F16)
+    }
+
+    fn with_activations(
+        ctx: &MetalContext,
+        dims: &Dims,
+        rows: usize,
+        dtype: DType,
+    ) -> Result<Self> {
         let rows = rows.max(1);
+        let act = |n: usize| Tensor::uninit(ctx, &[n], dtype);
         let (d, h, dk) = (dims.d_model, dims.n_heads, dims.d_k());
         let ldv = rows.div_ceil(64) * 64;
         let f32t = |n: usize| Tensor::uninit(ctx, &[n], DType::F32);
@@ -484,21 +568,26 @@ impl Workspace {
             ldv,
             raw: f32t(rows * d)?,
             x: f32t(rows * d)?,
-            h16: f16t(rows * d)?,
+            normalized: act(rows * d)?,
             qkv: f32t(rows * 3 * d)?,
-            q16: f16t(h * rows * dk)?,
+            q: act(h * rows * dk)?,
             k16: f16t(h * rows * dk)?,
             vt16: f16t(h * dk * ldv)?,
             s: f32t(h * rows * ldv)?,
-            p16: f16t(h * rows * ldv)?,
-            o16: f16t(rows * d)?,
-            ff16: f16t(rows * dims.ff_hidden)?,
+            prob: act(h * rows * ldv)?,
+            attn: act(rows * d)?,
+            ff_hidden: act(rows * dims.ff_hidden)?,
         })
     }
 }
 
 impl RopeTransformer {
-    fn load(w: &Weights<'_>, prefix: &str, dims: Dims, max_positions: usize) -> Result<Self> {
+    fn load(
+        w: &Weights<'_>,
+        prefix: &str,
+        dims: Dims,
+        max_positions: usize,
+    ) -> Result<Self> {
         let d = dims.d_model;
         let dk = dims.d_k();
         let layers = (0..dims.n_layers)
@@ -519,8 +608,18 @@ impl RopeTransformer {
                     },
                     out_proj: w.linear(&format!("{p}.attn.out_proj"), d, d, true)?,
                     norm2: w.norm(&format!("{p}.norm2"), d)?,
-                    ff_in: w.linear(&format!("{p}.ffn.net.0"), d, dims.ff_hidden, true)?,
-                    ff_out: w.linear(&format!("{p}.ffn.net.3"), dims.ff_hidden, d, true)?,
+                    ff_in: w.linear(
+                        &format!("{p}.ffn.net.0"),
+                        d,
+                        dims.ff_hidden,
+                        true,
+                    )?,
+                    ff_out: w.linear(
+                        &format!("{p}.ffn.net.3"),
+                        dims.ff_hidden,
+                        d,
+                        true,
+                    )?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -538,23 +637,45 @@ impl RopeTransformer {
     /// `ws.x = embed_norm(ws.raw)` then every block over `l` rows at
     /// positions `0..l`. The caller applies the final norm
     /// ([`Self::final_norm`]) to the rows it keeps.
-    fn encode(&self, ctx: &MetalContext, pass: &ComputePass<'_>, ws: &Workspace, l: usize) -> Result<()> {
-        ensure!(l >= 1 && l <= ws.rows, "transformer pass of {l} rows in a workspace of {}", ws.rows);
-        ensure!(l <= self.max_positions, "transformer pass of {l} rows past {} positions", self.max_positions);
-        let Dims { d_model: d, n_heads: h, ff_hidden: ff, rotary_dims: rot, .. } = self.dims;
+    fn encode(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        ws: &Workspace,
+        l: usize,
+    ) -> Result<()> {
+        ensure!(
+            l >= 1 && l <= ws.rows,
+            "transformer pass of {l} rows in a workspace of {}",
+            ws.rows
+        );
+        ensure!(
+            l <= self.max_positions,
+            "transformer pass of {l} rows past {} positions",
+            self.max_positions
+        );
+        let Dims { d_model: d, n_heads: h, ff_hidden: ff, rotary_dims: rot, .. } =
+            self.dims;
         let dk = self.dims.d_k();
         let ldv = l.div_ceil(64) * 64;
         ensure!(ldv <= ws.ldv, "workspace key padding");
         let out32 = LnOut { f32: Some(&ws.x), f16: None, residual: None, ld: d };
         self.embed_norm.run(ctx, pass, &ws.raw, l, out32)?;
-        let h16 = LnOut { f32: None, f16: Some(&ws.h16), residual: None, ld: d };
+        let wide = ws.normalized.dtype() == DType::F32;
+        let norm_out = LnOut {
+            f32: wide.then_some(&ws.normalized),
+            f16: (!wide).then_some(&ws.normalized),
+            residual: None,
+            ld: d,
+        };
         for b in &self.layers {
             // Attention sub-layer.
-            b.norm1.run(ctx, pass, &ws.x, l, h16)?;
-            b.qkv.run(ctx, pass, &ws.h16, &ws.qkv, l, Act::None, false)?;
+            b.norm1.run(ctx, pass, &ws.x, l, norm_out)?;
+            b.qkv.run(ctx, pass, &ws.normalized, &ws.qkv, l, Act::None, false)?;
             let qk = b.qk_norm.as_ref().map(|n| (&n[0], &n[1], &n[2], &n[3]));
             k::qkv_rope(
-                ctx, pass, &ws.qkv, qk, &self.cs, &ws.q16, &ws.k16, &ws.vt16, l, h, dk, rot, ldv, LN_EPS,
+                ctx, pass, &ws.qkv, qk, &self.cs, &ws.q, &ws.k16, &ws.vt16, l, h, dk,
+                rot, ldv, LN_EPS,
             )?;
             let scores = GemmShape {
                 m: l,
@@ -569,8 +690,16 @@ impl RopeTransformer {
                 c_batch: l * ldv,
             };
             let alpha = 1.0 / (dk as f32).sqrt();
-            k::gemm_f16(ctx, pass, &ws.q16, &ws.k16, &ws.s, scores, Epilogue { alpha, ..Epilogue::default() })?;
-            k::softmax(ctx, pass, &ws.s, &ws.p16, h * l, l, ldv)?;
+            k::gemm_f16(
+                ctx,
+                pass,
+                &ws.q,
+                &ws.k16,
+                &ws.s,
+                scores,
+                Epilogue { alpha, ..Epilogue::default() },
+            )?;
+            k::softmax(ctx, pass, &ws.s, &ws.prob, h * l, l, ldv)?;
             let pv = GemmShape {
                 m: l,
                 n: dk,
@@ -583,13 +712,29 @@ impl RopeTransformer {
                 b_batch: dk * ldv,
                 c_batch: dk,
             };
-            k::gemm_f16(ctx, pass, &ws.p16, &ws.vt16, &ws.o16, pv, Epilogue::default())?;
-            b.out_proj.run(ctx, pass, &ws.o16, &ws.x, l, Act::None, true)?;
+            k::gemm_f16(
+                ctx,
+                pass,
+                &ws.prob,
+                &ws.vt16,
+                &ws.attn,
+                pv,
+                Epilogue::default(),
+            )?;
+            b.out_proj.run(ctx, pass, &ws.attn, &ws.x, l, Act::None, true)?;
             // Feed-forward sub-layer, exact GELU.
-            b.norm2.run(ctx, pass, &ws.x, l, h16)?;
-            b.ff_in.run(ctx, pass, &ws.h16, &ws.ff16, l, Act::Gelu, false)?;
+            b.norm2.run(ctx, pass, &ws.x, l, norm_out)?;
+            b.ff_in.run(
+                ctx,
+                pass,
+                &ws.normalized,
+                &ws.ff_hidden,
+                l,
+                Act::Gelu,
+                false,
+            )?;
             debug_assert_eq!(b.ff_in.out, ff);
-            b.ff_out.run(ctx, pass, &ws.ff16, &ws.x, l, Act::None, true)?;
+            b.ff_out.run(ctx, pass, &ws.ff_hidden, &ws.x, l, Act::None, true)?;
         }
         Ok(())
     }
@@ -620,12 +765,22 @@ struct Expert {
 }
 
 impl Expert {
-    fn load(w: &Weights<'_>, prefix: &str, cfg: BranchConfig, max_positions: usize) -> Result<Self> {
+    fn load(
+        w: &Weights<'_>,
+        prefix: &str,
+        cfg: BranchConfig,
+        max_positions: usize,
+    ) -> Result<Self> {
         let inp = cfg.feat_in * cfg.subsampling;
         ensure!(inp.is_multiple_of(16), "{prefix}: stacked width {inp}");
         Ok(Self {
             cfg,
-            pre: w.linear(&format!("{prefix}.pre_encode.proj"), inp, cfg.dims.d_model, false)?,
+            pre: w.linear(
+                &format!("{prefix}.pre_encode.proj"),
+                inp,
+                cfg.dims.d_model,
+                false,
+            )?,
             tf: RopeTransformer::load(w, prefix, cfg.dims, max_positions)?,
         })
     }
@@ -675,7 +830,14 @@ struct HeadBuffers {
 }
 
 impl HeadBuffers {
-    fn new(ctx: &MetalContext, rows: usize, d: usize, tf: usize, up: usize, spk: usize) -> Result<Self> {
+    fn new(
+        ctx: &MetalContext,
+        rows: usize,
+        d: usize,
+        tf: usize,
+        up: usize,
+        spk: usize,
+    ) -> Result<Self> {
         let f16t = |n: usize| Tensor::uninit(ctx, &[n], DType::F16);
         Ok(Self {
             enc16: f16t(rows * d)?,
@@ -691,7 +853,14 @@ impl HeadBuffers {
 impl SpeakerHead {
     /// The 10 ms probabilities (`8 l x 8`, f32 in `hb.p10`) of `l` rows of
     /// final-normed speaker states (`hb.enc16`).
-    fn run(&self, ctx: &MetalContext, pass: &ComputePass<'_>, hb: &HeadBuffers, l: usize, up: usize) -> Result<()> {
+    fn run(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        hb: &HeadBuffers,
+        l: usize,
+        up: usize,
+    ) -> Result<()> {
         let tf = self.encoder_proj.out;
         self.encoder_proj.run(ctx, pass, &hb.enc16, &hb.proj16, l, Act::None, false)?;
         k::im2col3(ctx, pass, &hb.proj16, &hb.cols16, l, tf)?;
@@ -783,7 +952,8 @@ fn window_rows(cfg: &PeeConfig) -> usize {
 impl PeeEncoder {
     /// Loads the encoder GGUF (`...-Encoder-F16.gguf`).
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
-        let g = Gguf::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let g =
+            Gguf::open(path).with_context(|| format!("opening {}", path.display()))?;
         let cfg = PeeConfig::from_gguf(&g)?;
         let mapped = Mapped::map(ctx, &g)?;
         let w = Weights { ctx, g: &g, mapped: &mapped };
@@ -791,7 +961,12 @@ impl PeeEncoder {
         let speaker_rows = rows + CACHE_LEN + FIFO_LEN;
         let asr = Expert::load(&w, "asr", cfg.asr, rows)?;
         let diar = Expert::load(&w, "diar", cfg.diar, speaker_rows)?;
-        let (dd, tf, up, spk) = (cfg.diar.dims.d_model, cfg.tf_d_model, cfg.upsample_factor, cfg.num_speakers);
+        let (dd, tf, up, spk) = (
+            cfg.diar.dims.d_model,
+            cfg.tf_d_model,
+            cfg.upsample_factor,
+            cfg.num_speakers,
+        );
         let head = SpeakerHead {
             encoder_proj: w.linear("diar.head.encoder_proj", dd, tf, true)?,
             upsample: Linear {
@@ -807,19 +982,29 @@ impl PeeEncoder {
         let da = cfg.asr.dims.d_model;
         let fusion = Fusion {
             asr_norm: w.norm("fusion.asr_norm", da)?,
-            diar_norm: (w.host("fusion.diar_norm.weight", spk)?, w.host("fusion.diar_norm.bias", spk)?),
+            diar_norm: (
+                w.host("fusion.diar_norm.weight", spk)?,
+                w.host("fusion.diar_norm.bias", spk)?,
+            ),
             kernel: w.f32("fusion.diar_kernel", spk * da)?,
             proj: w.linear("fusion.proj", da, cfg.proj_dim, true)?,
         };
-        let sil_emb = w.host("diar.head.learnable_sil_emb", dd)
+        let sil_emb = w
+            .host("diar.head.learnable_sil_emb", dd)
             .context("the streaming speaker cache needs diar.head.learnable_sil_emb")?;
-        let ctc = if holds(&g, "ctc_timestamp") && g.tensor("ctc.classifier.weight").is_some() {
+        let ctc = if holds(&g, "ctc_timestamp")
+            && g.tensor("ctc.classifier.weight").is_some()
+        {
             Some(CtcHead::load(&w)?)
         } else {
             None
         };
         let front = MelFrontend::from_gguf(&g)?;
-        ensure!(front.n_mels() == cfg.n_mels, "preprocessor.fb has {} bins", front.n_mels());
+        ensure!(
+            front.n_mels() == cfg.n_mels,
+            "preprocessor.fb has {} bins",
+            front.n_mels()
+        );
         Ok(Self { cfg, front, asr, diar, head, fusion, sil_emb, ctc, _mapped: mapped })
     }
 
@@ -883,7 +1068,11 @@ impl PeeEncoder {
             self.speakers_streaming(ctx, &mel_t, &plan)?
         };
         timings.speaker_s = t0.elapsed().as_secs_f64();
-        ensure!(p80.len() == frames * cfg.num_speakers, "speaker rows {} for {frames} frames", p80.len());
+        ensure!(
+            p80.len() == frames * cfg.num_speakers,
+            "speaker rows {} for {frames} frames",
+            p80.len()
+        );
 
         // ASR expert, window by window, its core rows' final norm written
         // into the joined states.
@@ -892,19 +1081,34 @@ impl PeeEncoder {
         let asr_states = Tensor::uninit(ctx, &[frames * da], DType::F32)?;
         let asr_states16 = Tensor::uninit(ctx, &[frames * da], DType::F16)?;
         let rows = window_rows(cfg);
-        let ws = Workspace::new(ctx, &cfg.asr.dims, rows)?;
-        let stack = Tensor::uninit(ctx, &[rows * cfg.asr.feat_in * cfg.asr.subsampling], DType::F16)?;
+        // ASR is sensitive to rounding at both the stacking projection and
+        // inside the blocks. Keep both in the CPU reference's precision.
+        let ws = Workspace::with_activations(ctx, &cfg.asr.dims, rows, DType::F32)?;
+        let stack = Tensor::uninit(
+            ctx,
+            &[rows * cfg.asr.feat_in * cfg.asr.subsampling],
+            DType::F32,
+        )?;
         let mut t_out = 0;
         for w in &plan {
             let pass = ctx.begin()?;
             let l = self.asr.pre_encode(
-                ctx, &pass, &mel_t, Some((&mean_t, &inv_t)), w.enc_stt, w.len(), &stack, &ws, 0,
+                ctx,
+                &pass,
+                &mel_t,
+                Some((&mean_t, &inv_t)),
+                w.enc_stt,
+                w.len(),
+                &stack,
+                &ws,
+                0,
             )?;
             ensure!(w.left_drop + w.core <= l, "window shorter than its core");
             self.asr.tf.encode(ctx, &pass, &ws, l)?;
             let o32 = asr_states.view(t_out * da, &[w.core * da])?;
             let o16 = asr_states16.view(t_out * da, &[w.core * da])?;
-            let out = LnOut { f32: Some(&o32), f16: Some(&o16), residual: None, ld: da };
+            let out =
+                LnOut { f32: Some(&o32), f16: Some(&o16), residual: None, ld: da };
             self.asr.tf.final_norm(ctx, &pass, &ws, w.left_drop, w.core, out)?;
             pass.commit_wait()?;
             t_out += w.core;
@@ -913,12 +1117,23 @@ impl PeeEncoder {
 
         // Fusion and projection over the joined frames.
         let t0 = std::time::Instant::now();
-        let (llm_rows, fused) = self.fuse(ctx, &asr_states, &p80, frames, opts.fused)?;
+        let (llm_rows, fused) =
+            self.fuse(ctx, &asr_states, &p80, frames, opts.fused)?;
         timings.fusion_s = t0.elapsed().as_secs_f64();
         let thr = cfg.speaker_activity_threshold;
         let speech = p80.iter().any(|&p| p > thr);
         Ok((
-            EncoderOutput { frames, t_mel, llm_rows, asr_states, asr_states16, p80, p10, speech, fused },
+            EncoderOutput {
+                frames,
+                t_mel,
+                llm_rows,
+                asr_states,
+                asr_states16,
+                p80,
+                p10,
+                speech,
+                fused,
+            },
             timings,
         ))
     }
@@ -941,9 +1156,14 @@ impl PeeEncoder {
         let mut z = vec![0f32; frames * s];
         for (row, out) in p80.chunks_exact(s).zip(z.chunks_exact_mut(s)) {
             let bin: Vec<f32> =
-                row.iter().map(|&p| if p - cfg.speaker_activity_threshold > 0.0 { 1.0 } else { 0.0 }).collect();
+                row.iter()
+                    .map(|&p| {
+                        if p - cfg.speaker_activity_threshold > 0.0 { 1.0 } else { 0.0 }
+                    })
+                    .collect();
             let mean = bin.iter().map(|&v| f64::from(v)).sum::<f64>() / s as f64;
-            let var = bin.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / s as f64;
+            let var = bin.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>()
+                / s as f64;
             let rstd = 1.0 / ((var as f32) + LN_EPS).sqrt();
             for j in 0..s {
                 out[j] = (bin[j] - mean as f32) * rstd * dw[j] + db[j];
@@ -951,7 +1171,11 @@ impl PeeEncoder {
         }
         let z_t = Tensor::from_f32(ctx, &z, &[z.len()])?;
         let llm = Tensor::uninit(ctx, &[frames * dp], DType::F32)?;
-        let fused = if keep_fused { Some(Tensor::uninit(ctx, &[frames * d], DType::F32)?) } else { None };
+        let fused = if keep_fused {
+            Some(Tensor::uninit(ctx, &[frames * d], DType::F32)?)
+        } else {
+            None
+        };
         const CHUNK: usize = 4096;
         let rows = frames.min(CHUNK);
         let ln = Tensor::uninit(ctx, &[rows * d], DType::F32)?;
@@ -964,8 +1188,20 @@ impl PeeEncoder {
             let out = LnOut { f32: Some(&ln), f16: None, residual: None, ld: d };
             self.fusion.asr_norm.run(ctx, &pass, &x, n, out)?;
             let zc = z_t.view(first * s, &[n * s])?;
-            let f32o = fused.as_ref().map(|f| f.view(first * d, &[n * d])).transpose()?;
-            k::fuse(ctx, &pass, &ln, &self.fusion.kernel, &zc, &f16t, f32o.as_ref(), n, d, s)?;
+            let f32o =
+                fused.as_ref().map(|f| f.view(first * d, &[n * d])).transpose()?;
+            k::fuse(
+                ctx,
+                &pass,
+                &ln,
+                &self.fusion.kernel,
+                &zc,
+                &f16t,
+                f32o.as_ref(),
+                n,
+                d,
+                s,
+            )?;
             let y = llm.view(first * dp, &[n * dp])?;
             self.fusion.proj.run(ctx, &pass, &f16t, &y, n, Act::None, false)?;
             pass.commit_wait()?;
@@ -996,9 +1232,20 @@ impl PeeEncoder {
             bufs.ws.raw.view(0, &[p * d])?.write_bytes(bytemuck::cast_slice(prev))?;
         }
         let pass = ctx.begin()?;
-        self.diar.pre_encode(ctx, &pass, mel, None, w.enc_stt, w.len(), &bufs.stack, &bufs.ws, p)?;
+        self.diar.pre_encode(
+            ctx,
+            &pass,
+            mel,
+            None,
+            w.enc_stt,
+            w.len(),
+            &bufs.stack,
+            &bufs.ws,
+            p,
+        )?;
         self.diar.tf.encode(ctx, &pass, &bufs.ws, l)?;
-        let out = LnOut { f32: None, f16: Some(&bufs.head.enc16), residual: None, ld: d };
+        let out =
+            LnOut { f32: None, f16: Some(&bufs.head.enc16), residual: None, ld: d };
         self.diar.tf.final_norm(ctx, &pass, &bufs.ws, 0, l, out)?;
         self.head.run(ctx, &pass, &bufs.head, l, cfg.upsample_factor)?;
         pass.commit_wait()?;
@@ -1008,11 +1255,19 @@ impl PeeEncoder {
         Ok((chunk, p10))
     }
 
-    fn speaker_buffers(&self, ctx: &MetalContext, rows: usize) -> Result<SpeakerBuffers> {
+    fn speaker_buffers(
+        &self,
+        ctx: &MetalContext,
+        rows: usize,
+    ) -> Result<SpeakerBuffers> {
         let cfg = &self.cfg;
         Ok(SpeakerBuffers {
             ws: Workspace::new(ctx, &cfg.diar.dims, rows)?,
-            stack: Tensor::uninit(ctx, &[rows * cfg.diar.feat_in * cfg.diar.subsampling], DType::F16)?,
+            stack: Tensor::uninit(
+                ctx,
+                &[rows * cfg.diar.feat_in * cfg.diar.subsampling],
+                DType::F16,
+            )?,
             head: HeadBuffers::new(
                 ctx,
                 rows,
@@ -1027,7 +1282,12 @@ impl PeeEncoder {
     /// One window, no streaming state (`build_graph`): the 80 ms
     /// probabilities are the mean over the valid 10 ms frames, as the
     /// reference's masked pooling computes it.
-    fn speakers_offline(&self, ctx: &MetalContext, mel: &Tensor, w: Window) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn speakers_offline(
+        &self,
+        ctx: &MetalContext,
+        mel: &Tensor,
+        w: Window,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &self.cfg;
         let (up, spk) = (cfg.upsample_factor, cfg.num_speakers);
         let t = cfg.diar.out_frames(w.len());
@@ -1059,11 +1319,18 @@ impl PeeEncoder {
     /// from the window rows, and the state then takes the core's
     /// pre-encoded rows through the FIFO into the cache, compressed past 188
     /// rows.
-    fn speakers_streaming(&self, ctx: &MetalContext, mel: &Tensor, plan: &[Window]) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn speakers_streaming(
+        &self,
+        ctx: &MetalContext,
+        mel: &Tensor,
+        plan: &[Window],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &self.cfg;
-        let (d, up, spk) = (cfg.diar.dims.d_model, cfg.upsample_factor, cfg.num_speakers);
+        let (d, up, spk) =
+            (cfg.diar.dims.d_model, cfg.upsample_factor, cfg.num_speakers);
         let sub = cfg.diar.subsampling;
-        let max_t = plan.iter().map(|w| cfg.diar.out_frames(w.len())).max().unwrap_or(1);
+        let max_t =
+            plan.iter().map(|w| cfg.diar.out_frames(w.len())).max().unwrap_or(1);
         let bufs = self.speaker_buffers(ctx, max_t + CACHE_LEN + FIFO_LEN)?;
         let mut st = SpeakerState::default();
         let (mut p80, mut p10) = (Vec::new(), Vec::new());
@@ -1150,7 +1417,9 @@ impl SpeakerState {
         let base = s_rows + f_rows + lc;
         self.fifo_preds.extend_from_slice(&p80[base * spk..(base + c) * spk]);
         if f_rows + c > FIFO_LEN {
-            let pop = UPDATE_PERIOD.max((c + f_rows).saturating_sub(FIFO_LEN)).min(f_rows + c);
+            let pop = UPDATE_PERIOD
+                .max((c + f_rows).saturating_sub(FIFO_LEN))
+                .min(f_rows + c);
             if !self.compressed {
                 self.cache_preds = p80[..s_rows * spk].to_vec();
             }
@@ -1168,7 +1437,9 @@ impl SpeakerState {
 /// Indices of the `k` largest values (ties to the lower index).
 fn topk(v: &[f32], k: usize) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..v.len()).collect();
-    idx.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    idx.sort_by(|&a, &b| {
+        v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
+    });
     idx.truncate(k.min(v.len()));
     idx
 }
@@ -1177,7 +1448,14 @@ fn topk(v: &[f32], k: usize) -> Vec<usize> {
 /// domain (`compress_cache`): keep [`CACHE_LEN`] of the `n` cache rows,
 /// grouped by speaker in time order, each speaker block ending with its
 /// silence row.
-pub(crate) fn compress_cache(emb: &mut Vec<f32>, preds: &mut Vec<f32>, n: usize, d: usize, spk: usize, sil: &[f32]) {
+pub(crate) fn compress_cache(
+    emb: &mut Vec<f32>,
+    preds: &mut Vec<f32>,
+    n: usize,
+    d: usize,
+    spk: usize,
+    sil: &[f32],
+) {
     let per_spk = CACHE_LEN / spk - SIL_FRAMES_PER_SPK;
     let strong = (per_spk as f32 * STRONG_BOOST_RATE).floor() as usize;
     let weak = (per_spk as f32 * WEAK_BOOST_RATE).floor() as usize;
@@ -1200,26 +1478,28 @@ pub(crate) fn compress_cache(emb: &mut Vec<f32>, preds: &mut Vec<f32>, n: usize,
     for s in 0..spk {
         let mut n_pos = 0;
         for t in 0..n {
-            if !(preds[t * spk + s] > 0.5) {
+            let p = preds[t * spk + s];
+            if p <= 0.5 || p.is_nan() {
                 scores[s][t] = disabled;
             }
             n_pos += usize::from(scores[s][t] > 1.0);
         }
         if n_pos >= min_pos {
-            for t in 0..n {
-                if !(scores[s][t] > 1.0) {
-                    scores[s][t] = disabled;
+            for score in &mut scores[s][..n] {
+                if *score <= 1.0 || score.is_nan() {
+                    *score = disabled;
                 }
             }
         }
-        for t in CACHE_LEN..n {
-            scores[s][t] *= latest;
+        let active = &mut scores[s][..n];
+        for score in active.iter_mut().skip(CACHE_LEN) {
+            *score *= latest;
         }
-        for t in topk(&scores[s][..n].to_vec(), strong) {
-            scores[s][t] *= 4.0;
+        for t in topk(active, strong) {
+            active[t] *= 4.0;
         }
-        for t in topk(&scores[s][..n].to_vec(), weak) {
-            scores[s][t] *= 2.0;
+        for t in topk(active, weak) {
+            active[t] *= 2.0;
         }
     }
     let flat: Vec<f32> = scores.iter().flatten().copied().collect();
@@ -1238,7 +1518,8 @@ pub(crate) fn compress_cache(emb: &mut Vec<f32>, preds: &mut Vec<f32>, n: usize,
             e.copy_from_slice(sil);
         } else {
             e.copy_from_slice(&emb[t * d..(t + 1) * d]);
-            out_preds[i * spk..(i + 1) * spk].copy_from_slice(&preds[t * spk..(t + 1) * spk]);
+            out_preds[i * spk..(i + 1) * spk]
+                .copy_from_slice(&preds[t * spk..(t + 1) * spk]);
         }
     }
     *emb = out_emb;
@@ -1309,7 +1590,11 @@ impl CtcHead {
             vocab,
             upsampling,
             residual_scale: meta_f32(g, "ctc.residual_scale", 1.0),
-            model_name: g.get("ctc.model_name").and_then(Value::as_str).unwrap_or_default().to_string(),
+            model_name: g
+                .get("ctc.model_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             window: 500,
             left_context: 50,
             right_context: 50,
@@ -1335,13 +1620,26 @@ impl CtcHead {
     /// The head over an utterance's joined ASR states (F16
     /// `[encoder_frames, d_model]`, `EncoderOutput::asr_states16`), window by
     /// window (500 encoder frames with 50 of context each side).
-    pub fn run(&self, ctx: &MetalContext, asr16: &Tensor, encoder_frames: usize) -> Result<CtcEvidence> {
+    pub fn run(
+        &self,
+        ctx: &MetalContext,
+        asr16: &Tensor,
+        encoder_frames: usize,
+    ) -> Result<CtcEvidence> {
         let cfg = &self.cfg;
         let (d, u, v) = (cfg.dims.d_model, cfg.upsampling, cfg.vocab);
         ensure!(encoder_frames >= 1, "CTC evidence needs at least one frame");
-        ensure!(asr16.dtype() == DType::F16 && asr16.numel() >= encoder_frames * d, "CTC input states");
+        ensure!(
+            asr16.dtype() == DType::F16 && asr16.numel() >= encoder_frames * d,
+            "CTC input states"
+        );
         let frames = u * encoder_frames;
-        let windows = head_windows(encoder_frames, cfg.window, cfg.left_context, cfg.right_context);
+        let windows = head_windows(
+            encoder_frames,
+            cfg.window,
+            cfg.left_context,
+            cfg.right_context,
+        );
         let max_ctx = windows.iter().map(|w| w[3] - w[2]).max().unwrap_or(1);
         let max_core = windows.iter().map(|w| w[1] - w[0]).max().unwrap_or(1);
         let ws = Workspace::new(ctx, &cfg.dims, u * max_ctx)?;
@@ -1358,15 +1656,24 @@ impl CtcHead {
             match &self.upsample {
                 // ConvTranspose1d with kernel = stride = U as one product:
                 // each encoder frame's U CTC frames are consecutive rows.
-                Some(up) => up.run(ctx, &pass, &input, &ws.raw, len, Act::None, false)?,
-                None => bail!("a CTC head without upsampling reads F32 states; not supported"),
+                Some(up) => {
+                    up.run(ctx, &pass, &input, &ws.raw, len, Act::None, false)?
+                }
+                None => bail!(
+                    "a CTC head without upsampling reads F32 states; not supported"
+                ),
             }
             self.tf.encode(ctx, &pass, &ws, l)?;
             let (r0, n) = (u * (start - cs), u * (end - start));
             let raw = ws.raw.view(r0 * d, &[n * d])?;
             let o32 = h.view(u * start * d, &[n * d])?;
             let o16 = h16.view(u * start * d, &[n * d])?;
-            let out = LnOut { f32: Some(&o32), f16: Some(&o16), residual: Some((&raw, cfg.residual_scale)), ld: d };
+            let out = LnOut {
+                f32: Some(&o32),
+                f16: Some(&o16),
+                residual: Some((&raw, cfg.residual_scale)),
+                ld: d,
+            };
             self.tf.final_norm(ctx, &pass, &ws, r0, n, out)?;
             self.classifier.run(ctx, &pass, &o16, &logits, n, Act::None, false)?;
             let mx = max_t.view(u * start, &[n])?;
@@ -1390,15 +1697,26 @@ impl CtcHead {
     /// (`frames x cols.len()`, frame-major): `W[c] h[t] + b[c] - lse[t]`,
     /// rounded to bfloat16 when `bf16` (the reference's default, as a bf16
     /// head would produce them).
-    pub fn emissions(&self, ctx: &MetalContext, ev: &CtcEvidence, cols: &[u32], bf16: bool) -> Result<Vec<f32>> {
+    pub fn emissions(
+        &self,
+        ctx: &MetalContext,
+        ev: &CtcEvidence,
+        cols: &[u32],
+        bf16: bool,
+    ) -> Result<Vec<f32>> {
         let d = self.cfg.dims.d_model;
         ensure!(!cols.is_empty(), "no CTC classes");
-        ensure!(cols.iter().all(|&c| (c as usize) < self.cfg.vocab), "invalid CTC class ID");
+        ensure!(
+            cols.iter().all(|&c| (c as usize) < self.cfg.vocab),
+            "invalid CTC class ID"
+        );
         ensure!(d.is_multiple_of(2), "classifier rows");
         let kc = cols.len();
-        let idx = Tensor::from_bytes(ctx, bytemuck::cast_slice(cols), &[kc], DType::U32)?;
+        let idx =
+            Tensor::from_bytes(ctx, bytemuck::cast_slice(cols), &[kc], DType::U32)?;
         let wsel = Tensor::uninit(ctx, &[kc * d], DType::F16)?;
-        let bias_all = self.classifier.b.as_ref().context("classifier bias")?.to_f32()?;
+        let bias_all =
+            self.classifier.b.as_ref().context("classifier bias")?.to_f32()?;
         let bias: Vec<f32> = cols.iter().map(|&c| bias_all[c as usize]).collect();
         let bias_t = Tensor::from_f32(ctx, &bias, &[kc])?;
         const CHUNK: usize = 8192;
@@ -1410,16 +1728,36 @@ impl CtcHead {
             let n = (ev.frames - first).min(CHUNK);
             let pass = ctx.begin()?;
             if first == 0 {
-                k::gather_rows(ctx, &pass, &self.classifier.w, self.cfg.vocab, &idx, &wsel, kc, d / 2)?;
+                k::gather_rows(
+                    ctx,
+                    &pass,
+                    &self.classifier.w,
+                    self.cfg.vocab,
+                    &idx,
+                    &wsel,
+                    kc,
+                    d / 2,
+                )?;
             }
             let x = ev.h16.view(first * d, &[n * d])?;
             let e = Epilogue::bias(&bias_t);
-            k::gemm_f16(ctx, &pass, &x, &wsel, &logits, GemmShape::linear(n, kc, d), e)?;
+            k::gemm_f16(
+                ctx,
+                &pass,
+                &x,
+                &wsel,
+                &logits,
+                GemmShape::linear(n, kc, d),
+                e,
+            )?;
             pass.commit_wait()?;
             let l = logits.view(0, &[n * kc])?.to_f32()?;
             for (f, row) in l.chunks_exact(kc).enumerate() {
                 let lse = ev.lse[first + f];
-                out.extend(row.iter().map(|&x| if bf16 { bf16_round(x - lse) } else { x - lse }));
+                out.extend(
+                    row.iter()
+                        .map(|&x| if bf16 { bf16_round(x - lse) } else { x - lse }),
+                );
             }
             first += n;
         }

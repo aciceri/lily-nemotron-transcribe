@@ -68,7 +68,18 @@ pub struct GemmShape {
 impl GemmShape {
     /// A Linear layer over `m` contiguous rows: `[m, k] x [n, k]^T -> [m, n]`.
     pub fn linear(m: usize, n: usize, k: usize) -> Self {
-        Self { m, n, k, lda: k, ldb: k, ldc: n, batches: 1, a_batch: 0, b_batch: 0, c_batch: 0 }
+        Self {
+            m,
+            n,
+            k,
+            lda: k,
+            ldb: k,
+            ldc: n,
+            batches: 1,
+            a_batch: 0,
+            b_batch: 0,
+            c_batch: 0,
+        }
     }
 }
 
@@ -79,12 +90,20 @@ fn need(t: &Tensor, dtype: DType, elems: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
+fn activation(t: &Tensor, elems: usize, what: &str) -> Result<bool> {
+    ensure!(matches!(t.dtype(), DType::F16 | DType::F32), "{what} is {:?}", t.dtype());
+    need(t, t.dtype(), elems, what)?;
+    Ok(t.dtype() == DType::F32)
+}
+
 /// Whether [`gemm_f16`] runs on the matrix units on this device.
 pub fn gemm_on_matrix_units(ctx: &MetalContext) -> bool {
     ctx.matrix_units() && std::env::var_os("LILY_PEE_GEMM_REF").is_none()
 }
 
-/// `C = epilogue(A B^T)` with F16 operands and f32 accumulation: on the
+/// `C = epilogue(A B^T)` with F16 weights B, F16 or F32 activations A and
+/// F32 accumulation. The matrix path represents each F32 activation in the
+/// F16 range as a rounded half plus a half residual. Dispatch on the
 /// matrix units when the device has them (`k` a multiple of 16, `lda`, `ldb`,
 /// `a_batch`, `b_batch` multiples of 8), else one output per thread.
 pub fn gemm_f16(
@@ -104,7 +123,7 @@ pub fn gemm_f16(
     let last = |batch: usize, ld: usize, rows: usize, cols: usize| {
         (s.batches - 1) * batch + (rows - 1) * ld + cols
     };
-    need(a, DType::F16, last(s.a_batch, s.lda, s.m, s.k), "GEMM A")?;
+    let mixed = activation(a, last(s.a_batch, s.lda, s.m, s.k), "GEMM A")?;
     need(b, DType::F16, last(s.b_batch, s.ldb, s.n, s.k), "GEMM B")?;
     need(c, c.dtype(), last(s.c_batch, s.ldc, s.m, s.n), "GEMM C")?;
     ensure!(matches!(c.dtype(), DType::F32 | DType::F16), "GEMM C is {:?}", c.dtype());
@@ -115,6 +134,7 @@ pub fn gemm_f16(
     let flags = u32::from(e.bias.is_some())
         | (u32::from(e.accumulate) << 1)
         | (u32::from(out16) << 2)
+        | (u32::from(mixed) << 3)
         | ((e.act as u32) << 4);
     let bias = e.bias.unwrap_or(c);
     let params = [
@@ -139,7 +159,8 @@ pub fn gemm_f16(
         && s.a_batch.is_multiple_of(8)
         && s.b_batch.is_multiple_of(8);
     if fast {
-        let p = ctx.pipeline("pee_gemm_f16", SOURCE, MslVersion::V3_1)?;
+        let name = if mixed { "pee_gemm_mixed" } else { "pee_gemm_f16" };
+        let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
         pass.dispatch_with(
             &p,
             &buffers,
@@ -207,7 +228,13 @@ pub fn layernorm(
         | (u32::from(out.f16.is_some()) << 1)
         | (u32::from(out.residual.is_some()) << 2);
     let p = ctx.pipeline("pee_layernorm", SOURCE, MslVersion::V3_1)?;
-    let threads = if n >= 512 { 256 } else if n >= 128 { 128 } else { 32 };
+    let threads = if n >= 512 {
+        256
+    } else if n >= 128 {
+        128
+    } else {
+        32
+    };
     pass.dispatch_with(
         &p,
         &[
@@ -231,7 +258,7 @@ pub fn layernorm(
 }
 
 /// FeatureStacking of `len` mel frames (`bins` each, from `mel`'s first
-/// element) into `ceil(len / sub)` rows of `bins * sub` F16 values, optionally
+/// element) into `ceil(len / sub)` rows of `bins * sub` F16 or F32 values, optionally
 /// normalized with `stats = (mean, inv_std)`.
 #[allow(clippy::too_many_arguments)]
 pub fn stack_mel(
@@ -246,7 +273,7 @@ pub fn stack_mel(
 ) -> Result<()> {
     let rows = len.div_ceil(sub);
     need(mel, DType::F32, len * bins, "stacked mel")?;
-    need(out, DType::F16, rows * bins * sub, "stacked rows")?;
+    let wide = activation(out, rows * bins * sub, "stacked rows")?;
     if let Some((m, s)) = stats {
         need(m, DType::F32, bins, "mel mean")?;
         need(s, DType::F32, bins, "mel inv_std")?;
@@ -261,6 +288,7 @@ pub fn stack_mel(
             Param::U32(bins as u32),
             Param::U32(sub as u32),
             Param::U32(u32::from(stats.is_some())),
+            Param::U32(u32::from(wide)),
         ],
         Grid::Threads { grid: (bins * sub, rows, 1), threadgroup: (128, 1, 1) },
     )
@@ -271,7 +299,7 @@ pub fn stack_mel(
 pub type QkNorm<'a> = (&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor);
 
 /// The attention inputs of a RoPE block from `qkv` (`t` rows of `3 h dk`):
-/// q and k `[h][t][dk]` F16 (normed, rotated), v transposed `[h][dk][ldv]`
+/// q (F16 or F32) and k (F16) `[h][t][dk]` (normed, rotated), v transposed `[h][dk][ldv]`
 /// F16 with zero columns past `t`. `cs` holds `(cos, sin)` of each position's
 /// `rot / 2` angles, `rot` floats per position.
 #[allow(clippy::too_many_arguments)]
@@ -291,16 +319,24 @@ pub fn qkv_rope(
     ldv: usize,
     eps: f32,
 ) -> Result<()> {
-    ensure!(dk <= 256 && rot <= dk && rot.is_multiple_of(2), "RoPE head of {dk}, {rot} rotated");
+    ensure!(
+        dk <= 256 && rot <= dk && rot.is_multiple_of(2),
+        "RoPE head of {dk}, {rot} rotated"
+    );
     ensure!(ldv >= t, "transposed v rows of {ldv} < {t}");
     need(qkv, DType::F32, t * 3 * h * dk, "qkv")?;
     need(cs, DType::F32, t * rot, "rope table")?;
-    need(q, DType::F16, h * t * dk, "q")?;
+    let wide = activation(q, h * t * dk, "q")?;
     need(k, DType::F16, h * t * dk, "k")?;
     need(vt, DType::F16, h * dk * ldv, "v^T")?;
     let (qw, qb, kw, kb) = match qk_norm {
         Some(n) => {
-            for (x, what) in [(n.0, "q_norm w"), (n.1, "q_norm b"), (n.2, "k_norm w"), (n.3, "k_norm b")] {
+            for (x, what) in [
+                (n.0, "q_norm w"),
+                (n.1, "q_norm b"),
+                (n.2, "k_norm w"),
+                (n.3, "k_norm b"),
+            ] {
                 need(x, DType::F32, dk, what)?;
             }
             n
@@ -329,12 +365,13 @@ pub fn qkv_rope(
             Param::U32(u32::from(qk_norm.is_some())),
             Param::F32(eps),
             Param::U32(ldv as u32),
+            Param::U32(u32::from(wide)),
         ],
         Grid::Threadgroups { groups: (ldv, h, 3), threadgroup: (32, 1, 1) },
     )
 }
 
-/// Softmax of `rows` rows of `n` scores `ld` apart into F16 probabilities
+/// Softmax of `rows` rows of `n` scores `ld` apart into F16 or F32 probabilities
 /// (zeros in `n .. ld`).
 pub fn softmax(
     ctx: &MetalContext,
@@ -346,17 +383,18 @@ pub fn softmax(
     ld: usize,
 ) -> Result<()> {
     need(s, DType::F32, rows * ld, "scores")?;
-    need(p, DType::F16, rows * ld, "probabilities")?;
+    let wide = activation(p, rows * ld, "probabilities")?;
     let k = ctx.pipeline("pee_softmax", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &k,
         &[s.binding(), p.binding()],
-        &[Param::U32(n as u32), Param::U32(ld as u32)],
+        &[Param::U32(n as u32), Param::U32(ld as u32), Param::U32(u32::from(wide))],
         Grid::Threadgroups { groups: (rows, 1, 1), threadgroup: (128, 1, 1) },
     )
 }
 
 /// Per row of `n` logits `ld` apart: the maximum and the log-sum-exp.
+#[allow(clippy::too_many_arguments)]
 pub fn row_lse(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -432,7 +470,11 @@ pub fn fuse(
             out16.binding(),
             out32.unwrap_or(ln).binding(),
         ],
-        &[Param::U32(d as u32), Param::U32(s as u32), Param::U32(u32::from(out32.is_some()))],
+        &[
+            Param::U32(d as u32),
+            Param::U32(s as u32),
+            Param::U32(u32::from(out32.is_some())),
+        ],
         Grid::Threads { grid: (d, t, 1), threadgroup: (128, 1, 1) },
     )
 }

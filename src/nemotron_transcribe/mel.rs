@@ -82,7 +82,9 @@ impl MelFrontend {
         // entry keeps the accumulation order: the skipped terms add exact
         // zeros (`init_cpu_tables`).
         let span = fb
-            .chunks_exact(N_BINS)
+            .as_chunks::<N_BINS>()
+            .0
+            .iter()
             .map(|row| {
                 let b = row.iter().position(|&v| v != 0.0).unwrap_or(N_BINS);
                 let e = row.iter().rposition(|&v| v != 0.0).map_or(b, |e| e + 1);
@@ -91,7 +93,9 @@ impl MelFrontend {
             .collect();
         // Periodic Hann, in f32 as `init_window`.
         let window = (0..WIN_LENGTH)
-            .map(|i| 0.5f32 * (1.0 - (2.0f32 * PI_F32 * i as f32 / WIN_LENGTH as f32).cos()))
+            .map(|i| {
+                0.5f32 * (1.0 - (2.0f32 * PI_F32 * i as f32 / WIN_LENGTH as f32).cos())
+            })
             .collect();
         let (swaps, tw_re, tw_im) = fft_tables(N_FFT);
         Ok(Self { n_mels, fb, span, window, swaps, tw_re, tw_im })
@@ -100,7 +104,11 @@ impl MelFrontend {
     /// Reads `preprocessor.fb` from the encoder GGUF.
     pub fn from_gguf(g: &crate::gguf::Gguf) -> Result<Self> {
         let t = g.require("preprocessor.fb")?;
-        ensure!(t.row_len() == N_BINS, "preprocessor.fb rows of {} values", t.row_len());
+        ensure!(
+            t.row_len() == N_BINS,
+            "preprocessor.fb rows of {} values",
+            t.row_len()
+        );
         let fb = g.read_rows_f32(t, 0..t.rows()).context("reading preprocessor.fb")?;
         Self::new(fb, t.rows())
     }
@@ -128,7 +136,8 @@ impl MelFrontend {
             let x = if i < n { samples[i] } else { 0.0 };
             let prev = if i > 0 && i - 1 < n { samples[i - 1] } else { 0.0 };
             // The reference skips the filter for fewer than two samples.
-            padded[half + i] = if i == 0 || n_fe < 2 { x } else { (-PREEMPH).mul_add(prev, x) };
+            padded[half + i] =
+                if i == 0 || n_fe < 2 { x } else { (-PREEMPH).mul_add(prev, x) };
         }
         let n_mels = self.n_mels;
         let mut data = vec![0f32; frames * n_mels];
@@ -145,7 +154,13 @@ impl MelFrontend {
     }
 
     /// One frame's log-mel row from its 512 padded samples.
-    fn frame(&self, x: &[f32], re: &mut [f32; N_FFT], im: &mut [f32; N_FFT], row: &mut [f32]) {
+    fn frame(
+        &self,
+        x: &[f32],
+        re: &mut [f32; N_FFT],
+        im: &mut [f32; N_FFT],
+        row: &mut [f32],
+    ) {
         re.fill(0.0);
         im.fill(0.0);
         for i in 0..WIN_LENGTH {
@@ -262,7 +277,8 @@ pub fn norm_stats(mel: &Mel) -> NormStats {
     let mut inv_std = vec![0f32; n];
     for j in 0..n {
         let m = sum[j] / t as f64;
-        let mut var = if t > 1 { (sq[j] - t as f64 * m * m) / (t - 1) as f64 } else { 0.0 };
+        let mut var =
+            if t > 1 { (sq[j] - t as f64 * m * m) / (t - 1) as f64 } else { 0.0 };
         if var < 0.0 {
             var = 0.0;
         }

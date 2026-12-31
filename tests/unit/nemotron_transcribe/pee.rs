@@ -8,12 +8,24 @@ use super::*;
 #[test]
 fn windows_cover_the_utterance() {
     let w = plan_windows(1101, 8, 500, 50, 50);
-    assert_eq!(w, vec![Window { enc_stt: 0, enc_end: 1101, left_drop: 0, core: 138, right: 0 }]);
+    assert_eq!(
+        w,
+        vec![Window { enc_stt: 0, enc_end: 1101, left_drop: 0, core: 138, right: 0 }]
+    );
     let w = plan_windows(13101, 8, 500, 50, 50);
     assert_eq!(w.len(), 4);
-    assert_eq!(w[0], Window { enc_stt: 0, enc_end: 4400, left_drop: 0, core: 500, right: 400 });
-    assert_eq!(w[1], Window { enc_stt: 3600, enc_end: 8400, left_drop: 50, core: 500, right: 400 });
-    assert_eq!(w[3], Window { enc_stt: 11600, enc_end: 13101, left_drop: 50, core: 138, right: 0 });
+    assert_eq!(
+        w[0],
+        Window { enc_stt: 0, enc_end: 4400, left_drop: 0, core: 500, right: 400 }
+    );
+    assert_eq!(
+        w[1],
+        Window { enc_stt: 3600, enc_end: 8400, left_drop: 50, core: 500, right: 400 }
+    );
+    assert_eq!(
+        w[3],
+        Window { enc_stt: 11600, enc_end: 13101, left_drop: 50, core: 138, right: 0 }
+    );
     for t in [4000usize, 4001, 8007, 360_001] {
         let w = plan_windows(t, 8, 500, 50, 50);
         assert_eq!(w.iter().map(|w| w.core).sum::<usize>(), t.div_ceil(8), "{t}");
@@ -22,7 +34,10 @@ fn windows_cover_the_utterance() {
         }
     }
     assert_eq!(head_windows(276, 500, 50, 50), vec![[0, 276, 0, 276]]);
-    assert_eq!(head_windows(1100, 500, 50, 50), vec![[0, 500, 0, 550], [500, 1000, 450, 1050], [1000, 1100, 950, 1100]]);
+    assert_eq!(
+        head_windows(1100, 500, 50, 50),
+        vec![[0, 500, 0, 550], [500, 1000, 450, 1050], [1000, 1100, 950, 1100]]
+    );
 }
 
 #[test]
@@ -55,7 +70,8 @@ fn cache_compression_keeps_speakers_in_time_order() {
     let first_sil = frames.iter().position(|&f| f < 0.0).expect("silence row");
     assert!(frames[..first_sil].windows(2).all(|w| w[0] < w[1]));
     assert!(frames[..first_sil].iter().all(|&f| f < 150.0));
-    let second: Vec<f32> = frames[first_sil + 1..].iter().copied().take_while(|&f| f >= 0.0).collect();
+    let second: Vec<f32> =
+        frames[first_sil + 1..].iter().copied().take_while(|&f| f >= 0.0).collect();
     assert!(!second.is_empty() && second.iter().all(|&f| f >= 150.0));
     assert!(second.windows(2).all(|w| w[0] < w[1]));
     // Silence and placeholder rows carry no probabilities.
@@ -90,22 +106,29 @@ fn errors(a: &[f32], b: &[f32], floor: f32) -> (f32, f32, f64) {
 
 fn report(case: &str, stage: &str, a: &[f32], b: &[f32], floor: f32) -> f64 {
     let (max, rel, rms) = errors(a, b, floor);
-    println!("{case:>9} {stage:<12} n={:<9} max|d|={max:<10.3e} max rel={rel:<10.3e} rms rel={rms:.3e}", a.len());
+    println!(
+        "{case:>9} {stage:<12} n={:<9} max|d|={max:<10.3e} max rel={rel:<10.3e} rms rel={rms:.3e}",
+        a.len()
+    );
     rms
 }
 
 #[test]
 #[ignore = "requires LILY_TRANSCRIBE_ENCODER"]
 fn encoder_checkpoint_matches_nemo_speech() {
-    let enc = std::env::var("LILY_TRANSCRIBE_ENCODER").expect("LILY_TRANSCRIBE_ENCODER");
+    let enc =
+        std::env::var("LILY_TRANSCRIBE_ENCODER").expect("LILY_TRANSCRIBE_ENCODER");
     let ctx = MetalContext::new().expect("vulkan context");
     crate::instance::acquire().expect("instance lock");
     let t = std::time::Instant::now();
     let pee = PeeEncoder::load(&ctx, std::path::Path::new(&enc)).expect("load");
     println!("load {:.2} s", t.elapsed().as_secs_f64());
-    let Some(dir) = std::env::var_os("LILY_TRANSCRIBE_REF_DIR").map(std::path::PathBuf::from) else {
+    let Some(dir) =
+        std::env::var_os("LILY_TRANSCRIBE_REF_DIR").map(std::path::PathBuf::from)
+    else {
         // Without dumps: a smoke run over a tone.
-        let x: Vec<f32> = (0..16_000 * 5).map(|i| ((i as f32) * 0.05).sin() * 0.1).collect();
+        let x: Vec<f32> =
+            (0..16_000 * 5).map(|i| ((i as f32) * 0.05).sin() * 0.1).collect();
         let out = pee.encode(&ctx, &x).expect("encode");
         assert_eq!(out.frames, (x.len() / 160 + 1).div_ceil(8));
         return;
@@ -138,13 +161,26 @@ fn encoder_checkpoint_matches_nemo_speech() {
         let rmel = read_ref(&d, "mel").expect("mel");
         let nm = pee.cfg.n_mels;
         let mel = Mel { frames: rmel.len() / nm, n_mels: nm, data: rmel };
-        let stats = NormStats { mean: read_ref(&d, "mean").expect("mean"), inv_std: read_ref(&d, "inv_std").expect("inv_std") };
+        let stats = NormStats {
+            mean: read_ref(&d, "mean").expect("mean"),
+            inv_std: read_ref(&d, "inv_std").expect("inv_std"),
+        };
         let (o2, _) = pee.encode_mel(&ctx, &mel, &stats, opts).expect("encode mel");
         let ev2 = ctc.run(&ctx, &o2.asr_states16, o2.frames).expect("ctc");
         let r = |n: &str| read_ref(&d, n).unwrap_or_else(|| panic!("{case}: no {n}"));
-        for (label, o, e) in [("from samples", &out, &ev), ("from ref mel", &o2, &ev2)] {
+        for (label, o, e) in [("from samples", &out, &ev), ("from ref mel", &o2, &ev2)]
+        {
             println!("{case}: {label}");
-            report(case, "asr states", &o.asr_states.to_f32().expect("asr"), &r("asr"), 1.0);
+            let asr_rms = report(
+                case,
+                "asr states",
+                &o.asr_states.to_f32().expect("asr"),
+                &r("asr"),
+                1.0,
+            );
+            // The final projection alone can hide localized ASR errors.
+            // Check the states directly, including the reference-mel pass.
+            assert!(asr_rms < 5e-4, "{case} {label}: ASR states rms rel {asr_rms}");
             report(case, "p80", &o.p80, &r("p80"), 1e-2);
             // The dump is fuse_windows' 10 ms rows before the engine cuts
             // them to the valid mel frames, as `p10` is.
@@ -152,10 +188,23 @@ fn encoder_checkpoint_matches_nemo_speech() {
             report(case, "p10", &o.p10, &r10[..o.p10.len()], 1e-2);
             let fused = o.fused.as_ref().expect("fused").to_f32().expect("fused");
             report(case, "fused", &fused, &r("fused"), 1.0);
-            let rms = report(case, "llm rows", &o.llm_rows_host().expect("rows"), &r("proj"), 1.0);
+            let rms = report(
+                case,
+                "llm rows",
+                &o.llm_rows_host().expect("rows"),
+                &r("proj"),
+                1.0,
+            );
             let bits80 = |p: &[f32]| p.iter().map(|&v| v > 0.5).collect::<Vec<_>>();
-            let flips = bits80(&o.p80).iter().zip(bits80(&r("p80"))).filter(|(a, b)| *a != b).count();
-            println!("{case:>9} p80 > 0.5 decisions differing: {flips} of {}", o.p80.len());
+            let flips = bits80(&o.p80)
+                .iter()
+                .zip(bits80(&r("p80")))
+                .filter(|(a, b)| *a != b)
+                .count();
+            println!(
+                "{case:>9} p80 > 0.5 decisions differing: {flips} of {}",
+                o.p80.len()
+            );
             report(case, "ctc lse", &e.lse, &r("ctc_lse"), 1.0);
             report(case, "ctc max", &e.max, &r("ctc_max"), 1.0);
             report(case, "ctc h", &e.h.to_f32().expect("h"), &r("ctc_h"), 1.0);
@@ -171,23 +220,33 @@ fn encoder_checkpoint_matches_nemo_speech() {
 #[test]
 #[ignore = "requires LILY_TRANSCRIBE_ENCODER"]
 fn encoder_hour_timing() {
-    let enc = std::env::var("LILY_TRANSCRIBE_ENCODER").expect("LILY_TRANSCRIBE_ENCODER");
+    let enc =
+        std::env::var("LILY_TRANSCRIBE_ENCODER").expect("LILY_TRANSCRIBE_ENCODER");
     let ctx = MetalContext::new().expect("vulkan context");
     crate::instance::acquire().expect("instance lock");
     let pee = PeeEncoder::load(&ctx, std::path::Path::new(&enc)).expect("load");
-    let secs: usize = std::env::var("LILY_TRANSCRIBE_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3600);
+    let secs: usize = std::env::var("LILY_TRANSCRIBE_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3600);
     // Speech-like noise: a few tones with an envelope.
     let x: Vec<f32> = (0..secs * 16_000)
         .map(|i| {
             let t = i as f32 / 16_000.0;
-            ((t * 220.0 * 6.283).sin() * 0.05 + (t * 1330.0 * 6.283).sin() * 0.02) * (t * 0.7).sin().abs()
+            let phase = t * std::f32::consts::TAU;
+            ((phase * 220.0).sin() * 0.05 + (phase * 1330.0).sin() * 0.02)
+                * (t * 0.7).sin().abs()
         })
         .collect();
     let t = std::time::Instant::now();
-    let (out, tm) = pee.encode_timed(&ctx, &x, EncodeOptions::default()).expect("encode");
+    let (out, tm) =
+        pee.encode_timed(&ctx, &x, EncodeOptions::default()).expect("encode");
     let enc_s = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
-    let _ = pee.ctc.as_ref().map(|c| c.run(&ctx, &out.asr_states16, out.frames).expect("ctc"));
+    let _ = pee
+        .ctc
+        .as_ref()
+        .map(|c| c.run(&ctx, &out.asr_states16, out.frames).expect("ctc"));
     println!(
         "{secs} s audio, {} frames: encode {enc_s:.2} s (mel {:.2}, speaker {:.2}, asr {:.2}, fusion {:.2}), ctc head {:.2} s",
         out.frames,

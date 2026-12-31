@@ -18,7 +18,8 @@ fn toy_fb(n_mels: usize) -> Vec<f32> {
 #[test]
 fn fft_matches_a_direct_dft() {
     let (swaps, tw_re, tw_im) = fft_tables(N_FFT);
-    let x: Vec<f32> = (0..N_FFT).map(|i| ((i * 7919) % 97) as f32 / 97.0 - 0.5).collect();
+    let x: Vec<f32> =
+        (0..N_FFT).map(|i| ((i * 7919) % 97) as f32 / 97.0 - 0.5).collect();
     let mut re = [0f32; N_FFT];
     let mut im = [0f32; N_FFT];
     re.copy_from_slice(&x);
@@ -58,7 +59,8 @@ fn frames_window_and_statistics() {
     for (k, p) in power.iter_mut().enumerate() {
         let (mut sr, mut si) = (0f64, 0f64);
         for n in 0..WIN_LENGTH {
-            let v = f64::from(pre((f * HOP + n) as i64 - 256)) * f64::from(fe.window[n]);
+            let v =
+                f64::from(pre((f * HOP + n) as i64 - 256)) * f64::from(fe.window[n]);
             let a = -2.0 * std::f64::consts::PI * (k * n) as f64 / N_FFT as f64;
             sr += v * a.cos();
             si += v * a.sin();
@@ -66,18 +68,75 @@ fn frames_window_and_statistics() {
         *p = sr * sr + si * si;
     }
     for m in [0usize, 7, 63] {
-        let acc: f64 = (0..N_BINS).map(|k| f64::from(fe.fb[m * N_BINS + k]) * power[k]).sum();
+        let acc: f64 =
+            (0..N_BINS).map(|k| f64::from(fe.fb[m * N_BINS + k]) * power[k]).sum();
         let expect = (acc + f64::from(LOG_GUARD)).ln() as f32;
         let got = mel.data[f * 64 + m];
         assert!((got - expect).abs() < 1e-3, "mel {m}: {got} vs {expect}");
     }
     let st = norm_stats(&mel);
     for j in [0usize, 30] {
-        let col: Vec<f64> = (0..mel.frames).map(|t| f64::from(mel.data[t * 64 + j])).collect();
+        let col: Vec<f64> =
+            (0..mel.frames).map(|t| f64::from(mel.data[t * 64 + j])).collect();
         let mean = col.iter().sum::<f64>() / col.len() as f64;
-        let var = col.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (col.len() - 1) as f64;
+        let var = col.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
+            / (col.len() - 1) as f64;
         assert!((f64::from(st.mean[j]) - mean).abs() < 1e-5);
         assert!((f64::from(st.inv_std[j]) - 1.0 / (var.sqrt() + 1e-5)).abs() < 1e-4);
+    }
+}
+
+/// Synthetic three-band filterbank: DC, a weighted pair of separated bins,
+/// and Nyquist. Expected log powers below use a direct f64 DFT with the
+/// periodic Hann at offset zero, not the front end's window or FFT tables.
+fn fixture_frontend() -> MelFrontend {
+    let mut fb = vec![0.0; 3 * N_BINS];
+    fb[0] = 1.0;
+    fb[N_BINS + 7] = 0.25;
+    fb[N_BINS + 53] = 0.75;
+    fb[2 * N_BINS + 256] = 1.0;
+    MelFrontend::new(fb, 3).expect("fixture front end")
+}
+
+fn check_log_power(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&x, &y)) in actual.iter().zip(expected).enumerate() {
+        assert!((x - y).abs() < 5e-5, "index {i}: {x} vs {y}");
+    }
+}
+
+#[test]
+fn sparse_signal_log_mel() {
+    let mut x = [0.0; 321];
+    x[0] = 0.5;
+    x[1] = -0.25;
+    x[132] = 0.375;
+    x[183] = 0.125;
+    x[320] = -0.75;
+    let mel = fixture_frontend().compute(&x);
+    check_log_power(
+        &mel.data,
+        &[
+            -9.592465, -3.780173, 0.3783081, -8.161571, -2.979242, 0.4337472, -7.73275,
+            -1.967219, 0.3165892,
+        ],
+    );
+}
+
+#[test]
+fn last_impulse_at_and_over_the_frontend_bucket() {
+    let fe = fixture_frontend();
+    // At exactly 4000 samples pre-emphasis stops with the impulse. One
+    // sample later the next bucket includes its -0.97 echo before the STFT.
+    for (n, expected) in
+        [(4000, [-0.38541284; 3]), (4001, [-6.982007, -1.6106821, 0.9486818])]
+    {
+        let mut x = vec![0.0; n];
+        x[n - 1] = 1.0;
+        let mel = fe.compute(&x);
+        assert_eq!(mel.frames, 26);
+        check_log_power(&mel.data[..25 * 3], &[-16.635532; 25 * 3]);
+        check_log_power(&mel.data[25 * 3..], &expected);
     }
 }
 
@@ -89,8 +148,11 @@ fn read_ref(dir: &std::path::Path, name: &str) -> Vec<f32> {
 #[test]
 #[ignore = "requires LILY_TRANSCRIBE_ENCODER and LILY_TRANSCRIBE_REF_DIR"]
 fn mel_matches_nemo_speech() {
-    let enc = std::env::var("LILY_TRANSCRIBE_ENCODER").expect("LILY_TRANSCRIBE_ENCODER");
-    let dir = std::path::PathBuf::from(std::env::var("LILY_TRANSCRIBE_REF_DIR").expect("LILY_TRANSCRIBE_REF_DIR"));
+    let enc =
+        std::env::var("LILY_TRANSCRIBE_ENCODER").expect("LILY_TRANSCRIBE_ENCODER");
+    let dir = std::path::PathBuf::from(
+        std::env::var("LILY_TRANSCRIBE_REF_DIR").expect("LILY_TRANSCRIBE_REF_DIR"),
+    );
     let g = crate::gguf::Gguf::open(std::path::Path::new(&enc)).expect("gguf");
     let fe = MelFrontend::from_gguf(&g).expect("front end");
     for case in ["ref_jfk", "ref_long"] {
@@ -107,8 +169,14 @@ fn mel_matches_nemo_speech() {
         }
         let st = norm_stats(&mel);
         let (rm, ri) = (read_ref(&d, "mean"), read_ref(&d, "inv_std"));
-        let dm = st.mean.iter().zip(&rm).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        let di = st.inv_std.iter().zip(&ri).map(|(a, b)| ((a - b) / b).abs()).fold(0f32, f32::max);
+        let dm =
+            st.mean.iter().zip(&rm).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let di = st
+            .inv_std
+            .iter()
+            .zip(&ri)
+            .map(|(a, b)| ((a - b) / b).abs())
+            .fold(0f32, f32::max);
         println!(
             "{case}: mel {} values, {differ} differ, max |diff| {max:e}; mean max |diff| {dm:e}, inv_std max rel {di:e}",
             r.len()
@@ -122,11 +190,16 @@ fn mel_matches_nemo_speech() {
 #[ignore = "timing only"]
 fn mel_front_end_timing() {
     let fe = MelFrontend::new(toy_fb(128), 128).expect("front end");
-    let x: Vec<f32> = (0..3600 * SAMPLE_RATE).map(|i| ((i as f32) * 0.013).sin() * 0.1).collect();
+    let x: Vec<f32> =
+        (0..3600 * SAMPLE_RATE).map(|i| ((i as f32) * 0.013).sin() * 0.1).collect();
     let t = std::time::Instant::now();
     let mel = fe.compute(&x);
     let mel_s = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
     let _ = norm_stats(&mel);
-    println!("one hour: {} frames, mel {mel_s:.3} s, stats {:.3} s", mel.frames, t.elapsed().as_secs_f64());
+    println!(
+        "one hour: {} frames, mel {mel_s:.3} s, stats {:.3} s",
+        mel.frames,
+        t.elapsed().as_secs_f64()
+    );
 }
