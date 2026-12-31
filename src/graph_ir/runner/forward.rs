@@ -1890,15 +1890,12 @@ impl LoadedGraph {
                             &exec.dequant_scratch,
                             &exec.f32_gemm_scratch,
                             exec.moe.as_ref().context("MoE scratch missing")?,
+                            snap_row.is_some(),
                         )?;
                     }
                     LoadedOp::Mamba2Block { gdn_index, input, output, mamba } => {
                         let inp = pool.get(input, m)?;
                         let out = pool.alloc_out(output, h, m, &[input])?;
-                        ensure!(
-                            snap_row.is_none(),
-                            "speculative verify rollback is not supported with Mamba-2 layers"
-                        );
                         super::mamba::run_mamba2_block_layout(
                             ctx,
                             pass,
@@ -1912,6 +1909,7 @@ impl LoadedGraph {
                             &exec.dequant_scratch,
                             &exec.f32_gemm_scratch,
                             exec.mamba.as_ref().context("Mamba-2 scratch missing")?,
+                            snap_row,
                         )?;
                     }
                 }

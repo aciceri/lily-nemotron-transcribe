@@ -144,7 +144,11 @@ impl GraphModel {
         Ok(Some(spec))
     }
 
-    fn from_graph(ctx: &MetalContext, graph: LoadedGraph, max_seq: usize) -> Self {
+    pub(in crate::graph_ir) fn from_graph(
+        ctx: &MetalContext,
+        graph: LoadedGraph,
+        max_seq: usize,
+    ) -> Self {
         let max_seq = graph.context_cap().min(max_seq).clamp(1, STD_KERNEL_CONTEXT);
         let gpu_decode = graph.is_fully_gpu_for_rows(ctx, 1);
         let default_batch = crate::engine::scheduling::DEFAULT_MAX_BATCH;
@@ -643,6 +647,8 @@ fn graph_load_options(path: Option<&Path>, options: &LoadOptions) -> GraphLoadOp
         session_max_seq: options.session_context.map(|s| s.max_seq),
         cached_states: options.cached_states,
         mtp_drafts: options.mtp_drafts,
+        transcribe_mtp: std::env::var_os("LILY_NEMOTRON_TRANSCRIBE_MTP")
+            .is_some_and(|v| v == "1"),
         source_path: path.map(Path::to_path_buf),
         enable_ane: options.lora.is_none(),
         kv_format: options.kv_format,

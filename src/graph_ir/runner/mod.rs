@@ -189,6 +189,8 @@ pub(crate) struct GraphLoadOptions {
     pub(crate) cached_states: crate::kernels::state_codec::CachedStates,
     /// Maximum speculative draft count requested (`--mtp-drafts`).
     pub(crate) mtp_drafts: usize,
+    /// Explicit second gate: generic server defaults can request drafts.
+    pub(crate) transcribe_mtp: bool,
     /// Original model path for sibling `mtp-*.gguf` discovery when `gguf.path`
     /// differs from the user-supplied checkpoint path.
     pub(crate) source_path: Option<std::path::PathBuf>,
@@ -211,6 +213,7 @@ impl Default for GraphLoadOptions {
             session_max_seq: None,
             cached_states: crate::kernels::state_codec::CachedStates::default(),
             mtp_drafts: 0,
+            transcribe_mtp: false,
             source_path: None,
             enable_ane: true,
             kv_format: KvFormat::Bf16,
@@ -1147,6 +1150,10 @@ impl GdnReplayScratch {
                         layers.push(None);
                     }
                     gdn_idx += 1;
+                } else if matches!(op, LoadedOp::Mamba2Block { .. }) {
+                    // Mamba only uses the two-row snapshot path, never GDN replay.
+                    layers.push(None);
+                    gdn_idx += 1;
                 }
             }
         }
@@ -1167,7 +1174,14 @@ impl GdnReplayScratch {
     }
 }
 
-/// The companion Qwen3.5/3.6 MTP block (`blk.<n_layer>` of `mtp-*.gguf`): a
+/// Qwen normalizes and rotates its keys and uses a final RMSNorm. Nemotron
+/// instead has plain NoPE keys and a bias-free LayerNorm on the draft head.
+enum MtpNorm {
+    Qwen { k_norm: Tensor },
+    Nemotron { zero_bias: Tensor, eps: f32 },
+}
+
+/// A companion or inline MTP block (`blk.<n_layer>`): a
 /// full-attention block with its MoE or dense MLP, fed by `eh_proj` of the next
 /// token's normed embedding and the trunk's normed hidden state, reusing the
 /// trunk's embedding and LM head.
@@ -1175,7 +1189,7 @@ struct MtpW {
     layer: LoadedLayer,
     attn_norm: Tensor,
     kv_weight: LinearWeights,
-    k_norm: Tensor,
+    norm: MtpNorm,
     eh_proj: LinearWeights,
     enorm: Tensor,
     hnorm: Tensor,
@@ -1189,7 +1203,7 @@ struct MtpW {
     checkpoint_id: String,
 }
 
-/// Per-session state for the companion Qwen3.5/3.6 MTP head.
+/// Per-session state for a companion or inline MTP head.
 pub(crate) struct GenericMtpState {
     pub(crate) k: KvCache,
     pub(crate) v: KvCache,
@@ -1654,6 +1668,8 @@ pub(crate) struct GraphSpecScratch {
     pub(crate) draft_probs: Tensor,
     pub(crate) draft_dists: crate::kernels::sample::DraftDists,
     pub(crate) copy_drafts: Vec<u32>,
+    /// Per-call script guard; only the Transcribe verifier installs it.
+    pub(in crate::graph_ir) transcribe_mask: Option<Tensor>,
     dflash2: Option<crate::dflash2::DFlash2Scratch>,
     dflash2_dequant: Tensor,
     gdn_replay: Option<GdnReplayScratch>,
@@ -1787,6 +1803,7 @@ impl GraphSpecScratch {
             draft_probs: Tensor::zeros(ctx, &[verify_rows], DType::F32)?,
             draft_dists: crate::kernels::sample::DraftDists::new(ctx, verify_rows)?,
             copy_drafts: Vec::new(),
+            transcribe_mask: None,
             dflash2,
             dflash2_dequant,
             gdn_replay,

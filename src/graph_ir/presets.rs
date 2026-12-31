@@ -1064,7 +1064,7 @@ fn qwen36_spec_inner(
 /// experts with sigmoid routing, the `exp_probs_b` selection bias, the
 /// renormalized weights scaled by `expert_weights_scale`, and one ungated
 /// shared expert) and `attn` (GQA with no positional encoding: Nemotron-H's
-/// attention layers have no RoPE). The MTP blocks after the trunk are skipped.
+/// attention layers have no RoPE). Optional MTP runs separately from the trunk.
 pub fn nemotron_h_spec_from_config(cfg: &crate::nemotron_h::Config) -> ModelGraphSpec {
     use crate::nemotron_h::LayerKind;
     let h = cfg.hidden;

@@ -70,6 +70,20 @@ The inference timings
 include overlapping substage measurements; do not sum them to estimate wall
 time. See [prefill comparisons](performance.md#nemotron-h-speech-prefill).
 
+## Optional native draft head
+
+Set `LILY_NEMOTRON_TRANSCRIBE_MTP=1` before starting the CLI or speech server
+for experimental one-token speculation with the decoder GGUF's embedded head.
+The speech engine sets the draft depth automatically. Use greedy decoding
+(`--temperature 0` on the CLI); sampling uses the ordinary decoder. No DFlash2
+file is needed. Leave the variable unset for the default serial decoder.
+
+Set `LILY_TRANSCRIBE_MTP_STATS=1` to print proposal and acceptance counts to
+stderr for each speculative decode. Compare both text and word rows with the
+serial result before measuring speed. The verifier uses the serial expert
+reductions even when the prompt uses grouped prefill. See
+[architecture](architecture.md) for rollback details.
+
 ## Verify
 
 `tools/e2e/speech.py --help` describes the loopback smoke test (run with

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use crate::{
     engine::{
         self, DecodeStateApi, Draw, LanguageModel, LoadOptions, Prefill, ScratchApi,
-        media::MediaSpan,
+        Speculation, media::MediaSpan,
     },
     gguf::{Gguf, Value},
     graph_ir::{GraphModel, GraphScratch, GraphState},
@@ -126,12 +126,19 @@ impl Decoder {
         // for exactly these checkpoints (graph_ir/engine/loading.rs).
         let gpu_bf16 = g.get("nemo_speech.speech_model").is_some();
         drop(g);
-        // GraphModel::load acquires the per-account instance lock. No
-        // speculative head: generic media prefill cannot prime its state.
+        // Only the native one-token head supports rollback of both Mamba
+        // buffers. Leave it unloaded unless specifically requested.
+        let mtp = gpu_bf16
+            && std::env::var_os("LILY_NEMOTRON_TRANSCRIBE_MTP")
+                .is_some_and(|v| v == "1");
         let model = GraphModel::load(
             ctx,
             path,
-            &LoadOptions { kv_format: KvFormat::Bf16, ..LoadOptions::default() },
+            &LoadOptions {
+                kv_format: KvFormat::Bf16,
+                mtp_drafts: usize::from(mtp),
+                ..LoadOptions::default()
+            },
         )?;
         ensure!(
             pieces.len() == model.vocab_size() && im_end < pieces.len(),
@@ -210,54 +217,101 @@ impl Decoder {
         )?;
         ensure!(fed == tokens.len(), "SALM: request cancelled");
         check_cancelled(request.cancelled)?;
-        self.step(ctx, last, 0)?;
+        let gpu_pick = self.gpu_bf16 && policy::is_greedy(request.options.temperature);
+        let speculative = gpu_pick && self.model.max_drafts() == 1;
+        if !speculative {
+            self.step(ctx, last, 0)?;
+        }
         *result.timings.entry("prefill_s".into()).or_default() +=
             start.elapsed().as_secs_f64();
 
         let start = Instant::now();
         let mut sampler = Sampler::new(request.options)?;
         let mut output = Output::default();
-        let gpu_pick = self.gpu_bf16 && policy::is_greedy(request.options.temperature);
-        for step in 0..prompt.budget {
+        let mut generated = 0;
+        let mut ended = false;
+        if speculative {
             let banned: &[usize] = if request.latin { &self.banned } else { &[] };
-            check_cancelled(request.cancelled)?;
-            // Removing other candidates cannot change a legal winner. In
-            // the common case only read one id, not the whole vocabulary.
-            let winner = if gpu_pick {
-                let id = self.scratch.next_token().to_u32()?[1 - step % 2] as usize;
-                ensure!(id < self.pieces.len(), "invalid SALM token id {id}");
-                Some(id).filter(|id| banned.binary_search(id).is_err())
-            } else {
-                None
-            };
-            let id = if let Some(id) = winner {
-                id
-            } else {
-                let mut logits = self.scratch.logits().to_f32()?;
-                ensure!(logits.len() == self.pieces.len(), "SALM logits size mismatch");
-                sampler.pick(&mut logits, banned)?
-            };
-            let eot = id == self.im_end;
-            let limit = step + 1 == prompt.budget;
-            let runaway =
-                !eot && output.commit(id, &self.pieces[id], request.on_text)?;
-            if eot || runaway || limit {
-                result.finish_reason =
-                    if limit && !eot && !runaway { "length" } else { "stop" }.into();
-                let usage = policy::decode_usage(
-                    (prompt.tokens.len() - prompt.audio.len) as i64,
-                    prompt.audio.len as i64,
-                    (step + usize::from(!eot)) as i64,
-                    eot,
+            let (ids, stats) = self.model.speculate_transcribe(
+                ctx,
+                &mut self.state,
+                &mut self.scratch,
+                last,
+                prompt.budget,
+                self.im_end as u32,
+                banned,
+                &mut |id| {
+                    check_cancelled(request.cancelled)?;
+                    let piece = self
+                        .pieces
+                        .get(id as usize)
+                        .context("invalid speculative token")?;
+                    Ok(!output.commit(id as usize, piece, request.on_text)?)
+                },
+            )?;
+            if std::env::var_os("LILY_TRANSCRIBE_MTP_STATS").is_some() {
+                eprintln!(
+                    "SALM MTP: drafted={} accepted={}",
+                    stats.drafted, stats.accepted
                 );
-                let mut total = Some(result.usage);
-                policy::add_usage(&mut total, Some(usage));
-                result.usage = total.unwrap_or_default();
-                break;
             }
-            check_cancelled(request.cancelled)?;
-            self.step(ctx, id as u32, step + 1)?;
+            ended = matches!(stats.finish, crate::generate::FinishReason::StopToken);
+            generated = ids.len().saturating_sub(usize::from(ended));
+            result.finish_reason =
+                if matches!(stats.finish, crate::generate::FinishReason::Length) {
+                    "length"
+                } else {
+                    "stop"
+                }
+                .into();
+        } else {
+            for step in 0..prompt.budget {
+                let banned: &[usize] = if request.latin { &self.banned } else { &[] };
+                check_cancelled(request.cancelled)?;
+                // Removing other candidates cannot change a legal winner. In
+                // the common case only read one id, not the whole vocabulary.
+                let winner = if gpu_pick {
+                    let id = self.scratch.next_token().to_u32()?[1 - step % 2] as usize;
+                    ensure!(id < self.pieces.len(), "invalid SALM token id {id}");
+                    Some(id).filter(|id| banned.binary_search(id).is_err())
+                } else {
+                    None
+                };
+                let id = if let Some(id) = winner {
+                    id
+                } else {
+                    let mut logits = self.scratch.logits().to_f32()?;
+                    ensure!(
+                        logits.len() == self.pieces.len(),
+                        "SALM logits size mismatch"
+                    );
+                    sampler.pick(&mut logits, banned)?
+                };
+                let eot = id == self.im_end;
+                let limit = step + 1 == prompt.budget;
+                let runaway =
+                    !eot && output.commit(id, &self.pieces[id], request.on_text)?;
+                if eot || runaway || limit {
+                    result.finish_reason =
+                        if limit && !eot && !runaway { "length" } else { "stop" }
+                            .into();
+                    generated = step + usize::from(!eot);
+                    ended = eot;
+                    break;
+                }
+                check_cancelled(request.cancelled)?;
+                self.step(ctx, id as u32, step + 1)?;
+            }
         }
+        let usage = policy::decode_usage(
+            (prompt.tokens.len() - prompt.audio.len) as i64,
+            prompt.audio.len as i64,
+            generated as i64,
+            ended,
+        );
+        let mut total = Some(result.usage);
+        policy::add_usage(&mut total, Some(usage));
+        result.usage = total.unwrap_or_default();
         *result.timings.entry("decode_s".into()).or_default() +=
             start.elapsed().as_secs_f64();
         result.text = output.text;

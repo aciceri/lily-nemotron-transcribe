@@ -133,6 +133,7 @@ pub(super) fn run_moe_block<'a>(
     dequant_scratch: &Tensor,
     f32_gemm_scratch: &Tensor,
     ms: &MoeScratch,
+    verifying: bool,
 ) -> Result<()> {
     if m_cfg.relu2 {
         return run_relu2_moe_block(
@@ -146,6 +147,7 @@ pub(super) fn run_moe_block<'a>(
             dequant_scratch,
             f32_gemm_scratch,
             ms,
+            verifying,
         );
     }
     ensure!(
@@ -864,6 +866,7 @@ fn run_relu2_moe_block<'a>(
     dequant_scratch: &Tensor,
     f32_gemm_scratch: &Tensor,
     ms: &MoeScratch,
+    verifying: bool,
 ) -> Result<()> {
     let e = m_cfg.num_experts;
     let k = m_cfg.top_k;
@@ -918,7 +921,11 @@ fn run_relu2_moe_block<'a>(
     let grouped_on = *GROUPED_ON.get_or_init(|| {
         crate::kernels::linear::env_flag_default_on("LILY_RELU2_GROUPED")
     });
+    // Verification must use the same per-slot reductions as single-token
+    // decode. Grouped prefill changes the BF16 result before routing in the
+    // next layer, even on the first (mandatory) row of a rejected draft.
     let grouped = (m > 1
+        && !verifying
         && grouped_on
         && ctx.matrix_units()
         && e <= 512

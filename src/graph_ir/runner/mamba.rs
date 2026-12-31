@@ -23,6 +23,7 @@ pub(super) fn run_mamba2_block_layout<'a>(
     dequant_scratch: &Tensor,
     f32_gemm_scratch: &Tensor,
     scratch: &MambaScratch,
+    snap_row: Option<usize>,
 ) -> Result<()> {
     let dims = mb.dims;
     let inner = dims.inner();
@@ -54,40 +55,55 @@ pub(super) fn run_mamba2_block_layout<'a>(
                 && st.state.numel() >= inner * dims.state,
             "layer state does not hold this Mamba-2 geometry"
         );
-        let proj_r = proj.view(off * pd, &[run.len, pd])?;
-        let xbc_r = xbc.view(off * conv_dim, &[run.len, conv_dim])?;
-        let y_r = y.view(off * inner, &[run.len, inner])?;
-        mamba2::conv(
-            ctx,
-            p,
-            &proj_r,
-            pd,
-            inner,
-            &mb.conv_w,
-            &mb.conv_b,
-            st.conv,
-            &xbc_r,
-            run.len,
-            conv_dim,
-            mb.conv_kernel,
-        )?;
-        p.memory_barrier()?;
-        mamba2::scan(
-            ctx,
-            p,
-            dims,
-            &xbc_r,
-            &proj_r,
-            pd,
-            inner + conv_dim,
-            &mb.a,
-            &mb.d,
-            &mb.dt_bias,
-            st.state,
-            &y_r,
-            run.len,
-        )?;
-        off += run.len;
+        // With a single draft there are only two possible end states:
+        // after the mandatory row, or after both rows. Keep projections and
+        // gated norm batched, splitting only the two stateful kernels.
+        let snapshot = snap_row.is_some() && run.len > 1;
+        ensure!(
+            !snapshot || (snap_row == Some(0) && run.len == 2),
+            "Mamba-2 verification supports just one draft"
+        );
+        let len = if snapshot { 1 } else { run.len };
+        for part in 0..if snapshot { 2 } else { 1 } {
+            let proj_r = proj.view(off * pd, &[len, pd])?;
+            let xbc_r = xbc.view(off * conv_dim, &[len, conv_dim])?;
+            let y_r = y.view(off * inner, &[len, inner])?;
+            mamba2::conv(
+                ctx,
+                p,
+                &proj_r,
+                pd,
+                inner,
+                &mb.conv_w,
+                &mb.conv_b,
+                st.conv,
+                &xbc_r,
+                len,
+                conv_dim,
+                mb.conv_kernel,
+            )?;
+            p.memory_barrier()?;
+            mamba2::scan(
+                ctx,
+                p,
+                dims,
+                &xbc_r,
+                &proj_r,
+                pd,
+                inner + conv_dim,
+                &mb.a,
+                &mb.d,
+                &mb.dt_bias,
+                st.state,
+                &y_r,
+                len,
+            )?;
+            off += len;
+
+            if snapshot && part == 0 {
+                save_mamba_snapshot(ctx, p, &st)?;
+            }
+        }
     }
     p.memory_barrier()?;
     mamba2::gated_norm(
@@ -114,4 +130,18 @@ pub(super) fn run_mamba2_block_layout<'a>(
         dequant_scratch,
         f32_gemm_scratch,
     )
+}
+
+/// The recurrent matrix and the convolution history must be committed as a
+/// pair. The two barriers order both copies between the in-place updates.
+fn save_mamba_snapshot(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    st: &GdnSlotRef<'_>,
+) -> Result<()> {
+    let alt = st.alt.context("missing Mamba-2 rollback buffers")?;
+    pass.memory_barrier()?;
+    elementwise::copy_words(ctx, pass, st.conv, &alt.conv)?;
+    elementwise::copy_words(ctx, pass, st.state, &alt.state)?;
+    pass.memory_barrier()
 }

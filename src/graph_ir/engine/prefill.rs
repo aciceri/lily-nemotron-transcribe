@@ -605,7 +605,8 @@ impl Prefill for GraphModel {
                 // rows of its placeholder tokens (`ExecScratch::media_rows`).
                 ensure!(!tokens.is_empty(), "empty graph_ir prefill");
                 ensure!(
-                    !graph.has_mtp() && !graph.has_dflash2(),
+                    (!graph.has_mtp() || graph.has_nemotron_mtp())
+                        && !graph.has_dflash2(),
                     "soft-token prefill with a draft head is not implemented"
                 );
                 let vocab = self.vocab_size();
@@ -645,8 +646,19 @@ impl Prefill for GraphModel {
                         }
                     }
                     *exec.media_rows.borrow_mut() = rows;
-                    let res =
-                        graph.forward_chunk(ctx, st, exec, &logits_view, part, false);
+                    let res = if graph.has_nemotron_mtp() {
+                        graph.prefill_mtp_chunk(
+                            ctx,
+                            st,
+                            exec,
+                            &logits_view,
+                            &mut gst.spec,
+                            gsc.spec.get_mut(),
+                            part,
+                        )
+                    } else {
+                        graph.forward_chunk(ctx, st, exec, &logits_view, part, false)
+                    };
                     exec.media_rows.borrow_mut().clear();
                     res
                 })

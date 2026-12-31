@@ -9,7 +9,8 @@
 //! positional encoding. The layer kind is read from the per-layer metadata
 //! arrays (`attention.head_count_kv` non-zero: attention; `feed_forward_length`
 //! non-zero: MoE; otherwise Mamba-2), as llama.cpp does. Blocks past the trunk
-//! (`nextn_predict_layers`) are the MTP head, which v1 skips.
+//! (`nextn_predict_layers`) are a separate MTP head, loaded only for
+//! explicitly opted-in Transcribe checkpoints.
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -35,7 +36,7 @@ pub enum LayerKind {
 pub struct Config {
     /// Trunk layers (the MTP blocks are not counted).
     pub n_layer: usize,
-    /// MTP blocks after the trunk (`blk.{n_layer}.*`), skipped by v1.
+    /// MTP blocks after the trunk (`blk.{n_layer}.*`), not target layers.
     pub n_mtp: usize,
     pub hidden: usize,
     pub vocab: usize,
