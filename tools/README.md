@@ -324,6 +324,12 @@ Keep traces, hidden states, and outputs outside the repository.
 
 ## e2e/
 
+`speech.py --port PORT [--api-key-file FILE] /path/to/jfk.wav` checks a
+running [speech server](../docs/speech-server.md) on loopback. Use the WAV
+from NeMo-Speech.cpp's `test_files/asr/wav/test/` and start the server with
+`--stats-db off`. The test exercises the multipart routes and compares chat
+streaming with the complete response. It needs Python 3 and no extra packages.
+
 End-to-end server test scripts (`e2e.sh`, `disk.py`, `durable.py`,
 `longctx.py`, `vision.py`) exercising HTTP chat/completions, session
 persistence, durable preambles, long context, and image inputs against a

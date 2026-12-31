@@ -13,6 +13,9 @@ The target alone also supports the disk cache.
 
 ## Offline speech CLI (in development)
 
+See the [speech guide](nemotron-transcribe.md) for setup and the
+[speech API](speech-server.md) for `--speech-encoder` and HTTP requests.
+
 `lily-transcribe` targets the matching IQ4_NL decoder and Encoder-F16 files
 from [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF).
 The CLI defaults to the NeMo-Speech.cpp speech context of 73,728 tokens.
@@ -25,7 +28,9 @@ lily-transcribe --model "$DECODER" --encoder "$ENCODER" --language it --format s
 lily-transcribe --model "$DECODER" --encoder "$ENCODER" --task translate --target-language en talk.mp3
 ```
 
-The CLI takes one WAV, FLAC or MP3 recording (up to one hour). It writes
+The CLI takes one regular WAV, FLAC or MP3 file (up to 512 MiB and one hour).
+If alignment is incomplete, subtitle output uses a single cue containing the
+full transcript. JSON retains available word times and reports `unaligned_words`. It writes
 text, JSON, SRT or VTT to stdout and diagnostics to stderr. JSON includes
 usage, duration and stage timings in seconds. Use `--timestamps` for word
 rows or `--diarize` for words and speaker segments. Word speaker tags are
