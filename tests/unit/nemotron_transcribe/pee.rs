@@ -41,6 +41,45 @@ fn windows_cover_the_utterance() {
 }
 
 #[test]
+fn cancellation_stops_at_complete_window_boundaries() {
+    // Exercise the same scheduler used for speaker, ASR, fusion, CTC and
+    // emissions passes, without a model or a device.
+    let windows = head_windows(1100, 500, 50, 50);
+    for stop_after in 0..=windows.len() {
+        let completed = std::cell::Cell::new(0);
+        let result = run_windows(&windows, &|| completed.get() >= stop_after, |w| {
+            assert_eq!(w, &windows[completed.get()]);
+            completed.set(completed.get() + 1);
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(completed.get(), stop_after);
+    }
+    let mut seen = Vec::new();
+    run_windows(&windows, &|| false, |w| {
+        seen.push(*w);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, windows);
+}
+
+#[test]
+fn cancellation_interrupts_emission_conversion_inside_a_chunk() {
+    let logits = [2.125; 512];
+    let lse = [3.0; 256];
+    let mut out = Vec::new();
+    let started = std::cell::Cell::new(false);
+    let cancel = || started.replace(true);
+    let err = append_emissions(&mut out, &logits, &lse, 2, true, &cancel).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    assert!(!out.is_empty() && out.len() < logits.len());
+    out.clear();
+    append_emissions(&mut out, &logits, &lse, 2, true, &|| false).unwrap();
+    assert_eq!(out, [-0.875; 512]);
+}
+
+#[test]
 fn rope_table_and_bf16() {
     let t = rope_table(3, 4);
     assert_eq!(&t[..4], &[1.0, 0.0, 1.0, 0.0]);

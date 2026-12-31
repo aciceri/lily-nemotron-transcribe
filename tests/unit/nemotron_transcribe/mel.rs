@@ -16,6 +16,21 @@ fn toy_fb(n_mels: usize) -> Vec<f32> {
 }
 
 #[test]
+fn mel_can_stop_between_fft_batches() {
+    let front = MelFrontend::new(toy_fb(3), 3).unwrap();
+    let samples = vec![0.1; HOP * 4200];
+    let padding_polls = (samples.len().div_ceil(FE_BUCKET) * FE_BUCKET).div_ceil(65536);
+    let polls = std::cell::Cell::new(0);
+    let err = front
+        .compute_cancellable(&samples, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() == padding_polls + 3
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "SALM: request cancelled");
+}
+
+#[test]
 fn fft_matches_a_direct_dft() {
     let (swaps, tw_re, tw_im) = fft_tables(N_FFT);
     let x: Vec<f32> =

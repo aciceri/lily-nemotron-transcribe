@@ -125,6 +125,15 @@ impl MelFrontend {
     /// The raw log-mel of 16 kHz samples, as the engine computes it (the clip
     /// bucketing included).
     pub fn compute(&self, samples: &[f32]) -> Mel {
+        self.compute_cancellable(samples, &|| false).expect("never cancelled")
+    }
+
+    pub(super) fn compute_cancellable(
+        &self,
+        samples: &[f32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Mel> {
+        ensure!(!cancelled(), "SALM: request cancelled");
         let n = samples.len();
         let frames = Self::frames_for(n);
         let n_fe = n.div_ceil(FE_BUCKET) * FE_BUCKET;
@@ -133,6 +142,9 @@ impl MelFrontend {
         let half = N_FFT / 2;
         let mut padded = vec![0f32; n_fe + N_FFT];
         for i in 0..n_fe {
+            if i % 65536 == 0 {
+                ensure!(!cancelled(), "SALM: request cancelled");
+            }
             let x = if i < n { samples[i] } else { 0.0 };
             let prev = if i > 0 && i - 1 < n { samples[i - 1] } else { 0.0 };
             // The reference skips the filter for fewer than two samples.
@@ -142,15 +154,26 @@ impl MelFrontend {
         let n_mels = self.n_mels;
         let mut data = vec![0f32; frames * n_mels];
         const CHUNK: usize = 256;
-        data.par_chunks_mut(CHUNK * n_mels).enumerate().for_each(|(c, out)| {
-            let mut re = [0f32; N_FFT];
-            let mut im = [0f32; N_FFT];
-            for (j, row) in out.chunks_exact_mut(n_mels).enumerate() {
-                let f = c * CHUNK + j;
-                self.frame(&padded[f * HOP..f * HOP + N_FFT], &mut re, &mut im, row);
-            }
-        });
-        Mel { data, frames, n_mels }
+        // Poll on the caller thread: the callback need not be Sync.
+        const BATCH: usize = CHUNK * 16;
+        for (batch, rows) in data.chunks_mut(BATCH * n_mels).enumerate() {
+            ensure!(!cancelled(), "SALM: request cancelled");
+            rows.par_chunks_mut(CHUNK * n_mels).enumerate().for_each(|(c, out)| {
+                let mut re = [0f32; N_FFT];
+                let mut im = [0f32; N_FFT];
+                for (j, row) in out.chunks_exact_mut(n_mels).enumerate() {
+                    let f = batch * BATCH + c * CHUNK + j;
+                    self.frame(
+                        &padded[f * HOP..f * HOP + N_FFT],
+                        &mut re,
+                        &mut im,
+                        row,
+                    );
+                }
+            });
+        }
+        ensure!(!cancelled(), "SALM: request cancelled");
+        Ok(Mel { data, frames, n_mels })
     }
 
     /// One frame's log-mel row from its 512 padded samples.

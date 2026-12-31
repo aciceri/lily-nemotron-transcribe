@@ -908,8 +908,19 @@ fn word_timestamps_failure_reasons() {
     missing.head = None;
     let d = word_timestamps(&tokenizer, "m", &missing, "hello", &[]);
     assert_eq!(d.failure_reason, Some("ctc_evidence_unavailable"));
+    assert_eq!(d.unaligned_words, 1);
+    assert_eq!(missing_units("<spk:1> hello world </s>", &["</s>".into()]), 2);
+    // No character can fit below blank 0. Only the static failure category
+    // is safe to log; the detailed tokenizer error quotes the input unit.
+    let invalid = TimestampEvidence { blank: 0, ..ev };
+    let rejected = word_timestamps(&tokenizer, "m", &invalid, "私密", &[]);
+    assert!(rejected.error.contains('私'));
+    assert_eq!(rejected.failure_reason, Some("ctc_alignment_failed"));
+    assert_eq!(rejected.unaligned_words, 2);
+    assert!(rejected.warnings.is_empty());
     let long = "word ".repeat(200);
     let d = word_timestamps(&tokenizer, "m", &ev, &long, &[]);
+    assert_eq!(d.unaligned_words, 200);
     assert_eq!(d.failure_reason, Some("ctc_alignment_failed"));
     assert!(
         d.model.is_none()
@@ -935,6 +946,7 @@ fn word_timestamps_failure_reasons() {
     let d = word_timestamps(&tokenizer, "m", &huge, "hello", &[]);
     assert_eq!(d.status, AlignmentStatus::Unavailable);
     assert!(d.error.contains("frame limit"));
+    assert_eq!(d.unaligned_words, 1);
     let silent = TimestampEvidence { activity: Some(&[0.; 320]), ..ev };
     let tagged = word_timestamps(&tokenizer, "m", &silent, "<SPK:0> hello", &[]);
     assert_eq!(tagged.unaligned_words, 1);

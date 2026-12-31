@@ -377,6 +377,28 @@ fn mp3_rejects_partial_frames_and_skipped_bytes_without_a_length_tag() {
     assert_eq!(load_audio(&file).unwrap_err().status, 422);
 }
 
+#[test]
+fn cancel_during_wav_blocks_and_compressed_packets() {
+    // More than the pipe capacity: cancellation must unblock the MP3 producer.
+    let mut frame = [0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+    for file in [
+        wav(b"RIFF", &fmt(1, 1, 16000, 16, false), &pcm16(&tone(BLOCK * 16)), false),
+        wav(b"RIFF", &fmt(3, 1, 44100, 32, false), &vec![0; BLOCK * 16 * 4], false),
+        frame.repeat(512),
+    ] {
+        let polls = std::cell::Cell::new(0);
+        let err = load_audio_cancellable(&file, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 10
+        })
+        .unwrap_err();
+        assert_eq!(err.status, 499);
+        assert!(!err.over_limit);
+        assert!(load_audio(&file).is_ok());
+    }
+}
+
 fn read_ref(dir: &std::path::Path, name: &str) -> Vec<f32> {
     let bytes = std::fs::read(dir.join(format!("{name}.f32"))).expect("reference dump");
     bytemuck::pod_collect_to_vec(&bytes)

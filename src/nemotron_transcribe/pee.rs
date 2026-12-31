@@ -949,6 +949,26 @@ fn window_rows(cfg: &PeeConfig) -> usize {
     cfg.online_inference_length + cfg.chunk_left_context + cfg.chunk_right_context
 }
 
+fn checkpoint(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    ensure!(!cancelled(), "SALM: request cancelled");
+    Ok(())
+}
+
+/// Each window owns a complete synchronous pass. Only poll outside it:
+/// cancellation must not release scratch buffers still in use by the GPU.
+fn run_windows<T>(
+    windows: impl IntoIterator<Item = T>,
+    cancelled: &dyn Fn() -> bool,
+    mut run: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    checkpoint(cancelled)?;
+    for window in windows {
+        run(window)?;
+        checkpoint(cancelled)?;
+    }
+    Ok(())
+}
+
 impl PeeEncoder {
     /// Loads the encoder GGUF (`...-Encoder-F16.gguf`).
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
@@ -1024,13 +1044,26 @@ impl PeeEncoder {
         samples: &[f32],
         opts: EncodeOptions,
     ) -> Result<(EncoderOutput, EncodeTimings)> {
+        self.encode_timed_cancellable(ctx, samples, opts, &|| false)
+    }
+
+    pub(super) fn encode_timed_cancellable(
+        &self,
+        ctx: &MetalContext,
+        samples: &[f32],
+        opts: EncodeOptions,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(EncoderOutput, EncodeTimings)> {
+        checkpoint(cancelled)?;
         // The unbiased per-feature std needs two mel frames.
         ensure!(samples.len() >= 2 * super::mel::HOP, "audio too short");
         let t0 = std::time::Instant::now();
-        let mel = self.front.compute(samples);
+        let mel = self.front.compute_cancellable(samples, cancelled)?;
+        checkpoint(cancelled)?;
         let stats = norm_stats(&mel);
         let mel_s = t0.elapsed().as_secs_f64();
-        let (out, mut t) = self.encode_mel(ctx, &mel, &stats, opts)?;
+        let (out, mut t) =
+            self.encode_mel_cancellable(ctx, &mel, &stats, opts, cancelled)?;
         t.mel_s = mel_s;
         Ok((out, t))
     }
@@ -1043,7 +1076,19 @@ impl PeeEncoder {
         stats: &NormStats,
         opts: EncodeOptions,
     ) -> Result<(EncoderOutput, EncodeTimings)> {
+        self.encode_mel_cancellable(ctx, mel, stats, opts, &|| false)
+    }
+
+    fn encode_mel_cancellable(
+        &self,
+        ctx: &MetalContext,
+        mel: &Mel,
+        stats: &NormStats,
+        opts: EncodeOptions,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(EncoderOutput, EncodeTimings)> {
         let cfg = &self.cfg;
+        checkpoint(cancelled)?;
         let nm = cfg.n_mels;
         ensure!(mel.n_mels == nm && mel.frames >= 1, "mel of {} bins", mel.n_mels);
         let t_mel = mel.frames;
@@ -1062,11 +1107,13 @@ impl PeeEncoder {
         // Speaker probabilities first: a multi-window utterance runs the
         // speaker branch window by window with its streaming state.
         let t0 = std::time::Instant::now();
+        checkpoint(cancelled)?;
         let (p80, p10) = if plan.len() == 1 {
             self.speakers_offline(ctx, &mel_t, plan[0])?
         } else {
-            self.speakers_streaming(ctx, &mel_t, &plan)?
+            self.speakers_streaming(ctx, &mel_t, &plan, cancelled)?
         };
+        checkpoint(cancelled)?;
         timings.speaker_s = t0.elapsed().as_secs_f64();
         ensure!(
             p80.len() == frames * cfg.num_speakers,
@@ -1090,7 +1137,7 @@ impl PeeEncoder {
             DType::F32,
         )?;
         let mut t_out = 0;
-        for w in &plan {
+        run_windows(&plan, cancelled, |w| {
             let pass = ctx.begin()?;
             let l = self.asr.pre_encode(
                 ctx,
@@ -1112,13 +1159,14 @@ impl PeeEncoder {
             self.asr.tf.final_norm(ctx, &pass, &ws, w.left_drop, w.core, out)?;
             pass.commit_wait()?;
             t_out += w.core;
-        }
+            Ok(())
+        })?;
         timings.asr_s = t0.elapsed().as_secs_f64();
 
         // Fusion and projection over the joined frames.
         let t0 = std::time::Instant::now();
         let (llm_rows, fused) =
-            self.fuse(ctx, &asr_states, &p80, frames, opts.fused)?;
+            self.fuse(ctx, &asr_states, &p80, frames, opts.fused, cancelled)?;
         timings.fusion_s = t0.elapsed().as_secs_f64();
         let thr = cfg.speaker_activity_threshold;
         let speech = p80.iter().any(|&p| p > thr);
@@ -1147,6 +1195,7 @@ impl PeeEncoder {
         p80: &[f32],
         frames: usize,
         keep_fused: bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         let cfg = &self.cfg;
         let (d, s, dp) = (cfg.asr.dims.d_model, cfg.num_speakers, cfg.proj_dim);
@@ -1180,8 +1229,7 @@ impl PeeEncoder {
         let rows = frames.min(CHUNK);
         let ln = Tensor::uninit(ctx, &[rows * d], DType::F32)?;
         let f16t = Tensor::uninit(ctx, &[rows * d], DType::F16)?;
-        let mut first = 0;
-        while first < frames {
+        run_windows((0..frames).step_by(CHUNK), cancelled, |first| {
             let n = (frames - first).min(CHUNK);
             let pass = ctx.begin()?;
             let x = asr.view(first * d, &[n * d])?;
@@ -1204,9 +1252,8 @@ impl PeeEncoder {
             )?;
             let y = llm.view(first * dp, &[n * dp])?;
             self.fusion.proj.run(ctx, &pass, &f16t, &y, n, Act::None, false)?;
-            pass.commit_wait()?;
-            first += n;
-        }
+            pass.commit_wait()
+        })?;
         Ok((llm, fused))
     }
 
@@ -1324,6 +1371,7 @@ impl PeeEncoder {
         ctx: &MetalContext,
         mel: &Tensor,
         plan: &[Window],
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let cfg = &self.cfg;
         let (d, up, spk) =
@@ -1334,7 +1382,7 @@ impl PeeEncoder {
         let bufs = self.speaker_buffers(ctx, max_t + CACHE_LEN + FIFO_LEN)?;
         let mut st = SpeakerState::default();
         let (mut p80, mut p10) = (Vec::new(), Vec::new());
-        for (wi, w) in plan.iter().enumerate() {
+        run_windows(plan.iter().enumerate(), cancelled, |(wi, w)| {
             let s_rows = st.cache.len() / d;
             let f_rows = st.fifo.len() / d;
             let mut prev = st.cache.clone();
@@ -1368,10 +1416,11 @@ impl PeeEncoder {
                 p10.extend_from_slice(&probs10[src * up * spk..(src + 1) * up * spk]);
             }
             if wi + 1 == plan.len() {
-                break; // the state after the last window is not used
+                return Ok(()); // the state after the last window is not used
             }
             st.update(&chunk, &pr80, s_rows, f_rows, lc, c, d, spk, &self.sil_emb);
-        }
+            Ok(())
+        })?;
         let t_mel = plan.last().map_or(0, |w| w.enc_end);
         p10.truncate(p10.len().min(t_mel * spk));
         Ok((p80, p10))
@@ -1626,7 +1675,18 @@ impl CtcHead {
         asr16: &Tensor,
         encoder_frames: usize,
     ) -> Result<CtcEvidence> {
+        self.run_cancellable(ctx, asr16, encoder_frames, &|| false)
+    }
+
+    pub(super) fn run_cancellable(
+        &self,
+        ctx: &MetalContext,
+        asr16: &Tensor,
+        encoder_frames: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<CtcEvidence> {
         let cfg = &self.cfg;
+        checkpoint(cancelled)?;
         let (d, u, v) = (cfg.dims.d_model, cfg.upsampling, cfg.vocab);
         ensure!(encoder_frames >= 1, "CTC evidence needs at least one frame");
         ensure!(
@@ -1648,7 +1708,7 @@ impl CtcHead {
         let logits = Tensor::uninit(ctx, &[u * max_core * v], DType::F32)?;
         let max_t = Tensor::uninit(ctx, &[frames], DType::F32)?;
         let lse_t = Tensor::uninit(ctx, &[frames], DType::F32)?;
-        for &[start, end, cs, ce] in &windows {
+        run_windows(windows, cancelled, |[start, end, cs, ce]| {
             let len = ce - cs;
             let l = u * len;
             let pass = ctx.begin()?;
@@ -1679,8 +1739,8 @@ impl CtcHead {
             let mx = max_t.view(u * start, &[n])?;
             let ls = lse_t.view(u * start, &[n])?;
             k::row_lse(ctx, &pass, &logits, &mx, &ls, n, v, v)?;
-            pass.commit_wait()?;
-        }
+            pass.commit_wait()
+        })?;
         Ok(CtcEvidence {
             h,
             h16,
@@ -1704,7 +1764,19 @@ impl CtcHead {
         cols: &[u32],
         bf16: bool,
     ) -> Result<Vec<f32>> {
+        self.emissions_cancellable(ctx, ev, cols, bf16, &|| false)
+    }
+
+    pub(super) fn emissions_cancellable(
+        &self,
+        ctx: &MetalContext,
+        ev: &CtcEvidence,
+        cols: &[u32],
+        bf16: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<f32>> {
         let d = self.cfg.dims.d_model;
+        checkpoint(cancelled)?;
         ensure!(!cols.is_empty(), "no CTC classes");
         ensure!(
             cols.iter().all(|&c| (c as usize) < self.cfg.vocab),
@@ -1723,8 +1795,7 @@ impl CtcHead {
         let rows = ev.frames.min(CHUNK);
         let logits = Tensor::uninit(ctx, &[rows * kc], DType::F32)?;
         let mut out = Vec::with_capacity(ev.frames * kc);
-        let mut first = 0;
-        while first < ev.frames {
+        run_windows((0..ev.frames).step_by(CHUNK), cancelled, |first| {
             let n = (ev.frames - first).min(CHUNK);
             let pass = ctx.begin()?;
             if first == 0 {
@@ -1751,18 +1822,40 @@ impl CtcHead {
                 e,
             )?;
             pass.commit_wait()?;
+            checkpoint(cancelled)?;
             let l = logits.view(0, &[n * kc])?.to_f32()?;
-            for (f, row) in l.chunks_exact(kc).enumerate() {
-                let lse = ev.lse[first + f];
-                out.extend(
-                    row.iter()
-                        .map(|&x| if bf16 { bf16_round(x - lse) } else { x - lse }),
-                );
-            }
-            first += n;
-        }
+            append_emissions(
+                &mut out,
+                &l,
+                &ev.lse[first..first + n],
+                kc,
+                bf16,
+                cancelled,
+            )
+        })?;
         Ok(out)
     }
+}
+
+/// The readback can span millions of class scores even for a single pass.
+fn append_emissions(
+    out: &mut Vec<f32>,
+    logits: &[f32],
+    lse: &[f32],
+    columns: usize,
+    bf16: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    for (f, row) in logits.chunks_exact(columns).enumerate() {
+        if f.is_multiple_of(128) {
+            checkpoint(cancelled)?;
+        }
+        let norm = lse[f];
+        out.extend(
+            row.iter().map(|&x| if bf16 { bf16_round(x - norm) } else { x - norm }),
+        );
+    }
+    Ok(())
 }
 
 /// Rounds to bfloat16, nearest even; infinities and NaN unchanged

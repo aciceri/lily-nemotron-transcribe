@@ -41,7 +41,7 @@ pub const SILENCE_RMS: f64 = 3e-5;
 const MIN_INPUT_RATE: u32 = 8_000;
 const MAX_INPUT_RATE: u32 = 96_000;
 
-/// A client error with the HTTP status the reference answers (400 or 422).
+/// The reference's client errors (400 or 422), or local cancellation (499).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioError {
     pub status: u16,
@@ -124,7 +124,20 @@ pub struct DecodedAudio {
 
 /// Decodes an upload with the default (upload) limits.
 pub fn load_audio(bytes: &[u8]) -> Result<DecodedAudio, AudioError> {
-    decode_any(bytes, &IngestOptions::default())
+    load_audio_cancellable(bytes, &|| false)
+}
+
+/// Poll between blocks so a disconnected upload does not hold the inference
+/// worker through a whole recording. Never return partial audio.
+pub fn load_audio_cancellable(
+    bytes: &[u8],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DecodedAudio, AudioError> {
+    decode_any_cancellable(bytes, &IngestOptions::default(), cancelled)
+}
+
+fn checkpoint(cancelled: &dyn Fn() -> bool) -> Result<(), AudioError> {
+    if cancelled() { Err(fail(499, "audio decoding cancelled")) } else { Ok(()) }
 }
 
 // ---- small readers ----------------------------------------------------------
@@ -222,7 +235,10 @@ struct StrictWav<'a> {
 /// end, a truncated chunk or a missing fmt/data chunk is a 400. A streamed
 /// WAV (sizes 0xFFFFFFFF) runs its data chunk to the end, cut to whole
 /// frames.
-fn parse_strict_wav(d: &[u8]) -> Result<StrictWav<'_>, AudioError> {
+fn parse_strict_wav<'a>(
+    d: &'a [u8],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<StrictWav<'a>, AudioError> {
     let len = d.len();
     if len < 12 || &d[..4] != b"RIFF" || &d[8..12] != b"WAVE" {
         return Err(malformed("missing RIFF/WAVE header"));
@@ -236,6 +252,7 @@ fn parse_strict_wav(d: &[u8]) -> Result<StrictWav<'_>, AudioError> {
     let mut fmt: Option<(u16, u16, u32, u16)> = None;
     let mut data: Option<(usize, usize, bool)> = None;
     while pos + 8 <= len {
+        checkpoint(cancelled)?;
         let id = &d[pos..pos + 4];
         let mut chunk = u64::from(rd32(&d[pos + 4..], false));
         let start = (pos + 8) as u64;
@@ -420,6 +437,7 @@ fn decode_integer_wav(
     w: &StrictWav<'_>,
     frame_bytes: usize,
     o: &IngestOptions,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<DecodedAudio, AudioError> {
     let frames = w.data.len() / frame_bytes;
     check_rate(w.sample_rate)?;
@@ -432,7 +450,7 @@ fn decode_integer_wav(
     let channels = usize::from(w.channels);
     let sample_bytes = frame_bytes / channels;
     let mut mono = Resampler::new(w.sample_rate, TARGET_RATE, frames);
-    mono.extend(w.data.chunks_exact(frame_bytes).map(|frame| {
+    let samples = w.data.chunks_exact(frame_bytes).map(|frame| {
         let mut sum = 0i64;
         for s in frame.chunks_exact(sample_bytes) {
             sum += i64::from(match w.format {
@@ -443,7 +461,8 @@ fn decode_integer_wav(
         }
         let mean = (sum / channels as i64) as i16;
         f32::from(mean) * (1.0 / 32768.0)
-    }));
+    });
+    mono.extend_wav(samples, frame_bytes, cancelled)?;
     let how = if w.sample_rate != TARGET_RATE {
         "wav-resampled"
     } else if passthrough {
@@ -451,7 +470,7 @@ fn decode_integer_wav(
     } else {
         "wav-decoded"
     };
-    finish(mono.pcm16(), w.sample_rate, w.channels, how, o)
+    finish(mono.pcm16(cancelled)?, w.sample_rate, w.channels, how, o)
 }
 
 // ---- the WAV family (float path) --------------------------------------------
@@ -472,37 +491,42 @@ struct WavLayout<'a> {
 }
 
 /// Only a streamed data chunk may run to EOF. A declared length is binding.
-fn parse_wav_layout(d: &[u8]) -> Option<WavLayout<'_>> {
+fn parse_wav_layout<'a>(
+    d: &'a [u8],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<WavLayout<'a>, AudioError> {
+    let invalid = || malformed("invalid or truncated chunks");
     let n = d.len();
     if n < 12 || &d[8..12] != b"WAVE" {
-        return None;
+        return Err(invalid());
     }
     let mut w = WavLayout { be: false, rf64: false, fmt: None, data: None };
     match &d[..4] {
         b"RIFF" => {}
         b"RIFX" => w.be = true,
         b"RF64" | b"BW64" => w.rf64 = true,
-        _ => return None,
+        _ => return Err(invalid()),
     }
     let declared = rd32(&d[4..], w.be);
     if declared != u32::MAX && u64::from(declared) + 8 > n as u64 {
-        return None;
+        return Err(invalid());
     }
     let mut ds64_data = None;
     let mut pos = 12usize;
     while pos + 8 <= n {
+        checkpoint(cancelled)?;
         let id = &d[pos..pos + 4];
         let mut len = u64::from(rd32(&d[pos + 4..], w.be));
         let body = pos + 8;
         if id == b"ds64" && len >= 24 && body + 24 <= n {
             let riff_size = rd64le(&d[body..]);
             if riff_size > (n - 8) as u64 {
-                return None;
+                return Err(invalid());
             }
             ds64_data = Some(rd64le(&d[body + 8..]));
         } else if id == b"fmt " && w.fmt.is_none() {
             if len < 16 || body + 16 > n {
-                return None;
+                return Err(invalid());
             }
             let f = &d[body..];
             let mut fmt = WavFmt {
@@ -514,7 +538,7 @@ fn parse_wav_layout(d: &[u8]) -> Option<WavLayout<'_>> {
             };
             if fmt.tag == 0xFFFE {
                 if len < 40 || body + 40 > n {
-                    return None;
+                    return Err(invalid());
                 }
                 // The first two bytes of the SubFormat GUID.
                 fmt.tag = rd16(&f[24..], w.be);
@@ -523,20 +547,26 @@ fn parse_wav_layout(d: &[u8]) -> Option<WavLayout<'_>> {
         } else if id == b"data" && w.data.is_none() {
             if len == u64::from(u32::MAX) {
                 if w.rf64 {
-                    len = ds64_data?;
+                    len = ds64_data.ok_or_else(invalid)?;
                 } else {
-                    let block = usize::from(w.fmt.as_ref()?.block_align).max(1);
+                    let block =
+                        usize::from(w.fmt.as_ref().ok_or_else(invalid)?.block_align)
+                            .max(1);
                     len = ((n - body) / block * block) as u64;
                 }
             }
-            w.data = Some(d[body..].get(..usize::try_from(len).ok()?)?);
+            w.data = Some(
+                d[body..]
+                    .get(..usize::try_from(len).map_err(|_| invalid())?)
+                    .ok_or_else(invalid)?,
+            );
         }
         if len > (n - body) as u64 {
-            return None;
+            return Err(invalid());
         }
         pos = (body as u64 + len + (len & 1)) as usize;
     }
-    (w.fmt.is_some() && w.data.is_some()).then_some(w)
+    (w.fmt.is_some() && w.data.is_some()).then_some(w).ok_or_else(invalid)
 }
 
 /// The f32 channel mean of interleaved frames, summed in f32 and divided in
@@ -551,9 +581,12 @@ pub fn mix_down(interleaved: &[f32], channels: usize, mono: &mut Vec<f32>) {
     }
 }
 
-fn decode_wav_family(d: &[u8], o: &IngestOptions) -> Result<DecodedAudio, AudioError> {
-    let w =
-        parse_wav_layout(d).ok_or_else(|| malformed("invalid or truncated chunks"))?;
+fn decode_wav_family(
+    d: &[u8],
+    o: &IngestOptions,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DecodedAudio, AudioError> {
+    let w = parse_wav_layout(d, cancelled)?;
     let f = w.fmt.ok_or_else(|| malformed("missing fmt chunk"))?;
     let data = w.data.ok_or_else(|| malformed("missing data chunk"))?;
     check_rate(f.rate)?;
@@ -592,7 +625,7 @@ fn decode_wav_family(d: &[u8], o: &IngestOptions) -> Result<DecodedAudio, AudioE
     check_frames(frames as u64, f.rate, o)?;
     let be = w.be;
     let mut mono = Resampler::new(f.rate, TARGET_RATE, frames);
-    mono.extend(data.chunks_exact(block).map(|frame| {
+    let samples = data.chunks_exact(block).map(|frame| {
         let mut sum = 0.0f32;
         for c in 0..channels {
             let s = &frame[c * sample_bytes..];
@@ -637,8 +670,9 @@ fn decode_wav_family(d: &[u8], o: &IngestOptions) -> Result<DecodedAudio, AudioE
             sum += v;
         }
         (f64::from(sum) / channels as f64) as f32
-    }));
-    finish(mono.pcm16(), f.rate, f.channels, "wav", o)
+    });
+    mono.extend_wav(samples, block, cancelled)?;
+    finish(mono.pcm16(cancelled)?, f.rate, f.channels, "wav", o)
 }
 
 // ---- FLAC and MP3 (Symphonia) ---------------------------------------------
@@ -650,7 +684,10 @@ fn corrupt() -> AudioError {
 /// Only STREAMINFO matters to the decoder. Skip pictures and comments
 /// without copying them into the demuxer's metadata store. Check the rate
 /// before even walking the optional blocks.
-fn flac_parts(d: &[u8]) -> Result<([u8; 42], &[u8]), AudioError> {
+fn flac_parts<'a>(
+    d: &'a [u8],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<([u8; 42], &'a [u8]), AudioError> {
     let mut header = [0; 42];
     header.copy_from_slice(d.get(..42).ok_or_else(corrupt)?);
     if rd32(&header[4..], true) & 0x7fff_ffff != 34 {
@@ -661,6 +698,7 @@ fn flac_parts(d: &[u8]) -> Result<([u8; 42], &[u8]), AudioError> {
     header[4] |= 0x80;
     let mut rest = &d[42..];
     while !last {
+        checkpoint(cancelled)?;
         let block = rd32(rest.get(..4).ok_or_else(corrupt)?, true);
         last = block >> 31 != 0;
         rest = rest.get(4 + (block & 0xff_ffff) as usize..).ok_or_else(corrupt)?;
@@ -676,11 +714,12 @@ fn decode_compressed(
     d: &[u8],
     o: &IngestOptions,
     flac: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<DecodedAudio, AudioError> {
     use std::io::Write;
     let d = d.get(id3_len(d).unwrap_or(0)..).ok_or_else(corrupt)?;
     let (header, audio) = if flac {
-        let (header, audio) = flac_parts(d)?;
+        let (header, audio) = flac_parts(d, cancelled)?;
         (Some(header), audio)
     } else {
         (None, d)
@@ -695,7 +734,7 @@ fn decode_compressed(
                 writer.write_all(audio)
             })
             .map_err(|_| corrupt())?;
-        let decoded = decode_packets(reader, audio, o, flac)?;
+        let decoded = decode_packets(reader, audio, o, flac, cancelled)?;
         producer.join().map_err(|_| corrupt())?.map_err(|_| corrupt())?;
         Ok(decoded)
     })
@@ -706,6 +745,7 @@ fn decode_packets(
     mut audio: &[u8],
     o: &IngestOptions,
     flac: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<DecodedAudio, AudioError> {
     use symphonia::core::audio::{AudioBufferRef, Signal};
     use symphonia::core::codecs::{Decoder, DecoderOptions};
@@ -765,6 +805,7 @@ fn decode_packets(
     let mut out = Resampler::new(rate, TARGET_RATE, 0);
     let mut first = true;
     loop {
+        checkpoint(cancelled)?;
         let packet = match reader.next_packet() {
             Ok(p) => p,
             Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -836,26 +877,39 @@ fn decode_packets(
     {
         return Err(corrupt());
     }
-    finish(out.pcm16(), rate, ch as u16, if flac { "flac" } else { "mp3" }, o)
+    finish(out.pcm16(cancelled)?, rate, ch as u16, if flac { "flac" } else { "mp3" }, o)
 }
 
 // ---- the entry points -------------------------------------------------------
 
 /// Decodes an upload into 16 kHz mono samples (`decode_any`).
 pub fn decode_any(data: &[u8], o: &IngestOptions) -> Result<DecodedAudio, AudioError> {
+    decode_any_cancellable(data, o, &|| false)
+}
+
+fn decode_any_cancellable(
+    data: &[u8],
+    o: &IngestOptions,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DecodedAudio, AudioError> {
+    checkpoint(cancelled)?;
     if data.is_empty() {
         return Err(fail(422, "invalid or unsupported audio file"));
     }
     let kind = probe_kind(data);
     if kind == Kind::RiffWave {
-        let w = parse_strict_wav(data)?;
+        let w = parse_strict_wav(data, cancelled)?;
         if let Some(frame_bytes) = integer_frame_bytes(&w)? {
-            return decode_integer_wav(&w, frame_bytes, o);
+            return decode_integer_wav(&w, frame_bytes, o, cancelled);
         }
     }
     match kind {
-        Kind::RiffWave | Kind::Rifx | Kind::Rf64 => decode_wav_family(data, o),
-        Kind::Flac | Kind::Mp3 => decode_compressed(data, o, kind == Kind::Flac),
+        Kind::RiffWave | Kind::Rifx | Kind::Rf64 => {
+            decode_wav_family(data, o, cancelled)
+        }
+        Kind::Flac | Kind::Mp3 => {
+            decode_compressed(data, o, kind == Kind::Flac, cancelled)
+        }
         Kind::Other => Err(fail(
             422,
             "unsupported audio format: this build decodes WAV, FLAC and MP3",
@@ -908,7 +962,7 @@ pub fn decode_raw(
     }
     let w =
         StrictWav { format, channels, bits, sample_rate, data, canonical_header: true };
-    decode_integer_wav(&w, block_align, o)
+    decode_integer_wav(&w, block_align, o, &|| false)
 }
 
 /// Quantizes to the PCM16 grid (`pcm16_round_trip`): `x * 2^31` clipped to
@@ -1062,6 +1116,21 @@ impl Resampler {
         }
     }
 
+    fn extend_wav(
+        &mut self,
+        mut samples: impl ExactSizeIterator<Item = f32>,
+        frame_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), AudioError> {
+        // Bound both resampling and downmix work, even for wide frames.
+        let batch = BLOCK.min((64 * 1024 / frame_bytes).max(1));
+        while samples.len() != 0 {
+            checkpoint(cancelled)?;
+            self.extend(samples.by_ref().take(batch));
+        }
+        Ok(())
+    }
+
     fn extend(&mut self, samples: impl Iterator<Item = f32>) {
         if self.input_rate == self.output_rate {
             self.output.extend(samples);
@@ -1131,10 +1200,13 @@ impl Resampler {
         self.output
     }
 
-    fn pcm16(self) -> Vec<f32> {
+    fn pcm16(self, cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>, AudioError> {
         let mut samples = self.finish();
-        pcm16_round_trip(&mut samples);
-        samples
+        for block in samples.chunks_mut(BLOCK) {
+            checkpoint(cancelled)?;
+            pcm16_round_trip(block);
+        }
+        Ok(samples)
     }
 }
 

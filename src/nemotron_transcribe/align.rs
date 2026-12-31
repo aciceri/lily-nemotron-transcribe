@@ -1768,6 +1768,12 @@ pub struct AlignmentDetails {
     pub error: String,
 }
 
+/// Count the same units as alignment_targets even when CTC never ran.
+pub(super) fn missing_units(text: &str, special: &[String]) -> usize {
+    let clean = clean_sot_transcript(text, special);
+    timestamp_units(&parse_sot_words(&clean)).len()
+}
+
 impl AlignmentDetails {
     fn unavailable(reason: &'static str, error: String) -> Self {
         Self {
@@ -1859,6 +1865,7 @@ pub fn word_timestamps_cancellable(
         }
         let mut d =
             AlignmentDetails::unavailable("ctc_alignment_failed", format!("{error:#}"));
+        d.unaligned_words = missing_units(transcript, special_tokens);
         set_diarization(&mut d, evidence, None);
         d
     };
@@ -1870,10 +1877,12 @@ pub fn word_timestamps_cancellable(
         );
     }
     let Some(head) = evidence.head else {
-        return AlignmentDetails::unavailable(
+        let mut d = AlignmentDetails::unavailable(
             "ctc_evidence_unavailable",
             "no ASR states".into(),
         );
+        d.unaligned_words = timestamp_units(&parse_sot_words(&transcript)).len();
+        return d;
     };
     let prepared = (|| -> Result<AlignmentTargets> {
         ensure!(evidence.ctc_frames() >= 1, "no CTC frames to align");

@@ -124,8 +124,9 @@ impl SpeechEngine {
         self.recognize_cancellable(samples, options, on_text, &|| false)
     }
 
-    /// Also poll for disconnects when no text has arrived yet, including
-    /// between prefill chunks and while decoding whitespace.
+    /// Poll for disconnects between synchronous encoder and CTC passes,
+    /// during prefill and token generation, and throughout forced alignment.
+    /// Once cancelled, the callback should continue returning true.
     pub fn recognize_cancellable(
         &mut self,
         samples: &[f32],
@@ -255,10 +256,11 @@ impl SpeechEngine {
         }
         check_cancelled(cancelled)?;
         let t = Instant::now();
-        let (encoded, stages) = self.encoder.encode_timed(
+        let (encoded, stages) = self.encoder.encode_timed_cancellable(
             &self.ctx,
             samples,
             pee::EncodeOptions::default(),
+            cancelled,
         )?;
         for (name, time) in [
             ("encode_s", t.elapsed().as_secs_f64()),
@@ -282,20 +284,29 @@ impl SpeechEngine {
         let ctc = self.encoder.ctc.as_ref().context("missing SALM CTC head")?;
         let spm = self.spm.as_ref().context("missing SALM CTC tokenizer")?;
         let start = Instant::now();
-        let evidence = ctc.run(&self.ctx, &encoded.asr_states16, encoded.frames);
+        let evidence = ctc.run_cancellable(
+            &self.ctx,
+            &encoded.asr_states16,
+            encoded.frames,
+            cancelled,
+        );
         result.timings.insert("ctc_s".into(), start.elapsed().as_secs_f64());
         check_cancelled(cancelled)?;
         // As with an impossible alignment, unavailable timestamp evidence
         // must not discard a completed (possibly already streamed) transcript.
         let evidence = match evidence {
             Ok(evidence) => evidence,
-            Err(error) => {
-                eprintln!("SALM: word-timestamp evidence unavailable: {error:#}");
+            Err(_) => {
+                result.unaligned_words =
+                    align::missing_units(&result.text, &self.decoder.special);
+                eprintln!(
+                    "SALM: word timestamps unavailable: ctc_evidence_unavailable"
+                );
                 return Ok(());
             }
         };
         let start = Instant::now();
-        let head = Head { ctx: &self.ctx, ctc, evidence };
+        let head = Head { ctx: &self.ctx, ctc, evidence, cancelled };
         let speakers = self.encoder.cfg.num_speakers;
         let input = align::TimestampEvidence {
             head: Some(&head),
@@ -310,15 +321,21 @@ impl SpeechEngine {
             duration_seconds: result.duration_s,
         };
         // A failed forced alignment does not invalidate the transcript.
-        let details = align::word_timestamps(
+        let details = align::word_timestamps_cancellable(
             spm,
             &ctc.cfg.model_name,
             &input,
             &result.text,
             &self.decoder.special,
+            cancelled,
         );
-        if !details.error.is_empty() {
-            eprintln!("SALM: word timestamps unavailable: {}", details.error);
+        check_cancelled(cancelled)?;
+        // Tokenizer and alignment errors may quote private transcript content.
+        if let Some(reason) = details.failure_reason {
+            eprintln!("SALM: word timestamps unavailable: {reason}");
+        }
+        for warning in &details.warnings {
+            eprintln!("SALM: {warning}");
         }
         result.unaligned_words = details.unaligned_words;
         result.words = details.words;
@@ -334,11 +351,18 @@ struct Head<'a> {
     ctx: &'a MetalContext,
     ctc: &'a pee::CtcHead,
     evidence: pee::CtcEvidence,
+    cancelled: &'a dyn Fn() -> bool,
 }
 
 impl align::Emissions for Head<'_> {
     fn emissions(&self, columns: &[u32]) -> Result<Vec<f32>> {
-        self.ctc.emissions(self.ctx, &self.evidence, columns, true)
+        self.ctc.emissions_cancellable(
+            self.ctx,
+            &self.evidence,
+            columns,
+            true,
+            self.cancelled,
+        )
     }
 }
 
