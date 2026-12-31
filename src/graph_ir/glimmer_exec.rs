@@ -1914,7 +1914,7 @@ impl GlimmerGraphExec {
         media: &[crate::engine::media::PreparedMedia],
         reused: usize,
     ) -> Result<Vec<(crate::engine::media::MediaSpan, Vec<f32>)>> {
-        self.vision.encode_media(ctx, &mut scratch.core.vision, media, reused)
+        self.vision.encode_media(ctx, &mut scratch.core.vision, media, reused, true)
     }
 
     /// Runs chunked multimodal prefill with soft-token embedding spans
