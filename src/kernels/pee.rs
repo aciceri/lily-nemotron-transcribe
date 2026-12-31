@@ -151,7 +151,19 @@ pub fn gemm_f16(
         Param::F32(e.alpha),
     ];
     let buffers = [a.binding(), b.binding(), c.binding(), bias.binding()];
-    let fast = gemm_on_matrix_units(ctx)
+    let (name, grid) = gemm_dispatch(s, mixed, gemm_on_matrix_units(ctx));
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(&p, &buffers, &params, grid)
+}
+
+// Keep the selected pipeline and its grid together: the matrix kernels use a
+// 64-by-64 tile, while the scalar kernel owns a single output per thread.
+fn gemm_dispatch(
+    s: GemmShape,
+    mixed: bool,
+    matrix_units: bool,
+) -> (&'static str, Grid) {
+    let fast = matrix_units
         && s.k.is_multiple_of(16)
         && s.k > 0
         && s.lda.is_multiple_of(8)
@@ -160,24 +172,28 @@ pub fn gemm_f16(
         && s.b_batch.is_multiple_of(8);
     if fast {
         let name = if mixed { "pee_gemm_mixed" } else { "pee_gemm_f16" };
-        let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_with(
-            &p,
-            &buffers,
-            &params,
+        (
+            name,
             Grid::Threadgroups {
                 groups: (s.n.div_ceil(64), s.m.div_ceil(64), s.batches),
                 threadgroup: (64, 1, 1),
             },
         )
     } else {
-        let p = ctx.pipeline("pee_gemm_f16_ref", SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_with(
-            &p,
-            &buffers,
-            &params,
+        (
+            "pee_gemm_f16_ref",
             Grid::Threads { grid: (s.n, s.m, s.batches), threadgroup: (64, 1, 1) },
         )
+    }
+}
+
+fn layernorm_threads(n: usize) -> usize {
+    if n >= 512 {
+        256
+    } else if n >= 128 {
+        128
+    } else {
+        32
     }
 }
 
@@ -228,13 +244,7 @@ pub fn layernorm(
         | (u32::from(out.f16.is_some()) << 1)
         | (u32::from(out.residual.is_some()) << 2);
     let p = ctx.pipeline("pee_layernorm", SOURCE, MslVersion::V3_1)?;
-    let threads = if n >= 512 {
-        256
-    } else if n >= 128 {
-        128
-    } else {
-        32
-    };
+    let threads = layernorm_threads(n);
     pass.dispatch_with(
         &p,
         &[

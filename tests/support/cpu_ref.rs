@@ -4,6 +4,9 @@
 
 use half::bf16;
 
+#[path = "cpu_ref/pee.rs"]
+pub mod pee;
+
 /// The scalar argmax starts with (-infinity, 0) and keeps the first tie.
 #[cfg(target_os = "linux")]
 pub fn argmax_first(logits: &[f32]) -> u32 {
