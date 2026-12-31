@@ -38,6 +38,31 @@ fn mamba2_mixer_matches_cpu_on_long_and_short_chunks() {
     check_mamba2_mixer(odd, 4, &[70, 1], 1856);
 }
 
+/// Change one scan dimension at a time. 160 is the next legal state width
+/// after 128. Carry a nonempty window across the serial/parallel conv edge.
+#[test]
+fn mamba2_mixer_route_edges_match_cpu() {
+    assert!(use_serial_conv(16));
+    assert!(!use_serial_conv(17));
+    for (head_dim, state, staged) in [
+        (31, 128, false),
+        (32, 128, true),
+        (33, 128, false),
+        (32, 160, false),
+        (32, 256, false),
+    ] {
+        let dims = ScanDims { heads: 2, head_dim, groups: 1, state };
+        assert!(dims.supported());
+        assert_eq!(dims.can_stage(), staged, "{dims:?}");
+        check_mamba2_mixer(dims, MAX_CONV_KERNEL, &[16, 17, 1], 716);
+    }
+    let dims = ScanDims { heads: 2, head_dim: 32, groups: 1, state: 32 };
+    check_mamba2_mixer(dims, 2, &[16, 17], 217);
+    for state in [0, 31, 33, 257, 288] {
+        assert!(!(ScanDims { state, ..dims }).supported());
+    }
+}
+
 fn check_mamba2_mixer(dims: ScanDims, k: usize, calls: &[usize], seed: u64) {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(seed);
@@ -127,14 +152,21 @@ fn check_mamba2_mixer(dims: ScanDims, k: usize, calls: &[usize], seed: u64) {
 /// ties, which go to the lower id) with the CPU's weights.
 #[test]
 fn sigmoid_router_matches_host() {
+    for (e, k) in [(1, 1), (31, 31), (32, 32), (33, 32), (128, 6), (512, 32)] {
+        check_sigmoid_router(e, k);
+    }
+}
+
+fn check_sigmoid_router(e: usize, k: usize) {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(128);
-    let (m, e, k) = (4usize, 128usize, 6usize);
+    let m = 4;
     let mut logits = uniform(&mut rng, m * e, -4.0, 4.0);
-    // Row 3: every logit equal, so the selection is decided by ties alone.
+    // Row 3 has equal logits. Leave several experts tied for first, so
+    // lower ids must win even when the tie straddles the top-k cutoff.
     logits[3 * e..].fill(0.25);
     let mut bias = uniform(&mut rng, e, -0.05, 0.05);
-    bias[100..].fill(0.0);
+    bias[..(k + 1).min(e)].fill(0.05);
     let tl = Tensor::from_f32(&ctx, &logits, &[m * e]).unwrap();
     let tb = Tensor::from_f32(&ctx, &bias, &[e]).unwrap();
     let idx = Tensor::zeros(&ctx, &[m * k], DType::U32).unwrap();
@@ -147,8 +179,11 @@ fn sigmoid_router_matches_host() {
         let gi = idx.to_u32().unwrap();
         let gw = w.to_f32().unwrap();
         for r in 0..m {
-            let (ei, ew) =
-                sigmoid_route_host(&logits[r * e..(r + 1) * e], &bias, k, norm, 2.5);
+            let row = &logits[r * e..(r + 1) * e];
+            let (ei, ew) = crate::cpu_ref::sigmoid_router(row, &bias, k, norm, 2.5);
+            let (hi, hw) = sigmoid_route_host(row, &bias, k, norm, 2.5);
+            assert_eq!(hi, ei);
+            assert_close(&hw, &ew, 1e-6, 1e-5);
             assert_eq!(&gi[r * k..(r + 1) * k], ei.as_slice(), "row {r} norm {norm}");
             assert_close(&gw[r * k..(r + 1) * k], &ew, 1e-6, 1e-5);
         }

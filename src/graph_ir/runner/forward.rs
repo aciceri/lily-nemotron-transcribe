@@ -10,6 +10,20 @@ use super::projection::{
 use super::recurrent::run_gdn_block_layout;
 use super::*;
 
+/// Only unmasked, multi-row BF16 runs reach the D128 flash kernel.
+fn d128_prefill_eligible(
+    m: usize,
+    d: usize,
+    format: KvFormat,
+    supported: impl FnOnce() -> bool,
+) -> bool {
+    m > 1 && d == 128 && format == KvFormat::Bf16 && supported()
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/runner_d128_boundary.rs"]
+mod d128_boundary;
+
 impl LoadedGraph {
     /// Runs a single chunk (`1..=exec.max_m()` tokens) against caller-owned KV
     /// caches and execution scratch, committing and waiting before returning.
@@ -1440,7 +1454,8 @@ impl LoadedGraph {
                             let mut staging_dirty = false;
                             for run in runs {
                                 let (kv_k, kv_v) = kv_slot(run.state, *kv_index)?;
-                                let is_q4 = kv_k.kv().format()? == KvFormat::Q4;
+                                let format = kv_k.kv().format()?;
+                                let is_q4 = format == KvFormat::Q4;
                                 let q_v = q_t.view(
                                     off * q_stride,
                                     &[run.len, *num_q_heads, *head_dim],
@@ -1593,10 +1608,12 @@ impl LoadedGraph {
                                             *scale,
                                         )?;
                                     }
-                                } else if *head_dim == 128
-                                    && kv_k.kv().format()? == KvFormat::Bf16
-                                    && attention::sdpa_prefill_d128_supported(ctx)
-                                {
+                                } else if d128_prefill_eligible(
+                                    run.len,
+                                    *head_dim,
+                                    format,
+                                    || attention::sdpa_prefill_d128_supported(ctx),
+                                ) {
                                     // Nemotron-H: one flash-attention pass instead
                                     // of a decode kernel per prompt row.
                                     attention::sdpa_prefill_d128(

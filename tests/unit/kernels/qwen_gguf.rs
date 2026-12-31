@@ -7234,7 +7234,6 @@ fn repack_q8_0(ctx: &MetalContext, raw: &[u8], k: usize, n: usize) -> QWeight {
     dst.unwrap()
 }
 
-#[cfg(target_os = "linux")]
 fn rms_rel(got: &[f32], expect: &[f32]) -> f64 {
     let rms =
         (got.iter().zip(expect).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
@@ -14413,6 +14412,147 @@ fn qwen_gguf_decode_hillclimb_timing() {
         "HILLCLIMB_METRIC name=total us={total_us:.3} gbps={:.2}",
         (q4k_bytes + q8_bytes) / (total_us * 1e3)
     );
+}
+
+/// Small shapes make all six up decoders cheap to compare with the CPU,
+/// including both tile sizes and K-block formats absent from the model.
+#[test]
+fn relu2_route_edges_match_cpu() {
+    use GgmlType::{Bf16, Iq4Nl, Q4K, Q5K, Q6K, Q8_0};
+
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        eprintln!("no matrix units: checking per-slot ReLU² only");
+    }
+    for ty in [Q8_0, Iq4Nl, Bf16, Q4K, Q5K, Q6K] {
+        assert!(moe_up_relu2_supports(ty));
+        assert!(moe_grouped_relu2_supports(ty, Q8_0));
+        check_relu2_edge(&ctx, ty, Q8_0, 1, 256, 64, false, false);
+        if ctx.matrix_units() {
+            // One slot and two experts: the 48-pairs-per-expert switch
+            // falls exactly between 95 and 96 rows.
+            for m in [2, 15, 95, 96] {
+                check_relu2_edge(&ctx, ty, Q8_0, m, 256, 64, true, false);
+            }
+        }
+    }
+    assert!(!moe_up_relu2_supports(GgmlType::F32));
+    assert!(!moe_grouped_relu2_supports(Q8_0, GgmlType::F32));
+    for (h, ff) in [(32, 64), (64, 32), (64, 96), (96, 64), (64, 64)] {
+        check_relu2_edge(&ctx, Q8_0, Q8_0, 2, h, ff, false, false);
+    }
+    if ctx.matrix_units() {
+        check_relu2_edge(&ctx, Q8_0, Q8_0, 2, 64, 64, true, false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn relu2_route_edges_int8_match_cpu() {
+    use GgmlType::{Bf16, Iq4Nl, Iq4Xs, Q4K, Q5K, Q6K, Q8_0};
+
+    let ctx = ctx();
+    assert!(!moe_grouped_relu2_i8_supports(Bf16, Q8_0));
+    assert!(!moe_grouped_relu2_i8_supports(Q8_0, Bf16));
+    if !ctx.matrix16_int8() {
+        eprintln!("no INT8 matrix units: skipping ReLU² INT8");
+        return;
+    }
+    for up in [Q8_0, Iq4Nl] {
+        for down in [Q8_0, Iq4Nl, Q4K, Q5K, Q6K, Iq4Xs] {
+            assert!(moe_grouped_relu2_i8_supports(up, down));
+            let ff = down.block_values().max(64);
+            check_relu2_edge(&ctx, up, down, 16, 256, ff, true, true);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_relu2_edge(
+    ctx: &MetalContext,
+    ut: GgmlType,
+    dt: GgmlType,
+    m: usize,
+    h: usize,
+    ff: usize,
+    grouped: bool,
+    int8: bool,
+) {
+    let mut rng = StdRng::seed_from_u64(425);
+    let experts = 2;
+    let u = random_blocks(&mut rng, ut, experts * ff * h);
+    let d = random_blocks(&mut rng, dt, experts * h * ff);
+    let up = QWeight::from_bytes(ctx, &u, ut, h, experts * ff).unwrap();
+    let down = QWeight::from_bytes(ctx, &d, dt, ff, experts * h).unwrap();
+    let (x, tx) = bf16_input(ctx, &mut rng, m * h);
+    // Skew routing so the larger tile actually writes beyond row 64.
+    let sel: Vec<_> = (0..m).map(|i| u32::from(i % 5 == 0)).collect();
+    let ids =
+        Tensor::from_bytes(ctx, bytemuck::cast_slice(&sel), &[m], DType::U32).unwrap();
+    let scores = vec![0.75; m];
+    let ts = Tensor::from_f32(ctx, &scores, &[m]).unwrap();
+    let (shared, tsh) = bf16_input(ctx, &mut rng, m * h);
+    let gate = Tensor::from_f32(ctx, &vec![20.0; m], &[m]).unwrap();
+    let add = SharedAdd { out: &tsh, gate: &gate };
+    let sc = MoeGroupScratch::new(ctx, m, experts, ff, h).unwrap();
+    let out = Tensor::zeros(ctx, &[m * h], DType::BF16).unwrap();
+    #[cfg(target_os = "linux")]
+    let scratch = int8.then(|| {
+        let n = moe_grouped_i8_x_bytes_for(m, h, ut).unwrap();
+        Tensor::zeros(ctx, &[n], DType::I8).unwrap()
+    });
+    run(ctx, |p| {
+        #[cfg(target_os = "linux")]
+        if let Some(buf) = &scratch {
+            return moe_grouped_relu2_i8(
+                ctx, p, &up, &down, ff, h, &tx, &ids, &ts, add, &out, &sc, buf, m, 1,
+                experts,
+            )
+            .unwrap();
+        }
+        if grouped {
+            let (_, _, r128) = validate_moe_grouped_routed(
+                &up, &up, &down, ff, h, &tx, &ids, &sc, None, m, 1, experts, false,
+            )
+            .unwrap();
+            assert_eq!(r128, m >= 96);
+            moe_grouped_relu2(
+                ctx, p, &up, &down, ff, h, &tx, &ids, &ts, add, &out, &sc, m, 1,
+                experts,
+            )
+            .unwrap();
+        } else {
+            moe_up_relu2(ctx, p, &up, ff, &tx, &ids, &sc.act, m, 1).unwrap();
+            p.memory_barrier().unwrap();
+            moe_down(ctx, p, &down, ff, h, &sc.act, &ids, &ts, Some(add), &out, m, 1)
+                .unwrap();
+        }
+    });
+    let weights = |ty, raw: &[u8]| {
+        let w = decode(ty, raw);
+        if grouped && !int8 { crate::cpu_ref::round_bf16(&w) } else { w }
+    };
+    let (act, expected) = crate::cpu_ref::relu2_experts(
+        &x,
+        &weights(ut, &u),
+        &weights(dt, &d),
+        &sel,
+        &scores,
+        &shared,
+        (h, ff, 1),
+        int8,
+    );
+    let check = |label, got: Vec<f32>, want: &[f32]| {
+        let err = rms_rel(&got, want);
+        assert!(
+            err <= 0.01,
+            "{label} {ut:?}/{dt:?} m={m} h={h} ff={ff} grouped={grouped} int8={int8}: relative RMS {err}"
+        );
+    };
+    if !int8 {
+        check("activation", sc.act.to_f32().unwrap(), &act);
+    }
+    check("output", out.to_f32().unwrap(), &expected);
 }
 
 /// Nemotron-H's ungated experts: `moe_up_relu2` is the CPU's relu(bf16(up

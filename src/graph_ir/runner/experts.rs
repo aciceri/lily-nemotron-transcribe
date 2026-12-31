@@ -851,6 +851,71 @@ pub(super) fn run_moe_block<'a>(
     out.write_bytes(bytemuck::cast_slice(&out_bf16))
 }
 
+/// The per-slot kernels accept padded down rows. Grouping and INT8 add
+/// stricter requirements after this check, never instead of it.
+fn relu2_gpu_eligible(
+    up: &QWeight,
+    down: &QWeight,
+    experts: usize,
+    used: usize,
+    h: usize,
+    inter: usize,
+) -> bool {
+    qwen_gguf::moe_up_relu2_supports(up.ty)
+        && gguf_moe_down_supports(down.ty)
+        && up.rows == experts * inter
+        && down.rows == experts * h
+        && inter <= down.cols
+        && up.cols == h
+        && h.is_multiple_of(32)
+        && inter.is_multiple_of(32)
+        && experts <= crate::kernels::mamba2::MAX_ROUTER_EXPERTS
+        && used <= 32
+}
+
+fn relu2_grouped_eligible(
+    up: &QWeight,
+    down: &QWeight,
+    m: usize,
+    inter: usize,
+    verifying: bool,
+    enabled: bool,
+) -> bool {
+    m > 1
+        && !verifying
+        && enabled
+        && qwen_gguf::moe_grouped_relu2_supports(up.ty, down.ty)
+        && inter == down.cols
+        && inter.is_multiple_of(64)
+        && up.cols.is_multiple_of(64)
+}
+
+#[cfg(target_os = "linux")]
+fn relu2_i8_eligible(
+    up: &QWeight,
+    down: &QWeight,
+    m: usize,
+    sc: &qwen_gguf::MoeGroupScratch,
+    scratch: &Tensor,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    m >= 16
+        && enabled()
+        && qwen_gguf::moe_grouped_relu2_i8_supports(up.ty, down.ty)
+        && up.t.binding().1.is_multiple_of(2)
+        && down.t.binding().1.is_multiple_of(2)
+        && scratch.binding().1.is_multiple_of(8)
+        && qwen_gguf::moe_grouped_i8_x_bytes_for(m, up.cols, up.ty)
+            .is_some_and(|need| scratch.byte_len() >= need)
+        && sc.act.binding().1.is_multiple_of(8)
+        && qwen_gguf::moe_grouped_i8_x_bytes_for(sc.capacity(), down.cols, down.ty)
+            .is_some_and(|need| sc.act.byte_len() >= need)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/runner_relu2_boundary.rs"]
+mod relu2_boundary;
+
 /// Nemotron-H MoE: sigmoid routing with a selection bias, ungated ReLU²
 /// routed experts and one ungated ReLU² shared expert, summed by the routed
 /// down/combine kernel (`shared_gate_open` makes the shared add unit-weight).
@@ -885,17 +950,7 @@ fn run_relu2_moe_block<'a>(
             if u.parts.len() == 1 && d.parts.len() == 1 =>
         {
             let (uq, dq) = (&u.parts[0], &d.parts[0]);
-            (qwen_gguf::moe_up_relu2_supports(uq.ty)
-                && gguf_moe_down_supports(dq.ty)
-                && uq.rows == e * inter
-                && dq.rows == e * h
-                && inter <= dq.cols
-                && uq.cols == h
-                && h.is_multiple_of(32)
-                && inter.is_multiple_of(32)
-                && e <= crate::kernels::mamba2::MAX_ROUTER_EXPERTS
-                && k <= 32)
-                .then_some((uq, dq))
+            relu2_gpu_eligible(uq, dq, e, k, h, inter).then_some((uq, dq))
         }
         _ => None,
     };
@@ -924,16 +979,14 @@ fn run_relu2_moe_block<'a>(
     // Verification must use the same per-slot reductions as single-token
     // decode. Grouped prefill changes the BF16 result before routing in the
     // next layer, even on the first (mandatory) row of a rejected draft.
-    let grouped = (m > 1
-        && !verifying
-        && grouped_on
-        && ctx.matrix_units()
-        && e <= 512
-        && qwen_gguf::moe_grouped_relu2_supports(uq.ty, dq.ty)
-        && inter == dq.cols
-        && inter.is_multiple_of(64)
-        && h.is_multiple_of(64)
-        && dq.cols.is_multiple_of(64))
+    let grouped = relu2_grouped_eligible(
+        uq,
+        dq,
+        m,
+        inter,
+        verifying,
+        grouped_on && ctx.matrix_units(),
+    )
     .then(|| ms.gguf_group(dq.cols, h))
     .flatten()
     .filter(|sc| sc.capacity() >= m * k);
@@ -1021,19 +1074,9 @@ fn run_relu2_moe_block<'a>(
         // INT8 matrix units (M5) where the formats have kernels, from 16 rows
         // (Qwen's rule; `LILY_INT8_MOE=0` keeps the bfloat GEMMs).
         #[cfg(target_os = "linux")]
-        if m >= 16
-            && ctx.matrix16_int8()
-            && qwen_gguf::i8_moe_enabled(ctx)
-            && qwen_gguf::moe_grouped_relu2_i8_supports(uq.ty, dq.ty)
-            && uq.t.binding().1.is_multiple_of(2)
-            && dq.t.binding().1.is_multiple_of(2)
-            && dequant_scratch.binding().1.is_multiple_of(8)
-            && qwen_gguf::moe_grouped_i8_x_bytes_for(m, uq.cols, uq.ty)
-                .is_some_and(|need| dequant_scratch.byte_len() >= need)
-            && sc.act.binding().1.is_multiple_of(8)
-            && qwen_gguf::moe_grouped_i8_x_bytes_for(sc.capacity(), inter, dq.ty)
-                .is_some_and(|need| sc.act.byte_len() >= need)
-        {
+        if relu2_i8_eligible(uq, dq, m, sc, dequant_scratch, || {
+            ctx.matrix16_int8() && qwen_gguf::i8_moe_enabled(ctx)
+        }) {
             qwen_gguf::moe_grouped_relu2_i8(
                 ctx,
                 p,

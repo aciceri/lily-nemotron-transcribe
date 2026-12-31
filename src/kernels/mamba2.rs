@@ -23,6 +23,10 @@ pub const MAX_ROUTER_EXPERTS: usize = 512;
 /// instead of a thread per row and a second pass for the window.
 const CONV_SERIAL_MAX_ROWS: usize = 16;
 
+fn use_serial_conv(m: usize) -> bool {
+    m <= CONV_SERIAL_MAX_ROWS
+}
+
 /// Causal depthwise conv + bias + SiLU over `channels` columns starting at
 /// column `off` of the `[m, stride]` BF16 projection, advancing the
 /// `[channels, kernel - 1]` F32 window. Writes `[m, channels]` F32. Past
@@ -80,7 +84,7 @@ pub fn conv(
         u32_bytes(kernel),
     ];
     let params: Vec<&[u8]> = params.iter().map(|p| p.as_slice()).collect();
-    if m <= CONV_SERIAL_MAX_ROWS {
+    if use_serial_conv(m) {
         let serial = ctx.pipeline("mamba2_conv_serial", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
             &serial,
@@ -136,6 +140,12 @@ impl ScanDims {
         self.inner() + 2 * self.groups * self.state
     }
 
+    /// A staged workgroup must fit a whole tile within one head and its
+    /// register file holds at most 128 state entries per row.
+    fn can_stage(&self) -> bool {
+        self.head_dim.is_multiple_of(32) && self.state <= 128
+    }
+
     /// Whether `mamba2_scan` takes this geometry.
     pub fn supported(&self) -> bool {
         self.heads > 0
@@ -189,8 +199,7 @@ pub fn scan(
     // the staged kernel loads once a block of tokens (`LILY_MAMBA2_STAGED=0`:
     // the unstaged one, A/B).
     static STAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let staged = head_dim.is_multiple_of(32)
-        && n <= 128
+    let staged = dims.can_stage()
         && *STAGED.get_or_init(|| {
             crate::kernels::linear::env_flag_default_on("LILY_MAMBA2_STAGED")
         });
