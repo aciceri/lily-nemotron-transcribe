@@ -2472,12 +2472,14 @@ const WARM_OFF: u8 = 2;
 impl Warmer {
     /// A lost release must not occupy a GPU core indefinitely. At 65,536
     /// acquire polls the Ultra reached a 21 ms median, over our 20 ms
-    /// budget. Give Vulkan a quarter less work. G13 needed a further
-    /// halving (36 ms at the original cap). Still check every iteration.
+    /// budget. Give Vulkan a quarter less work, and G13 a third of that:
+    /// the cap counts polls, not time, and 24,576 polls took a 13.5 ms
+    /// median on an M1 whose GPU had been busy but 20.4 ms after it had
+    /// idled. Still check every iteration.
     fn poll_cap(_ctx: &MetalContext) -> u32 {
         #[cfg(target_os = "linux")]
         {
-            if _ctx.g13() { 24 * 1024 } else { 48 * 1024 }
+            if _ctx.g13() { 16 * 1024 } else { 48 * 1024 }
         }
         #[cfg(not(target_os = "linux"))]
         {
