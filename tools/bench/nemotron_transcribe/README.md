@@ -62,18 +62,27 @@ done
 A is the default. B enables native MTP or disables **one** of grouped
 ReLU² experts, grouped INT8, staged Mamba2 or head-dimension-128 flash
 attention respectively. Both processes clear these five environment overrides;
-other tuning is inherited. Verify device support and route eligibility before
-interpreting the timings. Follow the [performance method](../../../docs/performance.md#method)
+other tuning is inherited. For each `*-off` comparison the harness sets
+`LILY_TRANSCRIBE_TRACE_ROUTES=1` on both arms and records the observed
+`routes` in each row. Every A log must contain the exact line `SALM route: NAME`
+with `NAME` set to the selected route (`grouped`, `int8`, `staged` or `fa`).
+Every B log must lack it. A device or clip that never exercises that route
+cannot provide a comparison. Follow the [performance method](../../../docs/performance.md#method)
 for power, fans and noise. The script does not change machine settings.
 
 Each case starts with a BA warmup (trial 0), followed by four measured pairs
 by default (AB, BA, AB, BA). Inspect `runs.jsonl`, including warmup, for
 `matches_default` (exact JSON field comparisons), `vs_default` (normalized
 scores against A), usage and finish reason. MTP runs also record drafted and
-accepted counts for each decode; missing MTP diagnostics abort the comparison.
-Check stability across repeats and inspect changed outputs before comparing
-decode times. `summary.json` and per-case `pairs.json` exclude warmup. The
-latter reports median and range of seconds, paired speedup (A seconds / B
+accepted counts for each speculative decode. Missing statistics in B, zero
+drafts, or MTP statistics in A abort the comparison. MTP charges the last
+prompt token to decode instead of prefill, so both arms report `decoder_s`
+(prefill + decode) instead of separate stage times or token rates. The raw
+CLI JSON retains the original timings. Check stability across repeats and
+inspect changed outputs before comparing times.
+
+`summary.json` and per-case `pairs.json` exclude warmup. The latter reports
+median and range of seconds, paired speedup (A seconds / B
 seconds, so **above 1 favors B**) and B win counts for wall and available
 nonzero stages. These are elapsed times, not fixed-token throughput.
 

@@ -10,7 +10,8 @@ use super::projection::{
 use super::recurrent::run_gdn_block_layout;
 use super::*;
 
-/// Only unmasked, multi-row BF16 runs reach the D128 flash kernel.
+/// Per-run eligibility after the packed batch has bypassed unmasked decode
+/// (`m <= MAX_BATCH_ROWS`). A larger batch can still contain short runs.
 fn d128_prefill_eligible(
     m: usize,
     d: usize,
@@ -1626,6 +1627,7 @@ impl LoadedGraph {
                                         run.pos,
                                         *scale,
                                     )?;
+                                    crate::kernels::trace_speech_route("fa");
                                 } else {
                                     // `sdpa_prefill` requires head_dim == 256; run causal
                                     // `sdpa_decode` per query row for arbitrary head dims.

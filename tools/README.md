@@ -132,6 +132,9 @@ Set `DECODER` to the IQ4_NL file and `WORK` to an existing directory
 outside the checkout. The output subdirectory must not exist. The script
 compares 11 teacher-forced positions, reports margins for any argmax
 disagreement and retains `follow.json`, `hf.json` and `lily.json` for inspection.
+Repeat with a fresh output directory and `--long --require-int8` on M5
+to check a 38-token prompt above the grouped INT8 threshold. The probe
+reports the kernel routes it took; missing INT8 fails this second check.
 The short model is a numerical test, not a transcription benchmark.
 
 ## reference/mlx_parity.sh

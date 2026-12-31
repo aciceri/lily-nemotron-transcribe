@@ -106,6 +106,8 @@ def command(args, item, engine):
             env += ['-u', setting.split('=')[0]]
         if args.compare == 'mtp':
             env.append('LILY_TRANSCRIBE_MTP_STATS=1')
+        else:
+            env.append('LILY_TRANSCRIBE_TRACE_ROUTES=1')
         if engine != 'lily':
             env.append(OVERRIDES[engine])
         return env + cmd
@@ -162,6 +164,28 @@ def speed(seconds, duration):
     return dict(seconds=seconds, rtf=seconds / duration, rtfx=duration / seconds if seconds else None)
 
 
+def comparison_evidence(variant, engine, path):
+    log = path.read_text(errors='replace')
+    if variant == 'mtp':
+        counts = re.findall(r'^SALM MTP: drafted=(\d+) accepted=(\d+)$', log, re.MULTILINE)
+        if engine == 'lily':
+            if counts:
+                raise ValueError(f'unexpected MTP statistics in default arm: {path}')
+            return {}
+        if not counts:
+            raise ValueError(f'no MTP statistics; check the model and device: {path}')
+        if any(int(d) == 0 for d, _ in counts):
+            raise ValueError(f'MTP drafted zero tokens: {path}')
+        return dict(mtp=[dict(drafted=int(d), accepted=int(a)) for d, a in counts])
+
+    routes = re.findall(r'^SALM route: (\w+)$', log, re.MULTILINE)
+    route = variant.removesuffix('-off')
+    if (route in routes) != (engine == 'lily'):
+        status = 'unexpected' if route in routes else 'missing'
+        raise ValueError(f'{status} SALM route: {route} in {path}')
+    return dict(routes=routes)
+
+
 def spread(values):
     return dict(median=statistics.median(values), min=min(values), max=max(values))
 
@@ -176,7 +200,8 @@ def comparisons(rows):
         first = next(iter(trials.values()))
         variant, = first.keys() - {'lily'}
         metrics = {}
-        for stage in ['wall', 'encode_s', 'prefill_s', 'decode_s', 'inference_s']:
+        decoder = ['decoder_s'] if variant == 'mtp' else ['prefill_s', 'decode_s']
+        for stage in ['wall', 'encode_s', *decoder, 'inference_s']:
             a, b = [[pair[arm].get(stage, {}).get('seconds') for pair in trials.values()]
                     for arm in ('lily', variant)]
             if not all(a) or not all(b):
@@ -298,6 +323,16 @@ def main(argv=None):
                                duration=duration, wall=speed(wall, duration),
                                stages={k: speed(v, duration) for k, v in hyp.get('timings', {}).items()},
                                usage=hyp.get('usage'), finish_reason=hyp.get('finish_reason'))
+                    if args.compare:
+                        log = args.out / f"{item['id']}-{trial}-{engine}.log"
+                        row.update(comparison_evidence(args.compare, engine, log))
+                    if args.compare == 'mtp':
+                        # MTP moves the last prompt token from prefill to decode.
+                        stages = row['stages']
+                        if not {'prefill_s', 'decode_s'} <= stages.keys():
+                            raise ValueError(f'missing decoder timings: {log}')
+                        seconds = stages.pop('prefill_s')['seconds'] + stages.pop('decode_s')['seconds']
+                        stages['decoder_s'] = speed(seconds, duration)
                     for key, count in [('prefill_s', 'prompt_tokens'), ('decode_s', 'completion_tokens')]:
                         timing = row['stages'].get(key)
                         usage = row['usage'] or {}
@@ -313,12 +348,6 @@ def main(argv=None):
                         row['wall_speedup'] = pair['nemo'][1] / wall
                     if args.compare:
                         row['warmup'] = trial == 0
-                        if engine == 'mtp':
-                            log = (args.out / f"{item['id']}-{trial}-mtp.log").read_text()
-                            counts = re.findall(r'SALM MTP: drafted=(\d+) accepted=(\d+)', log)
-                            if not counts:
-                                raise ValueError('no MTP statistics; check the model and device')
-                            row['mtp'] = [dict(drafted=int(d), accepted=int(a)) for d, a in counts]
                         if engine != 'lily':
                             baseline = pair['lily'][0]
                             row['vs_default'] = score(baseline, hyp, translation)

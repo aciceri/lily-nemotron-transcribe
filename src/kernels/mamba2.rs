@@ -237,7 +237,11 @@ pub fn scan(
                 threadgroup: (256, 1, 1),
             }
         },
-    )
+    )?;
+    if staged {
+        crate::kernels::trace_speech_route("staged");
+    }
+    Ok(())
 }
 
 /// `out = bf16(w * v * rsqrt(mean_group(v^2) + eps))` with `v = y * silu(z)`,

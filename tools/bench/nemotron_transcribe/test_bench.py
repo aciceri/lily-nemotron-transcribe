@@ -146,7 +146,9 @@ if mtp:
 with open({str(self.root / 'order')!r}, 'a') as log:
     print('B' if mtp else 'A', file=log)
 print(json.dumps(dict(text='hello' if mtp else 'Hello',
-                      timings={{'decode_s': 1 if mtp else 2}})))
+                      usage={{'prompt_tokens': 10, 'completion_tokens': 5}},
+                      timings={{'prefill_s': 1 if mtp else 4, 'decode_s': 2,
+                               'encode_s': 1, 'inference_s': 4 if mtp else 7}})))
 ''')
         cli.chmod(0o700)
         args = self.args + ['--out', str(self.out), '--compare', 'mtp', '--lily', str(cli),
@@ -160,10 +162,18 @@ print(json.dumps(dict(text='hello' if mtp else 'Hello',
         self.assertEqual(rows[0]['mtp'], [dict(drafted=8, accepted=6)])
         self.assertEqual(rows[0]['vs_default']['wer'], 0)
         self.assertFalse(rows[0]['matches_default']['text'])
-        self.assertEqual([r['runs'] for r in json.loads((self.out / 'summary.json').read_text())], [4, 4])
+        stages = {'decoder_s', 'encode_s', 'inference_s'}
+        for row in rows:
+            self.assertEqual(set(row['stages']), stages)
+            self.assertNotIn('tokens_per_s', row['stages']['decoder_s'])
+        summary = json.loads((self.out / 'summary.json').read_text())
+        self.assertEqual([r['runs'] for r in summary], [4, 4])
+        for r in summary:
+            self.assertEqual(set(r['median_stage_rtf']), stages)
         result, = json.loads((self.out / 'pairs.json').read_text())
-        self.assertEqual(result['timings']['decode_s']['variant_wins'], 4)
-        self.assertEqual(result['timings']['decode_s']['speedup']['median'], 2)
+        self.assertEqual(set(result['timings']), stages | {'wall'})
+        self.assertEqual(result['timings']['decoder_s']['variant_wins'], 4)
+        self.assertEqual(result['timings']['decoder_s']['speedup']['median'], 2)
 
     def test_compare_rejects_silent_mtp_fallback(self):
         def fake(cmd, engine, stem, timeout):
@@ -176,6 +186,45 @@ print(json.dumps(dict(text='hello' if mtp else 'Hello',
             with self.assertRaisesRegex(ValueError, 'no MTP statistics'):
                 bench.main(args)
         self.assertFalse((self.out / 'pairs.json').exists())
+
+    def test_invalid_mtp_statistics(self):
+        path = self.root / 'mtp.log'
+        path.write_text('SALM MTP: drafted=8 accepted=0\nSALM MTP: drafted=0 accepted=0\n')
+        with self.assertRaisesRegex(ValueError, 'drafted zero'):
+            bench.comparison_evidence('mtp', 'mtp', path)
+        with self.assertRaisesRegex(ValueError, 'unexpected MTP'):
+            bench.comparison_evidence('mtp', 'lily', path)
+
+    def test_route_proof(self):
+        for route in ['grouped', 'int8', 'staged', 'fa']:
+            variant = route + '-off'
+            marker = f'SALM route: {route}\n'
+
+            def fake(cmd, engine, stem, timeout):
+                self.assertIn('LILY_TRANSCRIBE_TRACE_ROUTES=1', cmd)
+                log = marker if engine == 'lily' else marker.rstrip() + ' disabled\n'
+                if engine == wrong_arm and stem.name.startswith('test-1-'):
+                    log = marker if engine == variant else 'SALM route: other\n'
+                Path(f'{stem}.log').write_text(log)
+                return dict(text='hello', timings=dict(prefill_s=1, decode_s=2)), 1
+
+            for wrong_arm in ['lily', variant, None]:
+                out = self.root / f'{variant}-{wrong_arm}'
+                args = self.args + ['--out', str(out), '--compare', variant, '--repeat', '1',
+                                    '--lily', str(self.wav), '--model', str(self.wav),
+                                    '--encoder', str(self.wav)]
+                with self.subTest(route=route, wrong_arm=wrong_arm), patch('bench.invoke', side_effect=fake), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if wrong_arm:
+                        with self.assertRaisesRegex(ValueError, f'SALM route: {route}'):
+                            bench.main(args)
+                        self.assertFalse((out / 'pairs.json').exists())
+                    else:
+                        bench.main(args)
+                        rows = (out / 'runs.jsonl').read_text().splitlines()
+                        self.assertEqual([json.loads(r)['routes'] for r in rows], [[], [route], [route], []])
+                        result, = json.loads((out / 'pairs.json').read_text())
+                        self.assertEqual(set(result['timings']), {'wall', 'prefill_s', 'decode_s'})
 
     def test_disabled_variants(self):
         for name, setting in bench.OVERRIDES.items():

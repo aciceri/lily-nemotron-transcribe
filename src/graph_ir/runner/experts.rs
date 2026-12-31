@@ -1095,6 +1095,8 @@ fn run_relu2_moe_block<'a>(
                 k,
                 e,
             )?;
+            crate::kernels::trace_speech_route("grouped");
+            crate::kernels::trace_speech_route("int8");
             return p.memory_barrier();
         }
         qwen_gguf::moe_grouped_relu2(
@@ -1114,6 +1116,7 @@ fn run_relu2_moe_block<'a>(
             k,
             e,
         )?;
+        crate::kernels::trace_speech_route("grouped");
         return p.memory_barrier();
     }
     let shared = has_shared

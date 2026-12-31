@@ -10,15 +10,19 @@ MTP or audio. Requires torch 2.16.0 (CPU), transformers 5.27.1 and gguf 0.19.0.
         --model decoder.gguf --config config.json --probe target/release/lily-probe \
         --out /tmp/nemotron-l4
 
-The output directory must be new. It holds the teacher sequence and both
+Pass --long for a 38-token prefill instead of eight, and --require-int8 to
+fail if the probe does not trace an INT8 dispatch. The output directory must
+be new. It holds the teacher sequence and both
 records for compare.py; the temporary four-layer GGUF is removed on exit.
 """
 
 import argparse
 import gc
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import gguf
@@ -98,7 +102,7 @@ def weight_names():
 
 
 @torch.inference_mode()
-def reference(path, config_path):
+def reference(path, config_path, sequence):
     cfg = json.loads(config_path.read_text())["text_config"]
     if cfg["model_type"] != "nemotron_h" or cfg["layers_block_type"][:4] != BLOCKS:
         raise ValueError("expected the Nemotron 3.5 Transcribe decoder config")
@@ -124,7 +128,7 @@ def reference(path, config_path):
         weights[key] = w
     model.load_state_dict(weights, strict=True, assign=True)
     model.eval()
-    ids = torch.tensor([PROMPT + CONTINUATION])
+    ids = torch.tensor([sequence])
     logits = model(ids, use_cache=False, logits_to_keep=0).logits[0]
     if len(logits) != ids.size(1) or not torch.isfinite(logits).all():
         raise ValueError("missing or non-finite HF logits")
@@ -136,15 +140,18 @@ def write_json(path, data):
 
 
 def run(args, path):
+    # Repeat the sentence to cross the 32-row threshold without a tokenizer.
+    prompt = PROMPT + CONTINUATION * 3 if args.long else PROMPT
+    sequence = prompt + CONTINUATION
     with lock():
         truncate(args.model, path)
-        logits = reference(path, args.config)
+        logits = reference(path, args.config, sequence)
         gc.collect()  # Release any module cycles before dropping the lock.
     # The HF weights are gone before lily-probe acquires the same instance lock.
     argmax = logits.argmax(dim=-1).tolist()
     top = []
     follow = []
-    for pos, token in enumerate(CONTINUATION + [argmax[-1]], start=len(PROMPT) - 1):
+    for pos, token in enumerate(CONTINUATION + [argmax[-1]], start=len(prompt) - 1):
         values, ids = logits[pos].topk(8)
         top.append({"position": pos, "ids": ids.tolist(), "logits": values.tolist(),
                     "logsumexp": logits[pos].double().logsumexp(0).item()})
@@ -153,12 +160,21 @@ def run(args, path):
     teacher = args.out / "follow.json"
     lily = args.out / "lily.json"
     hf = args.out / "hf.json"
-    write_json(teacher, {"prompt_token_ids": PROMPT, "steps": follow})
-    probe_run = subprocess.run([args.probe, "--model", path, "--follow", teacher, "--out", lily])
+    write_json(teacher, {"prompt_token_ids": prompt, "steps": follow})
+    probe_run = subprocess.run(
+        [args.probe, "--model", path, "--follow", teacher, "--out", lily],
+        env={**os.environ, "LILY_TRANSCRIBE_TRACE_ROUTES": "1"},
+        stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+    )
+    sys.stderr.write(probe_run.stderr)
+    lines = set(probe_run.stderr.splitlines())
+    routes = {name: f"SALM route: {name}" in lines
+              for name in ("grouped", "int8", "staged", "fa")}
+    print(f"prefill: {len(prompt)} tokens; SALM routes: {json.dumps(routes)}")
     if probe_run.returncode:
         return probe_run.returncode
     probe = json.loads(lily.read_text())
-    if probe["prompt_token_ids"] != PROMPT:
+    if probe["prompt_token_ids"] != prompt:
         raise ValueError("probe used a different prompt")
     for step, entry in zip(probe["steps"], top, strict=True):
         pos = entry["position"]
@@ -173,9 +189,13 @@ def run(args, path):
             other = (logits[pos, argmax[pos]] - logits[pos, chosen]).item()
             print(f"pos {pos}: lily {chosen} over {argmax[pos]} by {gap:.6f}; "
                   f"HF {argmax[pos]} over {chosen} by {other:.6f}")
-    write_json(hf, {"prompt_token_ids": PROMPT + CONTINUATION,
+    write_json(hf, {"prompt_token_ids": sequence,
                     "argmax": argmax, "top8_last": top})
-    return compare.main(lily, hf)
+    result = compare.main(lily, hf)
+    if args.require_int8 and not routes["int8"]:
+        print("required INT8 dispatch not observed", file=sys.stderr)
+        return 2
+    return result
 
 
 def main():
@@ -186,6 +206,9 @@ def main():
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--long", action="store_true", help="prefill 38 tokens instead of 8")
+    parser.add_argument("--require-int8", action="store_true",
+                        help="fail unless the probe traces an INT8 dispatch")
     args = parser.parse_args()
     args.out.mkdir(parents=True)
     with TemporaryDirectory(dir=args.out) as tmp:
