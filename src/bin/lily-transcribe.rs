@@ -1,7 +1,7 @@
 //! Offline Nemotron speech inference. Keep stdout machine-readable so a benchmark
 //! can compare the same recording and checkpoints with NeMo-Speech.cpp.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -64,6 +64,19 @@ fn main() -> std::process::ExitCode {
     lily::instance::exit_code(run())
 }
 
+const INPUT_LIMIT: u64 = 512 * 1024 * 1024;
+
+fn bounded_input(mut reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    // Do not trust metadata alone: files can grow while being read.
+    let mut bytes = Vec::new();
+    reader.by_ref().take(limit).read_to_end(&mut bytes)?;
+    // Probe separately so an extra byte cannot double the allocation.
+    if bytes.len() as u64 == limit {
+        ensure!(reader.read(&mut [0])? == 0, "audio input exceeds the byte limit");
+    }
+    Ok(bytes)
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let task = policy::Task::parse(&cli.task)?;
@@ -94,7 +107,13 @@ fn run() -> Result<()> {
         seed: cli.seed,
     };
     let start = Instant::now();
-    let bytes = std::fs::read(&cli.file)
+    let meta = std::fs::metadata(&cli.file)
+        .with_context(|| format!("reading {}", cli.file.display()))?;
+    ensure!(meta.is_file(), "audio input must be a regular file");
+    ensure!(meta.len() <= INPUT_LIMIT, "audio input exceeds 512 MiB");
+    let file = std::fs::File::open(&cli.file)
+        .with_context(|| format!("opening {}", cli.file.display()))?;
+    let bytes = bounded_input(file, INPUT_LIMIT)
         .with_context(|| format!("reading {}", cli.file.display()))?;
     let audio = audio::load_audio(&bytes)?;
     drop(bytes);
@@ -161,8 +180,16 @@ fn run() -> Result<()> {
         }
         Format::Text => writeln!(out, "{text}")?,
         Format::Srt | Format::Vtt => {
+            // An empty word list tells the renderer to use the complete
+            // transcript as a single cue instead of silently omitting speech.
+            let words = if result.unaligned_words == 0 {
+                subtitles::subtitle_words(&aligned.words)
+            } else {
+                eprintln!("partial alignment; using a single subtitle cue");
+                Vec::new()
+            };
             let cues = subtitles::make_cues(
-                &subtitles::subtitle_words(&aligned.words),
+                &words,
                 &text,
                 (result.duration_s * 1000.0).round() as i32,
             );
@@ -180,3 +207,7 @@ fn run() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/lily_transcribe.rs"]
+mod tests;
