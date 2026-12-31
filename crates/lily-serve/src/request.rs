@@ -565,7 +565,7 @@ impl<M: LanguageModel> PrefillChunks<M> for Alone {
         let (board, chunk) = (
             engine.board.clone(),
             match media {
-                PrefillMedia::Qwen4(_) => engine
+                PrefillMedia::Qwen4(_) | PrefillMedia::Gemma4(_) => engine
                     .model
                     .prefill_chunk_constraints()
                     .map(|c| c.max_chunk)
